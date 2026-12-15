@@ -16,9 +16,9 @@ use crate::spindle_range::SpindleProjectionRange;
 use crate::systemd::collect_unit_records;
 use chrono::Utc;
 use fabric_core::{
-    BlameReport, BlameResource, DDSketch, DEFAULT_TMP_DIR, DriftContext, DriftReport,
-    EwmaMadDetector, FsEventRecord, HostSnapshot, LogRecord, MetricPoint, PillarKind,
-    SCHEMA_VERSION, SpindleProvenance, StorageLayout, TraceSpanRecord, evaluate_five_pillars,
+    BlameReport, BlameResource, DEFAULT_TMP_DIR, DriftContext, DriftReport, EwmaMadDetector,
+    FastDDSketch, FsEventRecord, HostSnapshot, LogRecord, MetricPoint, PillarKind, SCHEMA_VERSION,
+    SpindleProvenance, StorageLayout, TraceSpanRecord, evaluate_five_pillars,
 };
 use fabric_graph::{CausalGraph, Direction, LineageSubgraph};
 use fabric_store::{
@@ -531,7 +531,7 @@ pub fn collect_once(data_dir: &Path, tmp_dir: &Path) -> Result<CollectedState, S
     );
     let mut tracker = FsChurnTracker::new();
     let mut vol_detector = EwmaMadDetector::default();
-    let mut sketch = DDSketch::default();
+    let mut sketch = FastDDSketch::<512>::default();
     Ok(run_collect_cycle(
         &guard,
         &mut tracker,
@@ -544,7 +544,7 @@ fn run_collect_cycle(
     guard: &SelfPreservationGuard,
     fs_tracker: &mut FsChurnTracker,
     vol_detector: &mut EwmaMadDetector,
-    sketch: &mut DDSketch,
+    sketch: &mut FastDDSketch<512>,
 ) -> CollectedState {
     let start = std::time::Instant::now();
     let now_ms = Utc::now().timestamp_millis();
@@ -603,7 +603,8 @@ fn run_collect_cycle(
         expected_schemas: vec![SCHEMA_VERSION.to_owned()],
         volume_delta_bytes: total_delta_bytes,
         volume_score: Some(vol_score),
-        latency_sketch: Some(sketch.clone()),
+        fast_latency_sketch: Some(sketch.clone()),
+        ..Default::default()
     };
     let drift = evaluate_five_pillars(&snapshot, &ctx, None);
     let graph = CausalGraph::from_snapshot(&snapshot, &drift.findings);
@@ -1494,7 +1495,7 @@ async fn run_daemon_mode(mut config: DaemonConfig, spindle_only: bool) -> Result
 
     let mut fs_tracker = FsChurnTracker::new();
     let mut vol_detector = EwmaMadDetector::default();
-    let mut sketch = DDSketch::default();
+    let mut sketch = FastDDSketch::<512>::default();
     let mut last_flush = std::time::Instant::now();
     let mut tick_count = 0u64;
     let interval = Duration::from_millis(config.interval_ms.max(250));
@@ -2722,6 +2723,7 @@ mod tests {
                 warn_count: 0,
                 info_count: 0,
                 findings: Vec::new(),
+                ..Default::default()
             }),
             DaemonResponse::HotMetrics {
                 points: vec![MetricPoint {
