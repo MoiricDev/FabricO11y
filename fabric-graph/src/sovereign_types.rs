@@ -1,0 +1,96 @@
+//! Domain types for Sans-I/O sovereign causal lineage across Nomos, Acumen, Imprint, and HexCore.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Normalized telemetry observation row fed into `build_sovereign_lineage`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SovereignObservation {
+    pub timestamp_ms: i64,
+    pub correlation_id: String,
+    pub domain: String,
+    pub host: Option<String>,
+    pub slice: Option<String>,
+    pub unit: Option<String>,
+    pub attributes: BTreeMap<String, String>,
+}
+
+/// Nomos host, slice, accelerator, and verification stage attributes for a correlation ID.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct NomosStage {
+    pub host: Option<String>,
+    pub unit: Option<String>,
+    pub slice: Option<String>,
+    pub psi_memory_some_avg10: Option<f64>,
+    pub accelerator_device: Option<String>,
+    pub accelerator_clock_mhz: Option<f64>,
+    pub verification_gate: Option<String>,
+    pub verification_status: Option<String>,
+    pub observation_count: usize,
+}
+
+/// Acumen memory-tier, router dispersion, VSA cycle, and LoRA/D8 stage attributes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AcumenStage {
+    pub t0_hits: Option<u64>,
+    pub t1_hits: Option<u64>,
+    pub t2_hits: Option<u64>,
+    pub top32_entropy_unats: Option<i64>,
+    pub router_dispersion_ppm: Option<u64>,
+    pub vsa_cycle_q16: Option<i64>,
+    pub lora_sha256: Option<String>,
+    pub d8_hash: Option<String>,
+    pub step_latency_ms: Option<f64>,
+    pub observation_count: usize,
+}
+
+/// Imprint sleep-LoRA NLL upper bound and canary verdict stage attributes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ImprintStage {
+    pub delta_nll_ub_unats: Option<i64>,
+    pub canary_verdict: Option<String>,
+    pub lora_sha256: Option<String>,
+    pub observation_count: usize,
+}
+
+/// HexCore warrant status, VoC action, and turn token outcome stage attributes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct HexCoreStage {
+    pub warrant_status: Option<String>,
+    pub voc_action: Option<String>,
+    pub turn_tokens: Option<u64>,
+    pub execution_status: Option<String>,
+    pub observation_count: usize,
+}
+
+/// Directed causal edge linking adjacent sovereign stages for one correlation ID.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SovereignCausalEdge {
+    pub from_stage: String,
+    pub to_stage: String,
+    pub correlation_id: String,
+    pub relation: String,
+}
+
+/// Joined causal chain for one `correlation_id` across Nomos, Acumen, Imprint, and HexCore.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SovereignLineageChain {
+    pub correlation_id: String,
+    pub first_timestamp_ms: i64,
+    pub last_timestamp_ms: i64,
+    pub observation_count: usize,
+    pub nomos: NomosStage,
+    pub acumen: AcumenStage,
+    pub imprint: ImprintStage,
+    pub hexcore: HexCoreStage,
+    pub edges: Vec<SovereignCausalEdge>,
+}
+
+/// Aggregate Sans-I/O lineage report returned by `build_sovereign_lineage`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SovereignLineageReport {
+    pub total_observations: usize,
+    pub joined_correlations: usize,
+    pub unlinked_observations: usize,
+    pub chains: Vec<SovereignLineageChain>,
+}

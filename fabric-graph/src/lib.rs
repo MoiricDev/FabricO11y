@@ -12,6 +12,16 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::str::FromStr;
 
+pub mod sovereign_lineage;
+mod sovereign_types;
+pub use sovereign_lineage::{
+    attach_sovereign_lineage_to_graph, build_sovereign_lineage, parse_json_attributes,
+};
+pub use sovereign_types::{
+    AcumenStage, HexCoreStage, ImprintStage, NomosStage, SovereignCausalEdge,
+    SovereignLineageChain, SovereignLineageReport, SovereignObservation,
+};
+
 /// Typed vertex categories inside the causal observability graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

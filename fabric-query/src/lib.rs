@@ -1,4 +1,5 @@
 //! Rebuildable, durable Parquet projection. Canonical custody remains in Fabric.
+pub mod sovereign;
 pub mod transfer;
 pub mod unified;
 use arrow::{
