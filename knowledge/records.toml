@@ -731,3 +731,14 @@ date = 2026-12-02
 added_by = "agent"
 human_ratified = false
 related = ["D-0410"]
+
+[[records]]
+id = "D-0412"
+source_path = "knowledge/decisions/D-0412-sovereign-epistemic-observability.md"
+title = "Sovereign Epistemic Observability, Zero-Alloc Sketches, and Causal Lineage"
+type = "decision"
+status = "proposed"
+date = 2026-12-15
+added_by = "agent"
+human_ratified = false
+related = ["R-0001"]
