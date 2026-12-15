@@ -17,8 +17,8 @@ flowchart TD
         QC["fabric-query-contract (portable query DTOs)"]
         QC --> OPS
         AK["admission-kernel (Verus / Charon / Aeneas)"]
-        FC["fabric-core (Models, PathPolicy, Gorilla HotMetricRing, UnifiedQuerySpec, run/attempt and application result contracts, DDSketch, EWMA-MAD, Five Pillars, Arrow)"]
-        FG["fabric-graph (CausalGraph, BFS lineage, ranked blame)"]
+        FC["fabric-core (Models, PathPolicy, Gorilla HotMetricRing, UnifiedQuerySpec, run/attempt and application result contracts, DDSketch/FastDDSketch, PageHinkleyCusum, WelfordCovariance, EWMA-MAD, Five Pillars, Arrow)"]
+        FG["fabric-graph (CausalGraph, BFS lineage, ranked blame, SovereignLineage Nomos->Acumen->Imprint->HexCore)"]
         FC --> AK
         FC --> EVID
         FG --> FC
@@ -74,6 +74,12 @@ flowchart TD
         MCP --> FAB
     end
 ```
+
+Sovereign observability analytics remain strictly Sans-I/O inside `fabric-core` and `fabric-graph`:
+- `FastDDSketch<512>` (`fabric-core/src/fast_sketch.rs`) uses a fixed inline circular array with `O(1)` worst-case insert and `0 B` heap allocation (symmetric boundary collapse), `O(N)` `merge`, and `O(N)` `quantile`.
+- `PageHinkleyCusum` (`fabric-core/src/changepoint.rs`) runs two-sided sequential regime-shift detection in `O(1)` time and `<= 64 B` inline state, catching sustained step shifts (`accelerator.clock_mhz` P-state drops, `acumen.t2_hits` bursts, `imprint.delta_nll_ub_unats` drift, `acumen.top32_entropy_unats` runaway) missed by `EwmaMadDetector`.
+- `StreamingBivariateAttribution` (`WelfordCovariance`, `fabric-core/src/attribution.rs`) computes numerically stable Pébay online Pearson `r`, OLS slope `beta`, and `r^2` in `O(1)` time/space across `(step_latency_ms, psi_mem_some)`, `(step_latency_ms, acumen.t2_hits)`, `(step_latency_ms, accel.clock_mhz)`, and `(turn_tokens, acumen.vsa_cycle_q16)`.
+- `fabric-query` evaluates `fabric_attr_str`/`fabric_attr_num` UDFs across Parquet and live JSON attribute columns (`attributes_json`, `labels_json`), and `build_sovereign_lineage` (`fabric-graph/src/sovereign_lineage.rs`) joins `Nomos -> Acumen -> Imprint -> HexCore` stages in `O(E log V)` time over `E` observations and `V` correlation IDs, surfaced deterministically by `fabric query sovereign` and `fabric drift --sovereign` (`--json` and `--table`).
 
 The portable `fabric-query-contract` package owns query DTOs, decimal wire
 codecs, validation and operation bindings. `fabric::query` re-exports those
