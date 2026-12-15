@@ -1,5 +1,8 @@
 //! `EwmaMadDetector` anomaly scoring and Five Data Observability Pillars evaluation.
 
+use crate::attribution::AttributionFinding;
+use crate::changepoint::NamedRegimeShift;
+use crate::fast_sketch::FastDDSketch;
 use crate::model::{HostSnapshot, SCHEMA_VERSION};
 use crate::sketch::DDSketch;
 use serde::{Deserialize, Serialize};
@@ -184,6 +187,10 @@ pub struct DriftReport {
     pub warn_count: usize,
     pub info_count: usize,
     pub findings: Vec<PillarFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regime_shifts: Vec<NamedRegimeShift>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributions: Vec<AttributionFinding>,
 }
 
 /// Deterministic Sans-I/O context supplied to the Five Pillar evaluator.
@@ -197,6 +204,9 @@ pub struct DriftContext {
     pub volume_delta_bytes: f64,
     pub volume_score: Option<AnomalyScore>,
     pub latency_sketch: Option<DDSketch>,
+    pub fast_latency_sketch: Option<FastDDSketch<512>>,
+    pub regime_shifts: Vec<NamedRegimeShift>,
+    pub bivariate_attributions: Vec<AttributionFinding>,
 }
 
 /// Evaluates Freshness, Volume, Schema, Distribution, and Lineage pillars without I/O.
@@ -332,8 +342,16 @@ pub fn evaluate_five_pillars(
     }
 
     if include(PillarKind::Distribution) {
-        if let Some(sketch) = &ctx.latency_sketch
-            && let (Some(p50), Some(p99)) = (sketch.quantile(0.50), sketch.quantile(0.99))
+        let quantiles = ctx
+            .fast_latency_sketch
+            .as_ref()
+            .and_then(|s| Some((s.quantile(0.50)?, s.quantile(0.99)?)))
+            .or_else(|| {
+                ctx.latency_sketch
+                    .as_ref()
+                    .and_then(|s| Some((s.quantile(0.50)?, s.quantile(0.99)?)))
+            });
+        if let Some((p50, p99)) = quantiles
             && p50 > 0.0
             && (p99 / p50) >= 8.0
         {
@@ -347,6 +365,45 @@ pub fn evaluate_five_pillars(
                 metric_value: p99 / p50,
                 threshold_value: 8.0,
             });
+        }
+        for s in &ctx.regime_shifts {
+            findings.push(PillarFinding {
+                pillar: PillarKind::Distribution.to_string(),
+                severity: Severity::Warn.to_string(),
+                target: format!("changepoint:{}", s.metric),
+                summary: format!(
+                    "regime shift {} on {} (est={:+.3}, cusum={:.2}, onset={})",
+                    s.finding.direction,
+                    s.metric,
+                    s.finding.shift_estimate,
+                    s.finding.cusum_score,
+                    s.finding.samples_since_onset
+                ),
+                metric_value: s.finding.cusum_score,
+                threshold_value: s.finding.shift_estimate.abs(),
+            });
+        }
+        for a in &ctx.bivariate_attributions {
+            if a.samples >= 5
+                && let Some(r2) = a.r_squared
+                && r2 >= 0.50
+            {
+                findings.push(PillarFinding {
+                    pillar: PillarKind::Distribution.to_string(),
+                    severity: Severity::Info.to_string(),
+                    target: format!("attribution:{}:{}", a.x_metric, a.y_metric),
+                    summary: format!(
+                        "correlated {} vs {} (r={:.3}, r2={:.3}, n={})",
+                        a.x_metric,
+                        a.y_metric,
+                        a.pearson_r.unwrap_or(0.0),
+                        r2,
+                        a.samples
+                    ),
+                    metric_value: r2,
+                    threshold_value: 0.50,
+                });
+            }
         }
         if snapshot.psi.memory_some.avg10 >= 5.0 || snapshot.psi.io_some.avg10 >= 10.0 {
             findings.push(PillarFinding {
@@ -459,6 +516,21 @@ pub fn evaluate_five_pillars(
         }
     }
 
+    let regime_shifts = if include(PillarKind::Distribution) {
+        ctx.regime_shifts.clone()
+    } else {
+        Vec::new()
+    };
+    let attributions = if include(PillarKind::Distribution) {
+        ctx.bivariate_attributions
+            .iter()
+            .filter(|a| a.samples >= 2)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     DriftReport {
         schema_version: SCHEMA_VERSION.to_owned(),
         generated_at_unix_ms: snapshot.timestamp_unix_ms,
@@ -467,6 +539,8 @@ pub fn evaluate_five_pillars(
         warn_count,
         info_count,
         findings,
+        regime_shifts,
+        attributions,
     }
 }
 
