@@ -142,13 +142,29 @@ pub fn build_unified_sql(
         predicates.push(format!("timestamp_ms >= {since_ms}"));
     }
     for raw in &spec.where_clauses {
-        let predicate = Predicate::parse(raw)?;
-        let field = spec
-            .domain
-            .schema()
-            .field_with_name(&predicate.column.to_ascii_lowercase())
-            .map_err(|_| format!("unknown {} field '{}'", spec.domain, predicate.column))?;
-        predicates.push(predicate.to_sql(field.data_type())?);
+        let (column, operator, value) = Predicate::split_raw(raw)?;
+        if let Some(attr) = resolve_attr_target(spec.domain, column)? {
+            predicates.push(format_attr_predicate(
+                &attr.str_expr(spec.domain),
+                &attr.num_expr(),
+                operator,
+                value,
+                attr.is_numeric,
+            ));
+        } else {
+            validate_ident(column)?;
+            let predicate = Predicate {
+                column,
+                operator,
+                value,
+            };
+            let field = spec
+                .domain
+                .schema()
+                .field_with_name(&predicate.column.to_ascii_lowercase())
+                .map_err(|_| format!("unknown {} field '{}'", spec.domain, predicate.column))?;
+            predicates.push(predicate.to_sql(field.data_type())?);
+        }
     }
 
     let where_sql = if predicates.is_empty() {
@@ -157,16 +173,29 @@ pub fn build_unified_sql(
         format!(" WHERE {}", predicates.join(" AND "))
     };
 
+    let mut group_select = Vec::new();
+    let mut group_exprs = Vec::new();
+    let mut group_order = Vec::new();
     for col in &spec.group_by {
-        validate_ident(col)?;
+        match resolve_attr_target(spec.domain, col)? {
+            None => {
+                validate_ident(col)?;
+                group_select.push(col.clone());
+                group_exprs.push(col.clone());
+                group_order.push(col.clone());
+            }
+            Some(attr) => {
+                let expr = attr.str_expr(spec.domain);
+                group_select.push(format!("{expr} AS {}", attr.alias));
+                group_exprs.push(expr);
+                group_order.push(attr.alias);
+            }
+        }
     }
 
     let limit = spec.limit.clamp(1, 5000);
-    if !spec.group_by.is_empty() || !spec.agg_specs.is_empty() {
-        let mut select_items = Vec::new();
-        for col in &spec.group_by {
-            select_items.push(col.clone());
-        }
+    if !group_select.is_empty() || !spec.agg_specs.is_empty() {
+        let mut select_items = group_select;
         if spec.agg_specs.is_empty() {
             select_items.push("COUNT(*) AS count".into());
         } else {
@@ -174,15 +203,15 @@ pub fn build_unified_sql(
                 select_items.push(parse_agg_expr_inner(raw_agg, Some(spec.domain))?);
             }
         }
-        let group_sql = if spec.group_by.is_empty() {
+        let group_sql = if group_exprs.is_empty() {
             String::new()
         } else {
-            format!(" GROUP BY {}", spec.group_by.join(", "))
+            format!(" GROUP BY {}", group_exprs.join(", "))
         };
-        let order_sql = if spec.group_by.is_empty() {
+        let order_sql = if group_order.is_empty() {
             String::new()
         } else {
-            format!(" ORDER BY {}", spec.group_by.join(", "))
+            format!(" ORDER BY {}", group_order.join(", "))
         };
         Ok(format!(
             "SELECT {} FROM t{where_sql}{group_sql}{order_sql} LIMIT {limit}",
@@ -206,6 +235,127 @@ pub fn validate_ident(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a sovereign convention or custom JSON attribute key (`a-z`, `A-Z`, `0-9`, `_`, `.`, `-`).
+pub fn validate_attr_key(key: &str) -> Result<(), String> {
+    if key.is_empty()
+        || key.len() > 128
+        || key.contains("..")
+        || key.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("invalid attribute key '{key}'"));
+    }
+    let bytes = key.as_bytes();
+    let is_edge = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let is_body = |b: u8| is_edge(b) || b == b'.' || b == b'-';
+    if !is_edge(bytes[0]) || !is_edge(bytes[bytes.len() - 1]) || !bytes.iter().copied().all(is_body)
+    {
+        return Err(format!("invalid attribute key '{key}'"));
+    }
+    Ok(())
+}
+
+struct AttrTarget {
+    json_col: &'static str,
+    key: String,
+    alias: String,
+    is_correlation: bool,
+    is_numeric: bool,
+}
+
+impl AttrTarget {
+    fn str_expr(&self, domain: QueryDomain) -> String {
+        if self.is_correlation {
+            match domain {
+                QueryDomain::Traces => "COALESCE(fabric_attr_str(attributes_json, 'correlation_id'), fabric_attr_str(attributes_json, 'context_run_id'), trace_id)".into(),
+                QueryDomain::Logs => "COALESCE(fabric_attr_str(attributes_json, 'correlation_id'), fabric_attr_str(attributes_json, 'context_run_id'))".into(),
+                QueryDomain::Metrics => "COALESCE(fabric_attr_str(labels_json, 'correlation_id'), fabric_attr_str(labels_json, 'context_run_id'))".into(),
+                _ => unreachable!("non-attribute domains rejected earlier"),
+            }
+        } else {
+            format!("fabric_attr_str({}, '{}')", self.json_col, self.key)
+        }
+    }
+
+    fn num_expr(&self) -> String {
+        format!("fabric_attr_num({}, '{}')", self.json_col, self.key)
+    }
+}
+
+fn resolve_attr_target(domain: QueryDomain, raw: &str) -> Result<Option<AttrTarget>, String> {
+    if validate_ident(raw).is_ok() && raw != "correlation_id" {
+        return Ok(None);
+    }
+    if raw != "correlation_id" && !raw.starts_with("attr.") && !raw.contains('.') {
+        validate_ident(raw)?;
+        unreachable!("validate_ident already returned Err");
+    }
+    let key = raw.strip_prefix("attr.").unwrap_or(raw);
+    validate_attr_key(key)?;
+    let json_col = match domain {
+        QueryDomain::Metrics => "labels_json",
+        QueryDomain::Logs | QueryDomain::Traces => "attributes_json",
+        QueryDomain::Units | QueryDomain::Fs | QueryDomain::Agents => {
+            return Err(format!(
+                "domain '{domain}' has no JSON attribute column for '{raw}'"
+            ));
+        }
+    };
+    let alias = key.replace(['.', '-'], "_");
+    validate_ident(&alias)?;
+    Ok(Some(AttrTarget {
+        json_col,
+        key: key.to_owned(),
+        alias,
+        is_correlation: key == "correlation_id",
+        is_numeric: crate::conventions::NUMERIC.contains(&key),
+    }))
+}
+
+fn format_attr_predicate(
+    str_expr: &str,
+    num_expr: &str,
+    operator: &str,
+    value: &str,
+    default_numeric: bool,
+) -> String {
+    if operator == "~" {
+        let escaped = value.replace('\'', "''");
+        return format!("CAST({str_expr} AS VARCHAR) LIKE '%{escaped}%'");
+    }
+    let allow_numeric = matches!(operator, ">" | ">=" | "<" | "<=")
+        || (matches!(operator, "=" | "!=") && default_numeric);
+    if allow_numeric {
+        if let Ok(int_val) = value.parse::<i64>() {
+            return format!("{num_expr} {operator} {int_val}");
+        }
+        if let Ok(num) = value.parse::<f64>()
+            && num.is_finite()
+        {
+            let normalized = if num == 0.0 { 0.0 } else { num };
+            return format!("{num_expr} {operator} {normalized}");
+        }
+    }
+    format!("{str_expr} {operator} {}", quote_sql_str(value))
+}
+
+/// Parses one `--where` predicate for a specific telemetry domain, supporting JSON attributes.
+pub fn parse_where_predicate_for_domain(domain: QueryDomain, raw: &str) -> Result<String, String> {
+    let (column, operator, value) = Predicate::split_raw(raw)?;
+    match resolve_attr_target(domain, column)? {
+        None => {
+            validate_ident(column)?;
+            parse_where_predicate(raw)
+        }
+        Some(attr) => Ok(format_attr_predicate(
+            &attr.str_expr(domain),
+            &attr.num_expr(),
+            operator,
+            value,
+            attr.is_numeric,
+        )),
+    }
+}
+
 fn quote_sql_str(val: &str) -> String {
     format!("'{}'", val.replace('\'', "''"))
 }
@@ -217,7 +367,7 @@ struct Predicate<'a> {
 }
 
 impl<'a> Predicate<'a> {
-    fn parse(raw: &'a str) -> Result<Self, String> {
+    fn split_raw(raw: &'a str) -> Result<(&'a str, &'static str, &'a str), String> {
         let trimmed = raw.trim();
         let best = ["!=", ">=", "<=", "=", ">", "<", "~"]
             .into_iter()
@@ -232,12 +382,20 @@ impl<'a> Predicate<'a> {
                 "invalid --where clause '{raw}' (expected col=val, col!=val, col>num, or col~substr)"
             ));
         };
-        let column = trimmed[..pos].trim();
+        Ok((
+            trimmed[..pos].trim(),
+            operator,
+            trimmed[pos + operator.len()..].trim(),
+        ))
+    }
+
+    fn parse(raw: &'a str) -> Result<Self, String> {
+        let (column, operator, value) = Self::split_raw(raw)?;
         validate_ident(column)?;
         Ok(Self {
             column,
             operator,
-            value: trimmed[pos + operator.len()..].trim(),
+            value,
         })
     }
 
@@ -353,8 +511,27 @@ fn parse_agg_expr_inner(raw: &str, domain: Option<QueryDomain>) -> Result<String
         ));
     };
     let col = col.trim();
-    validate_ident(col)?;
     let func = func.trim().to_ascii_lowercase();
+    if let Some(dom) = domain
+        && let Some(attr) = resolve_attr_target(dom, col)?
+    {
+        return match func.as_str() {
+            "sum" => Ok(format!("SUM({}) AS sum_{}", attr.num_expr(), attr.alias)),
+            "min" => Ok(format!("MIN({}) AS min_{}", attr.num_expr(), attr.alias)),
+            "max" => Ok(format!("MAX({}) AS max_{}", attr.num_expr(), attr.alias)),
+            "avg" => Ok(format!("AVG({}) AS avg_{}", attr.num_expr(), attr.alias)),
+            "count" => Ok(format!(
+                "COUNT({}) AS count_{}",
+                attr.str_expr(dom),
+                attr.alias
+            )),
+            "p50" | "p90" | "p95" | "p99" => Err(format!(
+                "percentile requires a numeric {dom} field, but '{col}' is a JSON attribute"
+            )),
+            other => Err(format!("unsupported aggregate '{other}'")),
+        };
+    }
+    validate_ident(col)?;
     let percentile = match func.as_str() {
         "p50" => "0.5",
         "p90" => "0.9",

@@ -6,12 +6,16 @@ pub mod application_result {
     pub use fabric_evidence::application_result::*;
 }
 pub mod arrow_schemas;
+pub mod attribution;
+pub mod changepoint;
+pub mod conventions;
 pub mod evidence_manifest {
     pub use fabric_evidence::evidence_manifest::*;
 }
 pub mod worker_segment {
     pub use fabric_evidence::worker_segment::*;
 }
+pub mod fast_sketch;
 pub mod guide;
 pub mod model;
 pub mod paths;
@@ -36,6 +40,10 @@ pub use arrow_schemas::{
     graph_edges_to_record_batch, logs_to_record_batch, metrics_to_record_batch,
     snapshot_to_record_batch, traces_to_record_batch, units_to_record_batch,
 };
+pub use attribution::{
+    AttributionFinding, AttributionPair, StreamingBivariateAttribution, WelfordCovariance,
+};
+pub use changepoint::{NamedRegimeShift, PageHinkleyCusum, RegimeShiftFinding, ShiftDirection};
 pub use evidence_manifest::{
     ArtifactContentDigest, ArtifactKind, ArtifactReference, AttemptManifest, AttemptManifestDigest,
     AttemptOverride, CanonicalRecordDigest, ClockProvenance, DigestAlgorithm, DigestClaim,
@@ -44,6 +52,7 @@ pub use evidence_manifest::{
     ManifestError, ObservationReference, OriginalArtifactDigest, PhysicalFileDigest,
     ProvenancedTime, RunManifest, RunManifestDigest,
 };
+pub use fast_sketch::FastDDSketch;
 pub use model::{
     AgentSessionRecord, BlameEntry, BlameReport, BlameResource, CgroupSample, CliEnvelope,
     DoctorCheck, DoctorReport, FsChurnEntry, FsEventRecord, GpuDeviceStats, GraphEdgeRecord,

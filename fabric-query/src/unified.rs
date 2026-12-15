@@ -3,8 +3,9 @@
 //! `traces`, `units`, `fs`, and `agents`.
 
 use arrow::array::{
-    Array, ArrayData, ArrayRef, BinaryViewArray, BooleanArray, Float64Array, Int64Array,
-    StringArray, StringViewArray, UInt32Array, UInt64Array, make_array,
+    Array, ArrayData, ArrayRef, BinaryViewArray, BooleanArray, Float64Array, Float64Builder,
+    Int64Array, LargeStringArray, StringArray, StringBuilder, StringViewArray, UInt32Array,
+    UInt64Array, make_array,
 };
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
@@ -18,7 +19,7 @@ use datafusion::execution::memory_pool::{
 };
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{ColumnarValue, Expr, TableType};
+use datafusion::logical_expr::{ColumnarValue, Expr, TableType, Volatility, create_udf};
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -29,6 +30,7 @@ use datafusion::physical_plan::{
     ReplaceChildrenOptions, collect,
 };
 use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::scalar::ScalarValue;
 use fabric_core::arrow_schemas::{
     AGENTS_SCHEMA, FS_EVENTS_SCHEMA, LOGS_SCHEMA, METRICS_SCHEMA, TRACES_SCHEMA, UNITS_SCHEMA,
     agents_to_record_batch, estimate_agents_batch_peak_bytes, estimate_fs_churn_batch_peak_bytes,
@@ -72,7 +74,168 @@ const UNIFIED_POOL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_UNIFIED_QUERY_RESULT_BYTES: usize = 32 * 1024 * 1024;
 const UNIFIED_SPILL_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SPINDLE_PROVENANCE_BYTES: usize = 4 * 1024;
+const MAX_ATTR_JSON_BYTES: usize = 256 * 1024;
 static NEXT_RESULT_BUDGET_EXPR_ID: AtomicU64 = AtomicU64::new(1);
+
+enum Utf8Input<'a> {
+    Scalar(Option<&'a str>),
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+}
+
+impl<'a> Utf8Input<'a> {
+    fn from_columnar(col: &'a ColumnarValue) -> datafusion::common::Result<(Self, Option<usize>)> {
+        match col {
+            ColumnarValue::Scalar(scalar) => match scalar {
+                ScalarValue::Utf8(s) | ScalarValue::LargeUtf8(s) | ScalarValue::Utf8View(s) => {
+                    Ok((Self::Scalar(s.as_deref()), None))
+                }
+                ScalarValue::Null => Ok((Self::Scalar(None), None)),
+                other => Err(DataFusionError::Execution(format!(
+                    "expected UTF-8 attribute scalar argument, got {}",
+                    other.data_type()
+                ))),
+            },
+            ColumnarValue::Array(arr) => {
+                let len = arr.len();
+                if let Some(a) = arr.as_any().downcast_ref::<StringArray>() {
+                    Ok((Self::Utf8(a), Some(len)))
+                } else if let Some(a) = arr.as_any().downcast_ref::<LargeStringArray>() {
+                    Ok((Self::LargeUtf8(a), Some(len)))
+                } else if let Some(a) = arr.as_any().downcast_ref::<StringViewArray>() {
+                    Ok((Self::Utf8View(a), Some(len)))
+                } else if matches!(arr.data_type(), DataType::Null) {
+                    Ok((Self::Scalar(None), Some(len)))
+                } else {
+                    Err(DataFusionError::Execution(format!(
+                        "expected UTF-8 attribute array argument, got {}",
+                        arr.data_type()
+                    )))
+                }
+            }
+        }
+    }
+
+    fn get(&self, idx: usize) -> Option<&str> {
+        match self {
+            Self::Scalar(s) => *s,
+            Self::Utf8(arr) => (!arr.is_null(idx)).then(|| arr.value(idx)),
+            Self::LargeUtf8(arr) => (!arr.is_null(idx)).then(|| arr.value(idx)),
+            Self::Utf8View(arr) => (!arr.is_null(idx)).then(|| arr.value(idx)),
+        }
+    }
+}
+
+fn lookup_json_attr<'a>(root: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if let Some(obj) = root.as_object()
+        && let Some(direct) = obj.get(key)
+    {
+        return Some(direct);
+    }
+    let mut current = root;
+    for segment in key.split('.') {
+        current = current.as_object()?.get(segment)?;
+    }
+    Some(current)
+}
+
+fn extract_json_attr<T>(
+    raw_json: Option<&str>,
+    key: Option<&str>,
+    map_val: impl Fn(&serde_json::Value) -> Option<T>,
+) -> Option<T> {
+    let raw = raw_json?;
+    let key = key?;
+    if raw.is_empty() || raw == "{}" || raw.len() > MAX_ATTR_JSON_BYTES || key.is_empty() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let val = lookup_json_attr(&parsed, key)?;
+    map_val(val)
+}
+
+fn json_value_as_str(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn json_value_as_f64(val: &serde_json::Value) -> Option<f64> {
+    match val {
+        serde_json::Value::Number(n) => n.as_f64().filter(|v| v.is_finite()),
+        serde_json::Value::String(s) => s.parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+fn eval_attr_str(args: &[ColumnarValue]) -> datafusion::common::Result<ColumnarValue> {
+    if args.len() != 2 {
+        return Err(DataFusionError::Execution(
+            "fabric_attr_str expects (json_col, attr_key)".into(),
+        ));
+    }
+    let (json_col, json_len) = Utf8Input::from_columnar(&args[0])?;
+    let (key_col, key_len) = Utf8Input::from_columnar(&args[1])?;
+    let Some(rows) = json_len.or(key_len) else {
+        return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(extract_json_attr(
+            json_col.get(0),
+            key_col.get(0),
+            json_value_as_str,
+        ))));
+    };
+    let mut builder = StringBuilder::with_capacity(rows, rows.saturating_mul(16));
+    for idx in 0..rows {
+        match extract_json_attr(json_col.get(idx), key_col.get(idx), json_value_as_str) {
+            Some(s) => builder.append_value(s),
+            None => builder.append_null(),
+        }
+    }
+    Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+}
+
+fn eval_attr_num(args: &[ColumnarValue]) -> datafusion::common::Result<ColumnarValue> {
+    if args.len() != 2 {
+        return Err(DataFusionError::Execution(
+            "fabric_attr_num expects (json_col, attr_key)".into(),
+        ));
+    }
+    let (json_col, json_len) = Utf8Input::from_columnar(&args[0])?;
+    let (key_col, key_len) = Utf8Input::from_columnar(&args[1])?;
+    let Some(rows) = json_len.or(key_len) else {
+        return Ok(ColumnarValue::Scalar(ScalarValue::Float64(
+            extract_json_attr(json_col.get(0), key_col.get(0), json_value_as_f64),
+        )));
+    };
+    let mut builder = Float64Builder::with_capacity(rows);
+    for idx in 0..rows {
+        match extract_json_attr(json_col.get(idx), key_col.get(idx), json_value_as_f64) {
+            Some(v) => builder.append_value(v),
+            None => builder.append_null(),
+        }
+    }
+    Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+}
+
+fn register_attr_udfs(ctx: &SessionContext) {
+    ctx.register_udf(create_udf(
+        "fabric_attr_str",
+        vec![DataType::Utf8, DataType::Utf8],
+        DataType::Utf8,
+        Volatility::Immutable,
+        Arc::new(eval_attr_str),
+    ));
+    ctx.register_udf(create_udf(
+        "fabric_attr_num",
+        vec![DataType::Utf8, DataType::Utf8],
+        DataType::Float64,
+        Volatility::Immutable,
+        Arc::new(eval_attr_num),
+    ));
+}
 
 struct ResultBudgetState {
     inner: Mutex<(MemoryReservation, usize)>,
@@ -423,6 +586,7 @@ async fn execute_unified_query_once(
         .with_target_partitions(2)
         .set_usize("datafusion.execution.meta_fetch_concurrency", 8);
     let ctx = SessionContext::new_with_config_rt(cfg, env);
+    register_attr_udfs(&ctx);
 
     let default_order = match spec.domain {
         QueryDomain::Metrics => {

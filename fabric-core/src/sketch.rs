@@ -140,6 +140,28 @@ impl DDSketch {
         2.0 * self.gamma.powi(idx) / (1.0 + self.gamma)
     }
 
+    pub(crate) fn populate_from_fast_parts(
+        &mut self,
+        zero_count: u64,
+        negative_count: u64,
+        count: u64,
+        min: f64,
+        max: f64,
+        buckets: Vec<(i32, u64)>,
+    ) {
+        self.zero_count = zero_count;
+        self.negative_count = negative_count;
+        self.count = count;
+        self.min = min;
+        self.max = max;
+        for (idx, freq) in buckets {
+            if freq > 0 {
+                *self.bins.entry(idx).or_insert(0) += freq;
+            }
+        }
+        self.enforce_bin_limit();
+    }
+
     fn enforce_bin_limit(&mut self) {
         while self.bins.len() > self.max_bins {
             let Some((&lowest_k, &lowest_v)) = self.bins.iter().next() else {
