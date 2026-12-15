@@ -42,6 +42,7 @@ mod production_ready;
 mod projection_ready;
 mod receipt_batch;
 mod settings;
+mod sovereign;
 mod spindle_otel_mapping;
 mod table;
 
@@ -129,11 +130,23 @@ enum Commands {
 
 #[derive(Debug, Args)]
 struct QueryArgs {
-    /// Domain: metrics, logs, traces, units, fs, or agents.
+    /// Domain: metrics, logs, traces, units, fs, agents, or sovereign.
     domain: String,
     /// Lookback window relative to now (e.g., 5m, 1h, 7d).
     #[arg(long)]
     since: Option<String>,
+    /// Filter by correlation_id attribute (or context_run_id / trace_id fallback).
+    #[arg(long)]
+    correlation_id: Option<String>,
+    /// Filter by hexcore.warrant_status attribute.
+    #[arg(long)]
+    warrant_status: Option<String>,
+    /// Filter by imprint.canary_verdict attribute.
+    #[arg(long)]
+    canary_verdict: Option<String>,
+    /// Join sovereign lineage across Nomos, Acumen, Imprint, and HexCore.
+    #[arg(long)]
+    sovereign_lineage: bool,
     /// Filter predicates (e.g., slice=agent.slice, value>100, path~synth).
     #[arg(long = "where")]
     where_clauses: Vec<String>,
@@ -207,6 +220,15 @@ struct DriftArgs {
     /// Filter by pillar: freshness, volume, schema, distribution, or lineage.
     #[arg(long)]
     pillar: Option<String>,
+    /// Include sovereign lineage join, changepoints, and bivariate attributions.
+    #[arg(long)]
+    sovereign: bool,
+    /// Filter sovereign drift analysis by correlation_id.
+    #[arg(long)]
+    correlation_id: Option<String>,
+    /// Lookback window for sovereign drift analysis (e.g., 5m, 1h, 7d).
+    #[arg(long)]
+    since: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -357,43 +379,95 @@ async fn run() -> Result<(), String> {
             }
         }
         Commands::Query(args) => {
-            let domain = args.domain.parse::<QueryDomain>()?;
-            let since_ms = match &args.since {
-                Some(raw) => Some(
-                    Utc::now()
-                        .timestamp_millis()
-                        .saturating_sub(parse_duration_ms(raw)?),
-                ),
-                None => None,
-            };
-            let spec = UnifiedQuerySpec {
-                domain,
-                since_ms,
-                where_clauses: args.where_clauses.clone(),
-                group_by: args.group_by.clone(),
-                agg_specs: args.agg.clone(),
-                limit: args.limit,
-            };
-            let (live_metrics, live_snap) = fetch_query_live_context(&layout, &tmp_dir, &spec)?;
-            let res =
-                execute_unified_query(layout.data_dir(), &spec, &live_metrics, live_snap.as_ref())
-                    .await?;
-            match format {
-                OutputFormat::Json => {
-                    let payload = QueryJsonPayload {
-                        domain: res.domain,
-                        row_count: res.row_count,
-                        rows: res.rows,
-                    };
-                    emit_json("query", &payload)
+            let now_ms = Utc::now().timestamp_millis();
+            if args.domain.eq_ignore_ascii_case("sovereign") || args.sovereign_lineage {
+                let spec = sovereign::build_sovereign_query_spec(
+                    now_ms,
+                    args.since.as_deref(),
+                    args.correlation_id.as_deref(),
+                    args.limit,
+                )?;
+                let report = sovereign::run_sovereign_query(
+                    &layout,
+                    &spec,
+                    args.warrant_status.as_deref(),
+                    args.canary_verdict.as_deref(),
+                    &[],
+                    None,
+                )
+                .await?;
+                match format {
+                    OutputFormat::Json => emit_json("query", &report),
+                    OutputFormat::Arrow => Err(
+                        "--arrow is not supported for sovereign lineage queries; use --json or --table"
+                            .into(),
+                    ),
+                    OutputFormat::Table => {
+                        sovereign::print_sovereign_query_table(&report);
+                        Ok(())
+                    }
                 }
-                OutputFormat::Arrow => {
-                    let bytes = encode_batches_to_ipc_stream(&res.schema, &res.batches)?;
-                    write_stdout_bytes(&bytes)
+            } else {
+                let domain = args.domain.parse::<QueryDomain>()?;
+                let since_ms = match &args.since {
+                    Some(raw) => Some(now_ms.saturating_sub(parse_duration_ms(raw)?)),
+                    None => None,
+                };
+                let mut where_clauses = args.where_clauses.clone();
+                for (flag, key, raw_val) in [
+                    ("--correlation-id", "correlation_id", &args.correlation_id),
+                    (
+                        "--warrant-status",
+                        "hexcore.warrant_status",
+                        &args.warrant_status,
+                    ),
+                    (
+                        "--canary-verdict",
+                        "imprint.canary_verdict",
+                        &args.canary_verdict,
+                    ),
+                ] {
+                    if let Some(val) = raw_val {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(format!("{flag} value cannot be empty"));
+                        }
+                        where_clauses.push(format!("{key}={trimmed}"));
+                    }
                 }
-                OutputFormat::Table => {
-                    print_query_table(&res.domain, &res.rows);
-                    Ok(())
+                let spec = UnifiedQuerySpec {
+                    domain,
+                    since_ms,
+                    where_clauses,
+                    group_by: args.group_by.clone(),
+                    agg_specs: args.agg.clone(),
+                    limit: args.limit,
+                };
+                let (live_metrics, live_snap) = fetch_query_live_context(&layout, &tmp_dir, &spec)?;
+                let res = execute_unified_query(
+                    layout.data_dir(),
+                    &spec,
+                    &live_metrics,
+                    live_snap.as_ref(),
+                )
+                .await?;
+                match format {
+                    OutputFormat::Json => {
+                        let payload = QueryJsonPayload {
+                            domain: res.domain,
+                            row_count: res.row_count,
+                            rows: res.rows,
+                        };
+                        emit_json("query", &payload)
+                    }
+                    OutputFormat::Arrow => {
+                        let bytes = encode_batches_to_ipc_stream(&res.schema, &res.batches)?;
+                        write_stdout_bytes(&bytes)
+                    }
+                    OutputFormat::Table => {
+                        print_query_table(&res.domain, &res.rows);
+                        Ok(())
+                    }
                 }
             }
         }
@@ -435,16 +509,39 @@ async fn run() -> Result<(), String> {
                 None => None,
             };
             let report = fetch_drift(&layout, &tmp_dir, pillar)?;
-            match format {
-                OutputFormat::Json => emit_json("drift", &report),
-                OutputFormat::Arrow => {
-                    let batch = drift_to_record_batch(&report)?;
-                    let bytes = encode_batches_to_ipc_stream(&batch.schema(), &[batch])?;
-                    write_stdout_bytes(&bytes)
+            if args.sovereign {
+                let spec = sovereign::build_sovereign_query_spec(
+                    Utc::now().timestamp_millis(),
+                    args.since.as_deref(),
+                    args.correlation_id.as_deref(),
+                    500,
+                )?;
+                let payload =
+                    sovereign::run_sovereign_drift(&layout, report, &spec, pillar, None).await?;
+                match format {
+                    OutputFormat::Json => emit_json("drift", &payload),
+                    OutputFormat::Arrow => {
+                        let batch = drift_to_record_batch(&payload.drift)?;
+                        let bytes = encode_batches_to_ipc_stream(&batch.schema(), &[batch])?;
+                        write_stdout_bytes(&bytes)
+                    }
+                    OutputFormat::Table => {
+                        sovereign::print_sovereign_drift_table(&payload);
+                        Ok(())
+                    }
                 }
-                OutputFormat::Table => {
-                    print_drift_table(&report);
-                    Ok(())
+            } else {
+                match format {
+                    OutputFormat::Json => emit_json("drift", &report),
+                    OutputFormat::Arrow => {
+                        let batch = drift_to_record_batch(&report)?;
+                        let bytes = encode_batches_to_ipc_stream(&batch.schema(), &[batch])?;
+                        write_stdout_bytes(&bytes)
+                    }
+                    OutputFormat::Table => {
+                        print_drift_table(&report);
+                        Ok(())
+                    }
                 }
             }
         }
