@@ -943,6 +943,15 @@ pub fn decode_and_analyze_interference_json(
         let req: InterferenceAnalysisRequest = serde_json::from_str(trimmed).map_err(|e| {
             AblationError::invalid_json("invalid_json", format!("malformed JSON request: {e}"))
         })?;
+        if req.additive_band_bps > MAX_ADDITIVE_BAND_BPS {
+            return Err(AblationError::domain(
+                "additive_band_out_of_bounds",
+                format!(
+                    "additive_band_bps {} exceeds maximum {MAX_ADDITIVE_BAND_BPS}",
+                    req.additive_band_bps
+                ),
+            ));
+        }
         let band = additive_band_bps_override.unwrap_or(req.additive_band_bps);
         analyze_pairwise_interference(&req.records, band)
     } else {

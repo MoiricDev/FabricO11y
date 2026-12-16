@@ -327,11 +327,16 @@ fn run() -> Result<(), String> {
     if let Commands::IngestReceipt(args) = &cli.command {
         std::process::exit(ingest_receipt::run(args, format));
     }
+    let ablation_flags = ablation::GlobalFormatFlags {
+        json: cli.json,
+        table: cli.table,
+        arrow: cli.arrow,
+    };
     if let Commands::IngestAblation(args) = &cli.command {
-        std::process::exit(ablation::run_ingest(args, format, cli.arrow));
+        std::process::exit(ablation::run_ingest(args, format, ablation_flags));
     }
     if let Commands::AnalyzeInterference(args) = &cli.command {
-        std::process::exit(ablation::run_analyze(args, format, cli.arrow));
+        std::process::exit(ablation::run_analyze(args, format, ablation_flags));
     }
     if let Commands::SpindleOtelMapping(args) = &cli.command {
         return spindle_otel_mapping::run(args, format);
