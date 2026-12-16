@@ -7,11 +7,17 @@
 
 pub use admission_kernel::{Phase, Slot, reserve};
 pub use fabric_core::{
-    AttributionFinding, AttributionPair, CivilDate, ColumnType, EnergyMicroJoules, FastDDSketch,
-    FleetEngramAggregator, FleetEngramSample, FleetEngramSummary, PageHinkleyCusum, QueryDomain,
-    RegimeShiftFinding, SignetReceiptError, SignetReceiptSummary, StorageLayout,
-    StreamingBivariateAttribution, UnifiedQuerySpec, build_unified_sql, conventions,
-    decode_signet_receipt, format_rfc3339_ns,
+    AblationError, AblationRecord, AttributionFinding, AttributionPair, CivilDate, ColumnType,
+    EnergyMicroJoules, FastDDSketch, FleetEngramAggregator, FleetEngramSample, FleetEngramSummary,
+    InterferenceAnalysisRequest, InterferenceClass, InterferenceMatrix, InterferenceMetric,
+    MAX_ABLATION_BATCH_RECORDS, MAX_ABLATION_INPUT_BYTES, MAX_ABLATION_METRIC_MAGNITUDE,
+    MAX_ABLATION_RUNG_ID, MAX_ADDITIVE_BAND_BPS, MAX_OVERLAP_BPS, MICRO_UNITS_SCALE,
+    MetricInterference, MetricPolarity, NormalizedAblationRecord, PageHinkleyCusum,
+    PairwiseInterferenceEntry, PostVonNeumannPattern, QueryDomain, RegimeShiftFinding,
+    SignetReceiptError, SignetReceiptSummary, StorageLayout, StreamingBivariateAttribution,
+    UnifiedQuerySpec, analyze_pairwise_interference, build_unified_sql, conventions,
+    decode_ablation_batch_json, decode_ablation_record_json, decode_and_analyze_interference_json,
+    decode_signet_receipt, format_rfc3339_ns, validate_ablation_record,
 };
 pub use fabric_ports::{
     ColumnarQueryRequest, ColumnarQuerySummary, DriftEvaluationOutcome, DriftEvaluationPort,
@@ -169,6 +175,17 @@ pub const CAPABILITY_CATALOG: &[CapabilityDescriptor] = &[
         input_formats: &["args", "parquet"],
         output_formats: &["json", "arrow", "table"],
         complexity: "O(R) streaming evaluation over pinned row groups",
+    },
+    CapabilityDescriptor {
+        id: "ablation-interference-analyzer",
+        owner: "fabric-core::ablation::analyze_pairwise_interference",
+        layer: "core",
+        status: "active",
+        api_surface: "fabric_app::FabricApp::analyze_interference",
+        cli_command: "fabric analyze-interference / fabric ingest-ablation",
+        input_formats: &["json"],
+        output_formats: &["json", "ndjson", "text"],
+        complexity: "O(R log R + P * M) time, O(R + P * M) space",
     },
 ];
 
@@ -365,5 +382,38 @@ impl FabricApp {
             where_clauses: spec.where_clauses.clone(),
             limit: spec.limit,
         })
+    }
+
+    /// Validates and normalizes one structured 4-rung ablation record (`O(K log K)` time, `O(K)` space).
+    pub fn ingest_ablation(
+        record: &AblationRecord,
+    ) -> Result<NormalizedAblationRecord, AblationError> {
+        validate_ablation_record(record)
+    }
+
+    /// Strictly decodes and normalizes a single JSON ablation record or bounded JSON array (`O(N)` time/space).
+    pub fn ingest_ablation_json(
+        raw: &[u8],
+    ) -> Result<Vec<NormalizedAblationRecord>, AblationError> {
+        decode_ablation_batch_json(raw)
+    }
+
+    /// Computes the deterministic pairwise constructive/destructive hardware interference matrix
+    /// (`Delta_AB = M_AB - M_A - M_B + M_0`) in checked integer micro-units / basis points
+    /// (`O(R log R + P * M)` time, `O(R + P * M)` space).
+    pub fn analyze_interference(
+        records: &[AblationRecord],
+        additive_band_bps: u32,
+    ) -> Result<InterferenceMatrix, AblationError> {
+        analyze_pairwise_interference(records, additive_band_bps)
+    }
+
+    /// Strictly decodes a JSON ablation batch or request object and computes the pairwise
+    /// hardware interference matrix (`O(N + R log R + P * M)` time/space).
+    pub fn analyze_interference_json(
+        raw: &[u8],
+        additive_band_bps_override: Option<u32>,
+    ) -> Result<InterferenceMatrix, AblationError> {
+        decode_and_analyze_interference_json(raw, additive_band_bps_override)
     }
 }
