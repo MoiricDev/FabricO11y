@@ -15,6 +15,23 @@ pub const HEXCORE_VOC_ACTION: &str = "hexcore.voc_action";
 pub const IMPRINT_DELTA_NLL_UB_UNATS: &str = "imprint.delta_nll_ub_unats";
 pub const IMPRINT_CANARY_VERDICT: &str = "imprint.canary_verdict";
 
+// Wave 9 Silicon, Energy, Acumen, Mesh, and Hardware Health conventions.
+pub const SILICON_PHASE: &str = "silicon.phase";
+pub const ENERGY_JOULES_PER_TOKEN: &str = "energy.joules_per_token";
+pub const ENERGY_JOULES_PER_WARRANT: &str = "energy.joules_per_warrant";
+pub const ACUMEN_L2_PERSIST_BYTES: &str = "acumen.l2_persist_bytes";
+pub const ACUMEN_ELASTIC_T0_FASTPATH_RATIO_PPM: &str = "acumen.elastic_t0_fastpath_ratio_ppm";
+pub const ACUMEN_SPEC_ACCEPT_LEN: &str = "acumen.spec_accept_len";
+pub const ACUMEN_QUEST_KV_RATIO_PPM: &str = "acumen.quest_kv_ratio_ppm";
+pub const MESH_RTT_US: &str = "mesh.rtt_us";
+pub const MESH_TOPLOC_VERDICT: &str = "mesh.toploc_verdict";
+pub const MESH_FALLBACK_T2_COUNT: &str = "mesh.fallback_t2_count";
+pub const HARDWARE_COMPONENT: &str = "hardware.component";
+pub const HARDWARE_SYMPTOM: &str = "hardware.symptom";
+pub const HARDWARE_SMID_OR_CORE: &str = "hardware.smid_or_core";
+pub const HARDWARE_ACCOMMODATION: &str = "hardware.accommodation";
+pub const HARDWARE_QUARANTINED_PAGES: &str = "hardware.quarantined_pages";
+
 pub const NUMERIC: &[&str] = &[
     "accelerator.clock_mhz",
     "acumen.t0_hits",
@@ -23,6 +40,15 @@ pub const NUMERIC: &[&str] = &[
     "acumen.top32_entropy_unats",
     "acumen.router_dispersion_ppm",
     "acumen.vsa_cycle_q16",
+    "acumen.l2_persist_bytes",
+    "acumen.elastic_t0_fastpath_ratio_ppm",
+    "acumen.spec_accept_len",
+    "acumen.quest_kv_ratio_ppm",
+    "energy.joules_per_token",
+    "energy.joules_per_warrant",
+    "mesh.rtt_us",
+    "mesh.fallback_t2_count",
+    "hardware.quarantined_pages",
     "imprint.delta_nll_ub_unats",
     "execution.duration_ms",
     "execution.step_count",

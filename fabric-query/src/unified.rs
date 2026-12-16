@@ -1,36 +1,17 @@
-//! Unified DataFusion/Arrow query engine spanning live state, `HotMetricRing`,
+//! Unified Sans-I/O columnar Arrow query engine spanning live state, `HotMetricRing`,
 //! and ZSTD date-partitioned Parquet partitions across `metrics`, `logs`,
 //! `traces`, `units`, `fs`, and `agents`.
 
+use crate::columnar::ColumnarExecutor;
+use crate::columnar_plan::CompiledPlan;
+use crate::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryReservation};
 use arrow::array::{
-    Array, ArrayData, ArrayRef, BinaryViewArray, BooleanArray, Float64Array, Float64Builder,
-    Int64Array, LargeStringArray, StringArray, StringBuilder, StringViewArray, UInt32Array,
-    UInt64Array, make_array,
+    Array, ArrayData, ArrayRef, BinaryViewArray, BooleanArray, Float64Array, Int64Array,
+    StringArray, StringViewArray, UInt32Array, UInt64Array, make_array,
 };
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::DataFusionError;
-use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-use datafusion::execution::memory_pool::{
-    GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
-};
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{ColumnarValue, Expr, TableType, Volatility, create_udf};
-use datafusion::physical_expr::EquivalenceProperties;
-use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
-use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
-use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PhysicalExpr, PlanProperties,
-    ReplaceChildrenOptions, collect,
-};
-use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion::scalar::ScalarValue;
 use fabric_core::arrow_schemas::{
     AGENTS_SCHEMA, FS_EVENTS_SCHEMA, LOGS_SCHEMA, METRICS_SCHEMA, TRACES_SCHEMA, UNITS_SCHEMA,
     agents_to_record_batch, estimate_agents_batch_peak_bytes, estimate_fs_churn_batch_peak_bytes,
@@ -62,321 +43,15 @@ use parquet::arrow::push_decoder::PushBuffers;
 use parquet::basic::Type as ParquetPhysicalType;
 use parquet::file::metadata::{ParquetMetaDataReader, RowGroupMetaData};
 use parquet::file::reader::ChunkReader;
-use std::fmt;
-use std::future::Future;
-use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const UNIFIED_POOL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_UNIFIED_QUERY_RESULT_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(test)]
 const UNIFIED_SPILL_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SPINDLE_PROVENANCE_BYTES: usize = 4 * 1024;
-const MAX_ATTR_JSON_BYTES: usize = 256 * 1024;
-static NEXT_RESULT_BUDGET_EXPR_ID: AtomicU64 = AtomicU64::new(1);
-
-enum Utf8Input<'a> {
-    Scalar(Option<&'a str>),
-    Utf8(&'a StringArray),
-    LargeUtf8(&'a LargeStringArray),
-    Utf8View(&'a StringViewArray),
-}
-
-impl<'a> Utf8Input<'a> {
-    fn from_columnar(col: &'a ColumnarValue) -> datafusion::common::Result<(Self, Option<usize>)> {
-        match col {
-            ColumnarValue::Scalar(scalar) => match scalar {
-                ScalarValue::Utf8(s) | ScalarValue::LargeUtf8(s) | ScalarValue::Utf8View(s) => {
-                    Ok((Self::Scalar(s.as_deref()), None))
-                }
-                ScalarValue::Null => Ok((Self::Scalar(None), None)),
-                other => Err(DataFusionError::Execution(format!(
-                    "expected UTF-8 attribute scalar argument, got {}",
-                    other.data_type()
-                ))),
-            },
-            ColumnarValue::Array(arr) => {
-                let len = arr.len();
-                if let Some(a) = arr.as_any().downcast_ref::<StringArray>() {
-                    Ok((Self::Utf8(a), Some(len)))
-                } else if let Some(a) = arr.as_any().downcast_ref::<LargeStringArray>() {
-                    Ok((Self::LargeUtf8(a), Some(len)))
-                } else if let Some(a) = arr.as_any().downcast_ref::<StringViewArray>() {
-                    Ok((Self::Utf8View(a), Some(len)))
-                } else if matches!(arr.data_type(), DataType::Null) {
-                    Ok((Self::Scalar(None), Some(len)))
-                } else {
-                    Err(DataFusionError::Execution(format!(
-                        "expected UTF-8 attribute array argument, got {}",
-                        arr.data_type()
-                    )))
-                }
-            }
-        }
-    }
-
-    fn get(&self, idx: usize) -> Option<&str> {
-        match self {
-            Self::Scalar(s) => *s,
-            Self::Utf8(arr) => (!arr.is_null(idx)).then(|| arr.value(idx)),
-            Self::LargeUtf8(arr) => (!arr.is_null(idx)).then(|| arr.value(idx)),
-            Self::Utf8View(arr) => (!arr.is_null(idx)).then(|| arr.value(idx)),
-        }
-    }
-}
-
-fn lookup_json_attr<'a>(root: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-    if let Some(obj) = root.as_object()
-        && let Some(direct) = obj.get(key)
-    {
-        return Some(direct);
-    }
-    let mut current = root;
-    for segment in key.split('.') {
-        current = current.as_object()?.get(segment)?;
-    }
-    Some(current)
-}
-
-fn extract_json_attr<T>(
-    raw_json: Option<&str>,
-    key: Option<&str>,
-    map_val: impl Fn(&serde_json::Value) -> Option<T>,
-) -> Option<T> {
-    let raw = raw_json?;
-    let key = key?;
-    if raw.is_empty() || raw == "{}" || raw.len() > MAX_ATTR_JSON_BYTES || key.is_empty() {
-        return None;
-    }
-    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let val = lookup_json_attr(&parsed, key)?;
-    map_val(val)
-}
-
-fn json_value_as_str(val: &serde_json::Value) -> Option<String> {
-    match val {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Number(n) => Some(n.to_string()),
-        serde_json::Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
-}
-
-fn json_value_as_f64(val: &serde_json::Value) -> Option<f64> {
-    match val {
-        serde_json::Value::Number(n) => n.as_f64().filter(|v| v.is_finite()),
-        serde_json::Value::String(s) => s.parse::<f64>().ok().filter(|v| v.is_finite()),
-        _ => None,
-    }
-}
-
-fn eval_attr_str(args: &[ColumnarValue]) -> datafusion::common::Result<ColumnarValue> {
-    if args.len() != 2 {
-        return Err(DataFusionError::Execution(
-            "fabric_attr_str expects (json_col, attr_key)".into(),
-        ));
-    }
-    let (json_col, json_len) = Utf8Input::from_columnar(&args[0])?;
-    let (key_col, key_len) = Utf8Input::from_columnar(&args[1])?;
-    let Some(rows) = json_len.or(key_len) else {
-        return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(extract_json_attr(
-            json_col.get(0),
-            key_col.get(0),
-            json_value_as_str,
-        ))));
-    };
-    let mut builder = StringBuilder::with_capacity(rows, rows.saturating_mul(16));
-    for idx in 0..rows {
-        match extract_json_attr(json_col.get(idx), key_col.get(idx), json_value_as_str) {
-            Some(s) => builder.append_value(s),
-            None => builder.append_null(),
-        }
-    }
-    Ok(ColumnarValue::Array(Arc::new(builder.finish())))
-}
-
-fn eval_attr_num(args: &[ColumnarValue]) -> datafusion::common::Result<ColumnarValue> {
-    if args.len() != 2 {
-        return Err(DataFusionError::Execution(
-            "fabric_attr_num expects (json_col, attr_key)".into(),
-        ));
-    }
-    let (json_col, json_len) = Utf8Input::from_columnar(&args[0])?;
-    let (key_col, key_len) = Utf8Input::from_columnar(&args[1])?;
-    let Some(rows) = json_len.or(key_len) else {
-        return Ok(ColumnarValue::Scalar(ScalarValue::Float64(
-            extract_json_attr(json_col.get(0), key_col.get(0), json_value_as_f64),
-        )));
-    };
-    let mut builder = Float64Builder::with_capacity(rows);
-    for idx in 0..rows {
-        match extract_json_attr(json_col.get(idx), key_col.get(idx), json_value_as_f64) {
-            Some(v) => builder.append_value(v),
-            None => builder.append_null(),
-        }
-    }
-    Ok(ColumnarValue::Array(Arc::new(builder.finish())))
-}
-
-fn register_attr_udfs(ctx: &SessionContext) {
-    ctx.register_udf(create_udf(
-        "fabric_attr_str",
-        vec![DataType::Utf8, DataType::Utf8],
-        DataType::Utf8,
-        Volatility::Immutable,
-        Arc::new(eval_attr_str),
-    ));
-    ctx.register_udf(create_udf(
-        "fabric_attr_num",
-        vec![DataType::Utf8, DataType::Utf8],
-        DataType::Float64,
-        Volatility::Immutable,
-        Arc::new(eval_attr_num),
-    ));
-}
-
-struct ResultBudgetState {
-    inner: Mutex<(MemoryReservation, usize)>,
-    max_bytes: usize,
-}
-
-impl fmt::Debug for ResultBudgetState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ResultBudgetState")
-            .field("max_bytes", &self.max_bytes)
-            .finish()
-    }
-}
-
-impl ResultBudgetState {
-    fn new(reservation: MemoryReservation, max_bytes: usize) -> Self {
-        Self {
-            inner: Mutex::new((reservation, 0)),
-            max_bytes,
-        }
-    }
-
-    fn reserve_batch(&self, batch: &RecordBatch) -> datafusion::common::Result<()> {
-        let need = estimate_retained_batch_and_json_bytes(batch);
-        let mut guard = self.inner.lock().map_err(|_| {
-            DataFusionError::Internal("unified query result budget mutex poisoned".to_owned())
-        })?;
-        let next_used = guard
-            .1
-            .checked_add(need)
-            .filter(|&u| u <= self.max_bytes)
-            .ok_or_else(|| {
-                DataFusionError::ResourcesExhausted(format!(
-                    "unified query result exceeds maximum retained budget ({} bytes)",
-                    self.max_bytes
-                ))
-            })?;
-        guard.0.try_grow(need)?;
-        guard.1 = next_used;
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-struct ResultBudgetExpr {
-    id: u64,
-    col_idx: usize,
-    field: FieldRef,
-    state: Arc<ResultBudgetState>,
-}
-
-impl PartialEq for ResultBudgetExpr {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.col_idx == other.col_idx
-    }
-}
-
-impl Eq for ResultBudgetExpr {}
-
-impl Hash for ResultBudgetExpr {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-        self.col_idx.hash(state);
-    }
-}
-
-impl fmt::Display for ResultBudgetExpr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}@{}", self.field.name(), self.col_idx)
-    }
-}
-
-impl PhysicalExpr for ResultBudgetExpr {
-    fn data_type(&self, _input_schema: &Schema) -> datafusion::common::Result<DataType> {
-        Ok(self.field.data_type().clone())
-    }
-
-    fn nullable(&self, _input_schema: &Schema) -> datafusion::common::Result<bool> {
-        Ok(self.field.is_nullable())
-    }
-
-    fn return_field(&self, _input_schema: &Schema) -> datafusion::common::Result<FieldRef> {
-        Ok(Arc::clone(&self.field))
-    }
-
-    fn evaluate(&self, batch: &RecordBatch) -> datafusion::common::Result<ColumnarValue> {
-        let col = batch.columns().get(self.col_idx).ok_or_else(|| {
-            DataFusionError::Internal(format!(
-                "ResultBudgetExpr column index {} out of bounds for {}-column batch",
-                self.col_idx,
-                batch.num_columns()
-            ))
-        })?;
-        self.state.reserve_batch(batch)?;
-        Ok(ColumnarValue::Array(Arc::clone(col)))
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
-        Vec::new()
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn PhysicalExpr>>,
-    ) -> datafusion::common::Result<Arc<dyn PhysicalExpr>> {
-        if !children.is_empty() {
-            return Err(DataFusionError::Internal(
-                "ResultBudgetExpr does not accept children".to_owned(),
-            ));
-        }
-        Ok(self)
-    }
-
-    fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.field.name())
-    }
-
-    fn is_volatile_node(&self) -> bool {
-        true
-    }
-}
-
-fn batch_json_cell_strings_bytes(batch: &RecordBatch) -> usize {
-    let mut json_string_bytes = 0_usize;
-    for col in batch.columns() {
-        if let Some(sa) = col.as_any().downcast_ref::<StringArray>() {
-            for row_idx in 0..batch.num_rows() {
-                if !sa.is_null(row_idx) {
-                    json_string_bytes = json_string_bytes.saturating_add(sa.value(row_idx).len());
-                }
-            }
-        } else if let Some(sv) = col.as_any().downcast_ref::<StringViewArray>() {
-            for row_idx in 0..batch.num_rows() {
-                if !sv.is_null(row_idx) {
-                    json_string_bytes = json_string_bytes.saturating_add(sv.value(row_idx).len());
-                }
-            }
-        }
-    }
-    json_string_bytes
-}
 
 fn per_row_json_map_overhead(schema: &Schema) -> usize {
     96_usize
@@ -388,20 +63,6 @@ fn per_row_json_map_overhead(schema: &Schema) -> usize {
                 .map(|f| f.name().len().saturating_add(128))
                 .fold(0_usize, usize::saturating_add),
         )
-}
-
-fn estimate_retained_batch_and_json_bytes(batch: &RecordBatch) -> usize {
-    let arrow_bytes = batch.get_array_memory_size();
-    if batch.num_rows() == 0 {
-        return arrow_bytes;
-    }
-    let per_batch_overhead = 256_usize.saturating_add(batch.num_columns().saturating_mul(128));
-    let per_row_overhead = per_row_json_map_overhead(batch.schema().as_ref());
-    let json_string_bytes = batch_json_cell_strings_bytes(batch);
-    arrow_bytes
-        .saturating_add(per_batch_overhead)
-        .saturating_add(batch.num_rows().saturating_mul(per_row_overhead))
-        .saturating_add(json_string_bytes)
 }
 
 /// Output returned by `execute_unified_query` in both JSON and Arrow forms.
@@ -422,8 +83,18 @@ fn is_missing_file_error(err: &str) -> bool {
         || err.contains("changed concurrently during open")
 }
 
-/// Executes a bounded DataFusion/Arrow query over persisted Parquet + live ring/snapshot telemetry.
+/// Executes a bounded Sans-I/O columnar Arrow query over persisted Parquet + live telemetry.
 pub async fn execute_unified_query(
+    data_dir: &Path,
+    spec: &UnifiedQuerySpec,
+    live_metrics: &[MetricPoint],
+    live_snapshot: Option<&HostSnapshot>,
+) -> Result<UnifiedQueryResult, String> {
+    execute_unified_query_sync(data_dir, spec, live_metrics, live_snapshot)
+}
+
+/// Synchronous entry point for `execute_unified_query` (zero async runtime dependency).
+pub fn execute_unified_query_sync(
     data_dir: &Path,
     spec: &UnifiedQuerySpec,
     live_metrics: &[MetricPoint],
@@ -431,11 +102,11 @@ pub async fn execute_unified_query(
 ) -> Result<UnifiedQueryResult, String> {
     let mut last_err = None;
     for attempt in 0..3 {
-        match execute_unified_query_once(data_dir, spec, live_metrics, live_snapshot).await {
+        match execute_unified_query_once(data_dir, spec, live_metrics, live_snapshot) {
             Ok(res) => return Ok(res),
             Err(err) if attempt < 2 && is_missing_file_error(&err) => {
                 last_err = Some(err);
-                tokio::task::yield_now().await;
+                std::thread::yield_now();
             }
             Err(err) => return Err(err),
         }
@@ -452,6 +123,16 @@ pub async fn probe_spindle_projection(
     timestamp_ms: i64,
     key: &SpindleProvenance,
 ) -> Result<bool, String> {
+    probe_spindle_projection_sync(layout, domain, timestamp_ms, key)
+}
+
+/// Synchronous entry point for `probe_spindle_projection` (zero async runtime dependency).
+pub fn probe_spindle_projection_sync(
+    layout: &StorageLayout,
+    domain: QueryDomain,
+    timestamp_ms: i64,
+    key: &SpindleProvenance,
+) -> Result<bool, String> {
     let (domain, schema) = match domain {
         QueryDomain::Metrics => ("metrics", METRICS_SCHEMA.clone()),
         QueryDomain::Logs => ("logs", LOGS_SCHEMA.clone()),
@@ -459,20 +140,10 @@ pub async fn probe_spindle_projection(
         _ => return Err("unsupported Spindle projection domain".to_owned()),
     };
     let olap = OlapParquetStore::new(layout.clone());
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(UNIFIED_POOL_BYTES));
+    let pool = Arc::new(GreedyMemoryPool::new(UNIFIED_POOL_BYTES));
     let budget = Arc::new(SnapshotBudgetGuard::new(
         MemoryConsumer::new("SpindleProjectionSnapshot").register(&pool),
     ));
-    let context = SessionContext::new_with_config_rt(
-        SessionConfig::new().with_target_partitions(1),
-        RuntimeEnvBuilder::new()
-            .with_memory_pool(pool)
-            .with_disk_manager_builder(
-                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
-            )
-            .build_arc()
-            .map_err(|err| err.to_string())?,
-    );
 
     for attempt in 0..3 {
         let result = probe_spindle_projection_once(
@@ -482,12 +153,11 @@ pub async fn probe_spindle_projection(
             timestamp_ms,
             key,
             &budget,
-            &context,
-        )
-        .await;
+            &pool,
+        );
         match result {
             Err(err) if attempt < 2 && is_missing_file_error(&err) => {
-                tokio::task::yield_now().await;
+                std::thread::yield_now();
             }
             result => return result,
         }
@@ -495,14 +165,14 @@ pub async fn probe_spindle_projection(
     unreachable!("the last attempt always returns")
 }
 
-async fn probe_spindle_projection_once(
+fn probe_spindle_projection_once(
     olap: &OlapParquetStore,
     domain: &str,
     schema: &SchemaRef,
     timestamp_ms: i64,
     key: &SpindleProvenance,
     budget: &Arc<SnapshotBudgetGuard>,
-    context: &SessionContext,
+    pool: &Arc<GreedyMemoryPool>,
 ) -> Result<bool, String> {
     // The collector replaces timestamps rounded down to zero before choosing
     // a partition. Their original Spindle payload cannot identify that day.
@@ -529,13 +199,10 @@ async fn probe_spindle_projection_once(
         None,
         Some(Arc::clone(budget)),
         true,
-    )
-    .map_err(|err| err.to_string())?;
-    let mut stream = plan
-        .execute(0, context.task_ctx())
-        .map_err(|err| err.to_string())?;
-    while let Some(batch) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-        let batch = batch.map_err(|err| err.to_string())?;
+    )?;
+    let stream = plan.execute(0, pool)?;
+    for batch_res in stream {
+        let batch = batch_res?;
         let column = batch
             .column_by_name(SPINDLE_PROVENANCE_COLUMN)
             .and_then(|column| column.as_any().downcast_ref::<StringArray>())
@@ -554,7 +221,7 @@ async fn probe_spindle_projection_once(
     Ok(false)
 }
 
-async fn execute_unified_query_once(
+fn execute_unified_query_once(
     data_dir: &Path,
     spec: &UnifiedQuerySpec,
     live_metrics: &[MetricPoint],
@@ -562,159 +229,151 @@ async fn execute_unified_query_once(
 ) -> Result<UnifiedQueryResult, String> {
     let layout = validated_storage_layout(data_dir)?;
     fabric_store::validate_non_tmp_path_on_disk(&layout.olap_dir()).map_err(|e| e.to_string())?;
-    let spill_dir = fabric_store::ensure_durable_layout_subdir(&layout, &layout.spill_dir())?;
-    let olap = OlapParquetStore::new(layout.clone());
+    let _spill_dir = fabric_store::ensure_durable_layout_subdir(&layout, &layout.spill_dir())?;
+    let olap = OlapParquetStore::new(layout);
 
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(UNIFIED_POOL_BYTES));
-    let mut live_input_res = MemoryConsumer::new("UnifiedQueryLiveInput").register(&pool);
+    let pool = Arc::new(GreedyMemoryPool::new(UNIFIED_POOL_BYTES));
+    let live_input_res = MemoryConsumer::new("UnifiedQueryLiveInput").register(&pool);
     let snapshot_budget = Arc::new(SnapshotBudgetGuard::new(
         MemoryConsumer::new("UnifiedQuerySnapshot").register(&pool),
     ));
-    let result_budget = Arc::new(ResultBudgetState::new(
-        MemoryConsumer::new("UnifiedQueryResult").register(&pool),
-        MAX_UNIFIED_QUERY_RESULT_BYTES,
-    ));
 
-    let env = RuntimeEnvBuilder::new()
-        .with_memory_pool(pool)
-        .with_temp_file_path(spill_dir)
-        .with_max_temp_directory_size(UNIFIED_SPILL_BYTES)
-        .build_arc()
-        .map_err(|e| e.to_string())?;
-
-    let cfg = SessionConfig::new()
-        .with_target_partitions(2)
-        .set_usize("datafusion.execution.meta_fetch_concurrency", 8);
-    let ctx = SessionContext::new_with_config_rt(cfg, env);
-    register_attr_udfs(&ctx);
-
-    let default_order = match spec.domain {
+    let (default_order, parquet_files, live_batch, full_schema) = match spec.domain {
         QueryDomain::Metrics => {
-            register_metrics_table(
-                &ctx,
-                &olap,
-                spec.since_ms,
-                live_metrics,
-                &mut live_input_res,
-                &snapshot_budget,
+            let live_batch = if live_metrics.is_empty() {
+                None
+            } else {
+                let peak_bytes = estimate_metrics_batch_peak_bytes(live_metrics);
+                live_input_res.try_resize(peak_bytes)?;
+                let batch = metrics_to_record_batch(live_metrics)?;
+                live_input_res.try_resize(retained_record_batch_bytes(&batch))?;
+                Some(batch)
+            };
+            let files =
+                discover_bounded_snapshot(&olap, "metrics", spec.since_ms, &snapshot_budget)?;
+            (
+                Some("timestamp_ms DESC"),
+                files,
+                live_batch,
+                METRICS_SCHEMA.clone(),
             )
-            .await?;
-            Some("timestamp_ms DESC")
         }
         QueryDomain::Logs => {
-            register_parquet_or_empty(
-                &ctx,
-                &olap,
-                "logs",
-                spec.since_ms,
-                LOGS_SCHEMA.clone(),
-                &snapshot_budget,
-            )?;
-            Some("timestamp_ms DESC")
+            let files = discover_bounded_snapshot(&olap, "logs", spec.since_ms, &snapshot_budget)?;
+            (Some("timestamp_ms DESC"), files, None, LOGS_SCHEMA.clone())
         }
         QueryDomain::Traces => {
-            register_parquet_or_empty(
-                &ctx,
-                &olap,
-                "traces",
-                spec.since_ms,
+            let files =
+                discover_bounded_snapshot(&olap, "traces", spec.since_ms, &snapshot_budget)?;
+            (
+                Some("timestamp_ms DESC"),
+                files,
+                None,
                 TRACES_SCHEMA.clone(),
-                &snapshot_budget,
-            )?;
-            Some("timestamp_ms DESC")
+            )
         }
         QueryDomain::Fs => {
-            register_fs_table(
-                &ctx,
-                &olap,
-                spec.since_ms,
-                live_snapshot,
-                &mut live_input_res,
-                &snapshot_budget,
+            let live_batch = match live_snapshot.filter(|s| !s.fs_churn.is_empty()) {
+                Some(s) => {
+                    let peak_bytes = estimate_fs_churn_batch_peak_bytes(&s.fs_churn);
+                    live_input_res.try_resize(peak_bytes)?;
+                    let batch = fs_churn_to_record_batch(s.timestamp_unix_ms, &s.fs_churn)?;
+                    live_input_res.try_resize(retained_record_batch_bytes(&batch))?;
+                    Some(batch)
+                }
+                None => None,
+            };
+            let files =
+                discover_bounded_snapshot(&olap, "fs_events", spec.since_ms, &snapshot_budget)?;
+            (
+                Some("size_bytes DESC, timestamp_ms DESC"),
+                files,
+                live_batch,
+                FS_EVENTS_SCHEMA.clone(),
             )
-            .await?;
-            Some("size_bytes DESC, timestamp_ms DESC")
         }
         QueryDomain::Units => {
             let batch = match live_snapshot {
                 Some(snap) if !snap.units.is_empty() => {
                     let peak_bytes = estimate_units_batch_peak_bytes(&snap.units);
-                    live_input_res
-                        .try_resize(peak_bytes)
-                        .map_err(|e| e.to_string())?;
+                    live_input_res.try_resize(peak_bytes)?;
                     let batch = units_to_record_batch(&snap.units)?;
-                    live_input_res
-                        .try_resize(retained_record_batch_bytes(&batch))
-                        .map_err(|e| e.to_string())?;
-                    batch
+                    live_input_res.try_resize(retained_record_batch_bytes(&batch))?;
+                    Some(batch)
                 }
-                _ => RecordBatch::new_empty(UNITS_SCHEMA.clone()),
+                _ => None,
             };
-            ctx.register_batch("t", batch).map_err(|e| e.to_string())?;
-            Some("memory_current_bytes DESC, name ASC")
+            (
+                Some("memory_current_bytes DESC, name ASC"),
+                Vec::new(),
+                batch,
+                UNITS_SCHEMA.clone(),
+            )
         }
         QueryDomain::Agents => {
             let batch = match live_snapshot {
                 Some(snap) if !snap.agents.is_empty() => {
                     let peak_bytes = estimate_agents_batch_peak_bytes(&snap.agents);
-                    live_input_res
-                        .try_resize(peak_bytes)
-                        .map_err(|e| e.to_string())?;
+                    live_input_res.try_resize(peak_bytes)?;
                     let batch = agents_to_record_batch(&snap.agents)?;
-                    live_input_res
-                        .try_resize(retained_record_batch_bytes(&batch))
-                        .map_err(|e| e.to_string())?;
-                    batch
+                    live_input_res.try_resize(retained_record_batch_bytes(&batch))?;
+                    Some(batch)
                 }
-                _ => RecordBatch::new_empty(AGENTS_SCHEMA.clone()),
+                _ => None,
             };
-            ctx.register_batch("t", batch).map_err(|e| e.to_string())?;
-            Some("rss_bytes DESC, session_id ASC")
+            (
+                Some("rss_bytes DESC, session_id ASC"),
+                Vec::new(),
+                batch,
+                AGENTS_SCHEMA.clone(),
+            )
         }
     };
 
-    let sql = build_unified_sql(spec, default_order)?;
-    let df = ctx
-        .sql(&sql)
-        .await
-        .map_err(|e| format!("query error: {e}"))?;
-    let schema = Arc::new(df.schema().as_arrow().clone());
-    let plan = df.create_physical_plan().await.map_err(|e| e.to_string())?;
-    let plan_schema = plan.schema();
-    let guarded_plan: Arc<dyn ExecutionPlan> = if let Some(first_field) =
-        plan_schema.fields().first()
-    {
-        let mut proj_exprs = Vec::with_capacity(plan_schema.fields().len());
-        proj_exprs.push(ProjectionExpr {
-            expr: Arc::new(ResultBudgetExpr {
-                id: NEXT_RESULT_BUDGET_EXPR_ID.fetch_add(1, Ordering::Relaxed),
-                col_idx: 0,
-                field: Arc::clone(first_field),
-                state: Arc::clone(&result_budget),
-            }) as Arc<dyn PhysicalExpr>,
-            alias: first_field.name().clone(),
-        });
-        for (idx, field) in plan_schema.fields().iter().enumerate().skip(1) {
-            proj_exprs.push(ProjectionExpr {
-                expr: Arc::new(Column::new(field.name(), idx)) as Arc<dyn PhysicalExpr>,
-                alias: field.name().clone(),
-            });
+    let has_parquet = !parquet_files.is_empty();
+    let dedup_union = has_parquet && live_batch.is_some();
+    let plan = CompiledPlan::compile(spec, default_order, dedup_union)?;
+    let projection = plan.projection.clone();
+    let mut executor =
+        ColumnarExecutor::new(plan, dedup_union, &pool, MAX_UNIFIED_QUERY_RESULT_BYTES);
+
+    if has_parquet {
+        let partitions = partition_pinned_files(parquet_files, 2, Some(&snapshot_budget))?;
+        let part_count = partitions.len();
+        let exec = PinnedParquetExec::try_new_with_budget(
+            full_schema,
+            partitions,
+            projection.clone(),
+            None,
+            Some(Arc::clone(&snapshot_budget)),
+        )?;
+        for part_idx in 0..part_count {
+            if executor.is_saturated() {
+                break;
+            }
+            let stream = exec.execute(part_idx, &pool)?;
+            for batch_res in stream {
+                let batch = batch_res?;
+                executor.ingest_batch(&batch, projection.as_deref())?;
+                if executor.is_saturated() {
+                    break;
+                }
+            }
         }
-        Arc::new(
-            ProjectionExec::try_new_with_schema_metadata(proj_exprs, plan, plan_schema.as_ref())
-                .map_err(|e| e.to_string())?,
-        )
     } else {
-        plan
-    };
-    let batches = collect(guarded_plan, ctx.task_ctx())
-        .await
-        .map_err(|e| e.to_string())?;
-    drop(ctx);
+        snapshot_budget.free();
+    }
+
+    if let Some(batch) = live_batch
+        && !executor.is_saturated()
+    {
+        executor.ingest_batch(&batch, None)?;
+    }
+
+    let (schema, batches) = executor.finish()?;
     drop(live_input_res);
     drop(snapshot_budget);
     let rows = batches_to_json_rows_bounded(&batches, MAX_UNIFIED_QUERY_RESULT_BYTES)?;
-    drop(result_budget);
 
     Ok(UnifiedQueryResult {
         domain: spec.domain.to_string(),
@@ -725,19 +384,16 @@ async fn execute_unified_query_once(
     })
 }
 
-fn normalize_batch_schema(
-    batch: RecordBatch,
-    expected: &SchemaRef,
-) -> datafusion::common::Result<RecordBatch> {
+fn normalize_batch_schema(batch: RecordBatch, expected: &SchemaRef) -> Result<RecordBatch, String> {
     if batch.schema().as_ref() == expected.as_ref() {
         return Ok(batch);
     }
     if batch.num_columns() != expected.fields().len() {
-        return Err(DataFusionError::Execution(format!(
+        return Err(format!(
             "parquet batch column count {} does not match expected schema width {}",
             batch.num_columns(),
             expected.fields().len()
-        )));
+        ));
     }
     let cols: Vec<ArrayRef> = batch
         .columns()
@@ -747,11 +403,11 @@ fn normalize_batch_schema(
             if col.data_type() == field.data_type() {
                 Ok(Arc::clone(col))
             } else {
-                cast(col.as_ref(), field.data_type()).map_err(DataFusionError::from)
+                cast(col.as_ref(), field.data_type()).map_err(|e| e.to_string())
             }
         })
-        .collect::<datafusion::common::Result<Vec<_>>>()?;
-    RecordBatch::try_new(Arc::clone(expected), cols).map_err(DataFusionError::from)
+        .collect::<Result<Vec<_>, String>>()?;
+    RecordBatch::try_new(Arc::clone(expected), cols).map_err(|e| e.to_string())
 }
 
 const PINNED_READER_RESERVATION_BYTES: usize = 16 * 1024;
@@ -763,32 +419,27 @@ const PINNED_TARGET_BATCH_BYTES: usize = 256 * 1024;
 fn load_verified_arrow_reader_metadata(
     file: &std::fs::File,
     footer_res: &MemoryReservation,
-) -> datafusion::common::Result<(u64, usize, ArrowReaderMetadata)> {
-    let (file_len, footer_len) =
-        inspect_parquet_footer_bounds(file).map_err(DataFusionError::Execution)?;
+) -> Result<(u64, usize, ArrowReaderMetadata), String> {
+    let (file_len, footer_len) = inspect_parquet_footer_bounds(file)?;
     footer_res.try_resize(footer_len.saturating_add(PINNED_FOOTER_MIN_BYTES))?;
-    let footer_bytes = read_parquet_footer_slice(file, file_len, footer_len)
-        .map_err(DataFusionError::Execution)?;
-    let scan =
-        scan_parquet_thrift_footer_slice(&footer_bytes).map_err(DataFusionError::Execution)?;
+    let footer_bytes = read_parquet_footer_slice(file, file_len, footer_len)?;
+    let scan = scan_parquet_thrift_footer_slice(&footer_bytes)?;
     let decoded_ipc_bytes = scan.decoded_arrow_ipc_bytes();
     footer_res.try_resize(
         footer_len
             .saturating_add(decoded_ipc_bytes)
             .saturating_add(PINNED_FOOTER_MIN_BYTES),
     )?;
-    let est_arrow_ipc_bytes = scan
-        .validate_arrow_schema_ipc()
-        .map_err(DataFusionError::Execution)?;
+    let est_arrow_ipc_bytes = scan.validate_arrow_schema_ipc()?;
     footer_res.try_resize(
         footer_len
             .saturating_add(scan.est_pq_meta_bytes())
             .saturating_add(PINNED_FOOTER_MIN_BYTES),
     )?;
-    let pq_meta = ParquetMetaDataReader::decode_metadata(&footer_bytes)
-        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    let pq_meta =
+        ParquetMetaDataReader::decode_metadata(&footer_bytes).map_err(|e| e.to_string())?;
     drop(footer_bytes);
-    validate_non_nested_parquet_file_metadata(&pq_meta).map_err(DataFusionError::Execution)?;
+    validate_non_nested_parquet_file_metadata(&pq_meta)?;
     let kv_clone_bytes = estimate_kv_metadata_clone_bytes(&pq_meta);
     footer_res.try_resize(
         pq_meta
@@ -799,7 +450,7 @@ fn load_verified_arrow_reader_metadata(
             .saturating_add(PINNED_FOOTER_MIN_BYTES),
     )?;
     let reader_meta = ArrowReaderMetadata::try_new(Arc::new(pq_meta), Default::default())
-        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+        .map_err(|e| e.to_string())?;
     let retained_footer_bytes = reader_meta
         .metadata()
         .memory_size()
@@ -817,12 +468,12 @@ fn estimate_row_group_decode_plan(
     remaining_limit: Option<usize>,
     output_cols: usize,
     page_scans: Option<&[Option<ColumnPageScanStats>]>,
-) -> datafusion::common::Result<(usize, usize, usize)> {
+) -> Result<(usize, usize, usize), String> {
     let raw_rg_rows = rg.num_rows();
     if raw_rg_rows < 0 {
-        return Err(DataFusionError::Execution(format!(
+        return Err(format!(
             "invalid negative row-group row count {raw_rg_rows}"
-        )));
+        ));
     }
     let rg_rows = usize::try_from(raw_rg_rows).unwrap_or(usize::MAX);
     let effective_rows = remaining_limit.map_or(rg_rows, |rem| rg_rows.min(rem));
@@ -841,26 +492,25 @@ fn estimate_row_group_decode_plan(
         let col = rg.column(col_idx);
         let num_values = col.num_values();
         if num_values < 0 || num_values != raw_rg_rows {
-            return Err(DataFusionError::Execution(format!(
+            return Err(format!(
                 "parquet column chunk {col_idx} num_values {num_values} mismatches row group rows {raw_rg_rows}"
-            )));
+            ));
         }
         let raw_comp = col.compressed_size();
         let raw_uncomp = col.uncompressed_size();
         if raw_comp < 0 || raw_uncomp < 0 {
-            return Err(DataFusionError::Execution(format!(
+            return Err(format!(
                 "parquet column chunk {col_idx} negative byte size (comp={raw_comp}, uncomp={raw_uncomp})"
-            )));
+            ));
         }
-        let (_col_start, col_len) = checked_column_byte_range(col, col_idx, data_section_end)
-            .map_err(DataFusionError::Execution)?;
+        let (_col_start, col_len) = checked_column_byte_range(col, col_idx, data_section_end)?;
         compressed_chunks_total =
             compressed_chunks_total.saturating_add(usize::try_from(col_len).unwrap_or(usize::MAX));
         let unenc_opt = match col.unencoded_byte_array_data_bytes() {
             Some(raw_unenc) if raw_unenc < 0 => {
-                return Err(DataFusionError::Execution(format!(
+                return Err(format!(
                     "parquet column chunk {col_idx} negative unencoded byte count {raw_unenc}"
-                )));
+                ));
             }
             Some(raw_unenc) => Some(usize::try_from(raw_unenc).unwrap_or(usize::MAX)),
             None => None,
@@ -1009,13 +659,13 @@ fn estimate_projection_cast_bytes(
     unique_roots: &[usize],
     projection_indices: &[usize],
     projected_schema: &SchemaRef,
-) -> datafusion::common::Result<usize> {
+) -> Result<usize, String> {
     if raw.num_columns() != unique_roots.len() {
-        return Err(DataFusionError::Execution(format!(
+        return Err(format!(
             "projected parquet batch column count {} does not match expected mask width {}",
             raw.num_columns(),
             unique_roots.len()
-        )));
+        ));
     }
     if unique_roots == projection_indices && raw.schema().as_ref() == projected_schema.as_ref() {
         return Ok(0);
@@ -1023,9 +673,7 @@ fn estimate_projection_cast_bytes(
     let mut extra = 0usize;
     for (out_pos, orig_root) in projection_indices.iter().enumerate() {
         let raw_pos = unique_roots.binary_search(orig_root).map_err(|_| {
-            DataFusionError::Internal(format!(
-                "projected root column {orig_root} missing from Parquet projection mask"
-            ))
+            format!("projected root column {orig_root} missing from Parquet projection mask")
         })?;
         let col = raw.column(raw_pos);
         let target_type = projected_schema.field(out_pos).data_type();
@@ -1037,16 +685,16 @@ fn estimate_projection_cast_bytes(
 fn estimate_normalize_cast_bytes(
     batch: &RecordBatch,
     expected: &SchemaRef,
-) -> datafusion::common::Result<usize> {
+) -> Result<usize, String> {
     if batch.schema().as_ref() == expected.as_ref() {
         return Ok(0);
     }
     if batch.num_columns() != expected.fields().len() {
-        return Err(DataFusionError::Execution(format!(
+        return Err(format!(
             "parquet batch column count {} does not match expected schema width {}",
             batch.num_columns(),
             expected.fields().len()
-        )));
+        ));
     }
     let mut extra = 0usize;
     for (col, field) in batch.columns().iter().zip(expected.fields().iter()) {
@@ -1060,13 +708,13 @@ fn build_projected_batch(
     unique_roots: &[usize],
     projection_indices: &[usize],
     projected_schema: &SchemaRef,
-) -> datafusion::common::Result<RecordBatch> {
+) -> Result<RecordBatch, String> {
     if raw.num_columns() != unique_roots.len() {
-        return Err(DataFusionError::Execution(format!(
+        return Err(format!(
             "projected parquet batch column count {} does not match expected mask width {}",
             raw.num_columns(),
             unique_roots.len()
-        )));
+        ));
     }
     if unique_roots == projection_indices && raw.schema().as_ref() == projected_schema.as_ref() {
         return Ok(raw);
@@ -1074,19 +722,17 @@ fn build_projected_batch(
     let mut cols = Vec::with_capacity(projection_indices.len());
     for (out_pos, orig_root) in projection_indices.iter().enumerate() {
         let raw_pos = unique_roots.binary_search(orig_root).map_err(|_| {
-            DataFusionError::Internal(format!(
-                "projected root column {orig_root} missing from Parquet projection mask"
-            ))
+            format!("projected root column {orig_root} missing from Parquet projection mask")
         })?;
         let col = raw.column(raw_pos);
         let target_type = projected_schema.field(out_pos).data_type();
         if col.data_type() == target_type {
             cols.push(Arc::clone(col));
         } else {
-            cols.push(cast(col.as_ref(), target_type).map_err(DataFusionError::from)?);
+            cols.push(cast(col.as_ref(), target_type).map_err(|e| e.to_string())?);
         }
     }
-    RecordBatch::try_new(Arc::clone(projected_schema), cols).map_err(DataFusionError::from)
+    RecordBatch::try_new(Arc::clone(projected_schema), cols).map_err(|e| e.to_string())
 }
 
 #[derive(Debug)]
@@ -1106,7 +752,7 @@ impl SnapshotBudgetGuard {
             .reservation
             .lock()
             .map_err(|_| "UnifiedQuerySnapshot budget mutex poisoned".to_owned())?;
-        guard.try_resize(bytes).map_err(|e| e.to_string())
+        guard.try_resize(bytes)
     }
 
     fn free(&self) {
@@ -1116,50 +762,33 @@ impl SnapshotBudgetGuard {
     }
 }
 
-#[derive(Debug)]
-struct PinnedParquetTable {
-    schema: SchemaRef,
-    partitions: Arc<[Arc<[PinnedParquetFile]>]>,
-    snapshot_budget: Option<Arc<SnapshotBudgetGuard>>,
+/// Bounded synchronous batch stream produced by `PinnedParquetExec::execute`.
+///
+/// Retains the memory reservation of every queued batch until consumed or dropped,
+/// and signals producer cancellation immediately on drop.
+struct PinnedBatchStream {
+    rx: std::sync::mpsc::Receiver<Result<(RecordBatch, MemoryReservation), String>>,
+    cancelled: Arc<AtomicBool>,
 }
 
-impl TableProvider for PinnedParquetTable {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
+impl Iterator for PinnedBatchStream {
+    type Item = Result<RecordBatch, String>;
 
-    fn table_type(&self) -> TableType {
-        TableType::Base
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.rx.recv() {
+            Ok(Ok((batch, batch_res))) => {
+                drop(batch_res);
+                Some(Ok(batch))
+            }
+            Ok(Err(err)) => Some(Err(err)),
+            Err(_) => None,
+        }
     }
+}
 
-    fn scan<'life0, 'life1, 'life2, 'life3, 'async_trait>(
-        &'life0 self,
-        _state: &'life1 dyn Session,
-        projection: Option<&'life2 Vec<usize>>,
-        _filters: &'life3 [Expr],
-        limit: Option<usize>,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = datafusion::common::Result<Arc<dyn ExecutionPlan>>>
-                + Send
-                + 'async_trait,
-        >,
-    >
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        'life2: 'async_trait,
-        'life3: 'async_trait,
-        Self: 'async_trait,
-    {
-        let plan = PinnedParquetExec::try_new_with_budget(
-            Arc::clone(&self.schema),
-            Arc::clone(&self.partitions),
-            projection.cloned(),
-            limit,
-            self.snapshot_budget.clone(),
-        );
-        Box::pin(async move { plan.map(|exec| Arc::new(exec) as Arc<dyn ExecutionPlan>) })
+impl Drop for PinnedBatchStream {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -1170,7 +799,6 @@ struct PinnedParquetExec {
     projection: Option<Vec<usize>>,
     partitions: Arc<[Arc<[PinnedParquetFile]>]>,
     limit: Option<usize>,
-    properties: Arc<PlanProperties>,
     snapshot_budget: Option<Arc<SnapshotBudgetGuard>>,
     spindle_probe: bool,
     #[cfg(test)]
@@ -1204,7 +832,7 @@ impl PinnedParquetExec {
         partitions: Arc<[Arc<[PinnedParquetFile]>]>,
         projection: Option<Vec<usize>>,
         limit: Option<usize>,
-    ) -> datafusion::common::Result<Self> {
+    ) -> Result<Self, String> {
         Self::try_new_with_budget(full_schema, partitions, projection, limit, None)
     }
 
@@ -1214,7 +842,7 @@ impl PinnedParquetExec {
         projection: Option<Vec<usize>>,
         limit: Option<usize>,
         snapshot_budget: Option<Arc<SnapshotBudgetGuard>>,
-    ) -> datafusion::common::Result<Self> {
+    ) -> Result<Self, String> {
         Self::try_new_inner(
             full_schema,
             partitions,
@@ -1232,9 +860,9 @@ impl PinnedParquetExec {
         limit: Option<usize>,
         snapshot_budget: Option<Arc<SnapshotBudgetGuard>>,
         spindle_probe: bool,
-    ) -> datafusion::common::Result<Self> {
+    ) -> Result<Self, String> {
         let projected_schema = match projection.as_ref() {
-            Some(indices) => Arc::new(full_schema.project(indices)?),
+            Some(indices) => Arc::new(full_schema.project(indices).map_err(|e| e.to_string())?),
             None if spindle_probe => {
                 let mut fields = full_schema.fields().to_vec();
                 fields.push(Arc::new(Field::new(
@@ -1249,100 +877,29 @@ impl PinnedParquetExec {
             }
             None => Arc::clone(&full_schema),
         };
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(Arc::clone(&projected_schema)),
-            Partitioning::UnknownPartitioning(partitions.len()),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
         Ok(Self {
             full_schema,
             projected_schema,
             projection,
             partitions,
             limit,
-            properties,
             snapshot_budget,
             spindle_probe,
             #[cfg(test)]
             producer_probe: None,
         })
     }
-}
-
-impl DisplayAs for PinnedParquetExec {
-    fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match t {
-            DisplayFormatType::Default | DisplayFormatType::Verbose => {
-                write!(f, "PinnedParquetExec: partitions={}", self.partitions.len())?;
-                if let Some(proj) = &self.projection {
-                    write!(f, ", projection={proj:?}")?;
-                }
-                if let Some(limit) = self.limit {
-                    write!(f, ", limit={limit}")?;
-                }
-                Ok(())
-            }
-            DisplayFormatType::TreeRender => write!(f, ""),
-        }
-    }
-}
-
-impl ExecutionPlan for PinnedParquetExec {
-    fn name(&self) -> &'static str {
-        "PinnedParquetExec"
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![]
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::common::Result<TreeNodeRecursion>,
-    ) -> datafusion::common::Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn replace_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-        _options: ReplaceChildrenOptions,
-    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        if !children.is_empty() {
-            return Err(DataFusionError::Internal(
-                "PinnedParquetExec does not accept children".to_owned(),
-            ));
-        }
-        Ok(self)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        if !children.is_empty() {
-            return Err(DataFusionError::Internal(
-                "PinnedParquetExec does not accept children".to_owned(),
-            ));
-        }
-        Ok(self)
-    }
 
     fn execute(
         &self,
         partition: usize,
-        context: Arc<TaskContext>,
-    ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        pool: &Arc<GreedyMemoryPool>,
+    ) -> Result<PinnedBatchStream, String> {
         let Some(files) = self.partitions.get(partition).map(Arc::clone) else {
-            return Err(DataFusionError::Internal(format!(
+            return Err(format!(
                 "PinnedParquetExec partition {partition} out of range ({})",
                 self.partitions.len()
-            )));
+            ));
         };
         let full_schema = Arc::clone(&self.full_schema);
         let projected_schema = Arc::clone(&self.projected_schema);
@@ -1353,306 +910,275 @@ impl ExecutionPlan for PinnedParquetExec {
         #[cfg(test)]
         let producer_probe = self.producer_probe.clone();
 
-        let (raw_tx, mut raw_rx) = tokio::sync::mpsc::channel::<
-            datafusion::common::Result<(RecordBatch, MemoryReservation)>,
-        >(1);
-        let mut builder = RecordBatchReceiverStreamBuilder::new(Arc::clone(&projected_schema), 1);
-        let out_tx = builder.tx();
-        let footer_res = MemoryConsumer::new(format!("PinnedParquetFooter[{partition}]"))
-            .register(context.memory_pool());
-        let decode_res = MemoryConsumer::new(format!("PinnedParquetDecode[{partition}]"))
-            .register(context.memory_pool());
+        let (raw_tx, raw_rx) =
+            std::sync::mpsc::sync_channel::<Result<(RecordBatch, MemoryReservation), String>>(2);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let producer_cancelled = Arc::clone(&cancelled);
+        let footer_res =
+            MemoryConsumer::new(format!("PinnedParquetFooter[{partition}]")).register(pool);
+        let decode_res =
+            MemoryConsumer::new(format!("PinnedParquetDecode[{partition}]")).register(pool);
 
-        builder.spawn(async move {
-            let mut in_channel_res: Option<MemoryReservation> = None;
-            while let Some(item) = raw_rx.recv().await {
-                match item {
-                    Ok((batch, batch_res)) => {
-                        let Ok(permit) = out_tx.reserve().await else {
-                            return Ok(());
-                        };
-                        in_channel_res = Some(batch_res);
-                        permit.send(Ok(batch));
-                    }
-                    Err(err) => {
-                        let _ = out_tx.send(Err(err)).await;
-                        return Ok(());
-                    }
-                }
-            }
-            if in_channel_res.is_some() {
-                // Keep final batch reservation held until the receiver dequeues it
-                // from the capacity-1 channel or drops the stream.
-                let _ = out_tx.reserve().await;
-            }
-            drop(in_channel_res);
-            Ok(())
-        });
-
-        builder.spawn_blocking(move || {
+        std::thread::spawn(move || {
             #[cfg(test)]
             let _producer_exit = ProducerExit(producer_probe.clone());
             let _snapshot_budget = snapshot_budget;
-            let mut remaining_limit = limit;
+            let run = (|| -> Result<(), String> {
+                let mut remaining_limit = limit;
 
-            for pinned in files.iter() {
-                if remaining_limit == Some(0) || raw_tx.is_closed() {
-                    break;
-                }
-                let file = pinned.open_verified().map_err(DataFusionError::Execution)?;
-                let (file_len, footer_len, reader_meta) =
-                    load_verified_arrow_reader_metadata(&file, &footer_res)?;
-                let has_provenance = validate_provenance_compatible_parquet_schema(
-                    &reader_meta,
-                    &full_schema,
-                )
-                .map_err(DataFusionError::Execution)?;
-                validate_parquet_metadata_invariants(&reader_meta, file_len, footer_len)
-                    .map_err(DataFusionError::Execution)?;
-                if spindle_probe && !has_provenance {
-                    drop(reader_meta);
-                    footer_res.free();
-                    continue;
-                }
-                let data_section_end = file_len
-                    .checked_sub(8_u64.saturating_add(footer_len as u64))
-                    .ok_or_else(|| {
-                        DataFusionError::Execution(
-                            "invalid parquet footer offset bounds".to_owned(),
-                        )
-                    })?;
-
-                if let Some(indices) = projection.as_ref()
-                    && indices.is_empty()
-                {
-                    let raw_rows = reader_meta.metadata().file_metadata().num_rows();
-                    let mut file_rows = usize::try_from(raw_rows).map_err(|_| {
-                        DataFusionError::Execution(format!(
-                            "parquet file num_rows {raw_rows} invalid for empty projection"
-                        ))
-                    })?;
-                    if let Some(rem) = remaining_limit.as_mut() {
-                        file_rows = file_rows.min(*rem);
-                        *rem = rem.saturating_sub(file_rows);
-                    }
-                    while file_rows > 0 {
-                        if raw_tx.is_closed() {
-                            decode_res.free();
-                            footer_res.free();
-                            return Ok(());
-                        }
-                        let chunk = file_rows.min(PINNED_READ_BATCH_ROWS);
-                        file_rows -= chunk;
-                        let batch = RecordBatch::try_new_with_options(
-                            Arc::clone(&projected_schema),
-                            Vec::new(),
-                            &RecordBatchOptions::new().with_row_count(Some(chunk)),
-                        )?;
-                        let batch_bytes = batch.get_array_memory_size();
-                        decode_res.try_resize(batch_bytes)?;
-                        let batch_res = decode_res.split(batch_bytes);
-                        if raw_tx.blocking_send(Ok((batch, batch_res))).is_err() {
-                            decode_res.free();
-                            footer_res.free();
-                            return Ok(());
-                        }
-                    }
-                    drop(reader_meta);
-                    footer_res.free();
-                    decode_res.free();
-                    continue;
-                }
-
-                let (unique_roots, mask) = match projection.as_ref() {
-                    Some(indices) => {
-                        let mut unique_roots = indices.clone();
-                        unique_roots.sort_unstable();
-                        unique_roots.dedup();
-                        let mask = ProjectionMask::roots(
-                            reader_meta.metadata().file_metadata().schema_descr(),
-                            unique_roots.iter().copied(),
-                        );
-                        (Some(unique_roots), mask)
-                    }
-                    None if has_provenance && !spindle_probe => (
-                        None,
-                        ProjectionMask::roots(
-                            reader_meta.metadata().file_metadata().schema_descr(),
-                            0..full_schema.fields().len(),
-                        ),
-                    ),
-                    None => (None, ProjectionMask::all()),
-                };
-
-                let num_row_groups = reader_meta.metadata().num_row_groups();
-                for rg_idx in 0..num_row_groups {
-                    if remaining_limit == Some(0) || raw_tx.is_closed() {
+                for pinned in files.iter() {
+                    if remaining_limit == Some(0) || producer_cancelled.load(Ordering::Acquire) {
                         break;
                     }
-                    let rg = reader_meta.metadata().row_group(rg_idx);
-                    let rg_rows = usize::try_from(rg.num_rows()).map_err(|_| {
-                        DataFusionError::Execution(format!(
-                            "row group {rg_idx} invalid num_rows {}",
-                            rg.num_rows()
-                        ))
-                    })?;
-                    if rg_rows == 0 {
+                    let file = pinned.open_verified()?;
+                    let (file_len, footer_len, reader_meta) =
+                        load_verified_arrow_reader_metadata(&file, &footer_res)?;
+                    let has_provenance =
+                        validate_provenance_compatible_parquet_schema(&reader_meta, &full_schema)?;
+                    validate_parquet_metadata_invariants(&reader_meta, file_len, footer_len)?;
+                    if spindle_probe && !has_provenance {
+                        drop(reader_meta);
+                        footer_res.free();
                         continue;
                     }
-                    let mut rg_rows_remaining =
-                        remaining_limit.map_or(rg_rows, |rem| rg_rows.min(rem));
-                    let (_, _, pre_rg_budget) = estimate_row_group_decode_plan(
-                        rg,
-                        reader_meta.schema(),
-                        data_section_end,
-                        &mask,
-                        remaining_limit,
-                        projected_schema.fields().len(),
-                        None,
-                    )?;
-                    decode_res.try_resize(pre_rg_budget)?;
-                    let cur_len = file
-                        .metadata()
-                        .map_err(|e| DataFusionError::Execution(e.to_string()))?
-                        .len();
-                    if cur_len != file_len {
-                        return Err(DataFusionError::Execution(format!(
-                            "parquet file {} changed length concurrently during query ({cur_len} != {file_len})",
-                            pinned.display_path().display()
-                        )));
+                    let data_section_end = file_len
+                        .checked_sub(8_u64.saturating_add(footer_len as u64))
+                        .ok_or_else(|| "invalid parquet footer offset bounds".to_owned())?;
+
+                    if let Some(indices) = projection.as_ref()
+                        && indices.is_empty()
+                    {
+                        let raw_rows = reader_meta.metadata().file_metadata().num_rows();
+                        let mut file_rows = usize::try_from(raw_rows).map_err(|_| {
+                            format!("parquet file num_rows {raw_rows} invalid for empty projection")
+                        })?;
+                        if let Some(rem) = remaining_limit.as_mut() {
+                            file_rows = file_rows.min(*rem);
+                            *rem = rem.saturating_sub(file_rows);
+                        }
+                        while file_rows > 0 {
+                            if producer_cancelled.load(Ordering::Acquire) {
+                                decode_res.free();
+                                footer_res.free();
+                                return Ok(());
+                            }
+                            let chunk = file_rows.min(PINNED_READ_BATCH_ROWS);
+                            file_rows -= chunk;
+                            let batch = RecordBatch::try_new_with_options(
+                                Arc::clone(&projected_schema),
+                                Vec::new(),
+                                &RecordBatchOptions::new().with_row_count(Some(chunk)),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let batch_bytes = batch.get_array_memory_size();
+                            decode_res.try_resize(batch_bytes)?;
+                            let batch_res = decode_res.split(batch_bytes);
+                            if raw_tx.send(Ok((batch, batch_res))).is_err() {
+                                decode_res.free();
+                                footer_res.free();
+                                return Ok(());
+                            }
+                        }
+                        drop(reader_meta);
+                        footer_res.free();
+                        decode_res.free();
+                        continue;
                     }
 
-                    let mut rg_buffers = PushBuffers::new(file_len);
-                    let mut col_scans = vec![None; rg.num_columns()];
-                    for (col_idx, slot) in col_scans.iter_mut().enumerate() {
-                        if !mask.leaf_included(col_idx) {
+                    let (unique_roots, mask) = match projection.as_ref() {
+                        Some(indices) => {
+                            let mut unique_roots = indices.clone();
+                            unique_roots.sort_unstable();
+                            unique_roots.dedup();
+                            let mask = ProjectionMask::roots(
+                                reader_meta.metadata().file_metadata().schema_descr(),
+                                unique_roots.iter().copied(),
+                            );
+                            (Some(unique_roots), mask)
+                        }
+                        None if has_provenance && !spindle_probe => (
+                            None,
+                            ProjectionMask::roots(
+                                reader_meta.metadata().file_metadata().schema_descr(),
+                                0..full_schema.fields().len(),
+                            ),
+                        ),
+                        None => (None, ProjectionMask::all()),
+                    };
+
+                    let num_row_groups = reader_meta.metadata().num_row_groups();
+                    for rg_idx in 0..num_row_groups {
+                        if remaining_limit == Some(0) || producer_cancelled.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        let rg = reader_meta.metadata().row_group(rg_idx);
+                        let rg_rows = usize::try_from(rg.num_rows()).map_err(|_| {
+                            format!("row group {rg_idx} invalid num_rows {}", rg.num_rows())
+                        })?;
+                        if rg_rows == 0 {
                             continue;
                         }
-                        let col = rg.column(col_idx);
-                        let (col_start, col_len) =
-                            checked_column_byte_range(col, col_idx, data_section_end)
-                                .map_err(DataFusionError::Execution)?;
-                        let col_len_usize = usize::try_from(col_len).map_err(|_| {
-                            DataFusionError::Execution(format!(
-                                "column {col_idx} compressed length overflows usize"
-                            ))
-                        })?;
-                        let col_bytes =
-                            <std::fs::File as ChunkReader>::get_bytes(&file, col_start, col_len_usize)
-                                .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-                        if col_bytes.len() != col_len_usize {
-                            return Err(DataFusionError::Execution(format!(
-                                "short read buffering parquet column {col_idx} in row group {rg_idx}"
-                            )));
-                        }
-                        let scan = scan_column_chunk_page_headers(
-                            &mut std::io::Cursor::new(&col_bytes),
-                            0,
-                            col_len,
-                            col.column_type(),
-                            col.column_descr().type_length(),
-                            col.column_descr().max_def_level(),
-                            rg_rows,
-                        )
-                        .map_err(DataFusionError::Execution)?;
-                        rg_buffers.push_range(col_start..(col_start + col_len), col_bytes);
-                        *slot = Some(scan);
-                    }
-                    let (batch_rows, rg_resident_bytes, rg_decode_budget) =
-                        estimate_row_group_decode_plan(
+                        let mut rg_rows_remaining =
+                            remaining_limit.map_or(rg_rows, |rem| rg_rows.min(rem));
+                        let (_, _, pre_rg_budget) = estimate_row_group_decode_plan(
                             rg,
                             reader_meta.schema(),
                             data_section_end,
                             &mask,
                             remaining_limit,
                             projected_schema.fields().len(),
-                            Some(&col_scans),
+                            None,
                         )?;
-                    decode_res.try_resize(rg_decode_budget)?;
-                    let rg_arc = Arc::new(rg_buffers);
-                    validate_projected_row_group_pages(&rg_arc, &reader_meta, rg_idx, &mask)
-                        .map_err(DataFusionError::Execution)?;
-                    let immutable_rg = Arc::try_unwrap(rg_arc).unwrap_or_else(|a| (*a).clone());
-                    let mut pb = ParquetRecordBatchReaderBuilder::new_with_metadata(
-                        immutable_rg,
-                        reader_meta.clone(),
-                    )
-                    .with_row_groups(vec![rg_idx])
-                    .with_projection(mask.clone())
-                    .with_batch_size(batch_rows);
-                    if let Some(rem) = remaining_limit {
-                        pb = pb.with_limit(rem);
-                    }
-                    let mut reader = pb
-                        .build()
-                        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-                    loop {
-                        if rg_rows_remaining == 0
-                            || remaining_limit == Some(0)
-                            || raw_tx.is_closed()
-                        {
-                            break;
+                        decode_res.try_resize(pre_rg_budget)?;
+                        let cur_len = file.metadata().map_err(|e| e.to_string())?.len();
+                        if cur_len != file_len {
+                            return Err(format!(
+                                "parquet file {} changed length concurrently during query ({cur_len} != {file_len})",
+                                pinned.display_path().display()
+                            ));
                         }
+
+                        let mut rg_buffers = PushBuffers::new(file_len);
+                        let mut col_scans = vec![None; rg.num_columns()];
+                        for (col_idx, slot) in col_scans.iter_mut().enumerate() {
+                            if !mask.leaf_included(col_idx) {
+                                continue;
+                            }
+                            let col = rg.column(col_idx);
+                            let (col_start, col_len) =
+                                checked_column_byte_range(col, col_idx, data_section_end)?;
+                            let col_len_usize = usize::try_from(col_len).map_err(|_| {
+                                format!("column {col_idx} compressed length overflows usize")
+                            })?;
+                            let col_bytes = <std::fs::File as ChunkReader>::get_bytes(
+                                &file,
+                                col_start,
+                                col_len_usize,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if col_bytes.len() != col_len_usize {
+                                return Err(format!(
+                                    "short read buffering parquet column {col_idx} in row group {rg_idx}"
+                                ));
+                            }
+                            let scan = scan_column_chunk_page_headers(
+                                &mut std::io::Cursor::new(&col_bytes),
+                                0,
+                                col_len,
+                                col.column_type(),
+                                col.column_descr().type_length(),
+                                col.column_descr().max_def_level(),
+                                rg_rows,
+                            )?;
+                            rg_buffers.push_range(col_start..(col_start + col_len), col_bytes);
+                            *slot = Some(scan);
+                        }
+                        let (batch_rows, rg_resident_bytes, rg_decode_budget) =
+                            estimate_row_group_decode_plan(
+                                rg,
+                                reader_meta.schema(),
+                                data_section_end,
+                                &mask,
+                                remaining_limit,
+                                projected_schema.fields().len(),
+                                Some(&col_scans),
+                            )?;
                         decode_res.try_resize(rg_decode_budget)?;
-                        let Some(batch_res) = reader.next() else {
-                            break;
-                        };
-                        let raw =
-                            batch_res.map_err(|e| DataFusionError::Execution(e.to_string()))?;
-                        let raw_bytes = raw.get_array_memory_size();
-                        let extra_cast_bytes = match (projection.as_ref(), unique_roots.as_ref()) {
-                            (Some(indices), Some(roots)) => estimate_projection_cast_bytes(
-                                &raw,
-                                roots,
-                                indices,
-                                &projected_schema,
-                            )?,
-                            _ => estimate_normalize_cast_bytes(&raw, &projected_schema)?,
-                        };
-                        decode_res.try_resize(
-                            rg_resident_bytes
-                                .saturating_add(raw_bytes)
-                                .saturating_add(extra_cast_bytes),
-                        )?;
-                        let out_batch = match (projection.as_ref(), unique_roots.as_ref()) {
-                            (Some(indices), Some(roots)) => {
-                                build_projected_batch(raw, roots, indices, &projected_schema)?
-                            }
-                            _ => normalize_batch_schema(raw, &projected_schema)?,
-                        };
-                        let produced_rows = out_batch.num_rows();
-                        rg_rows_remaining = rg_rows_remaining.saturating_sub(produced_rows);
-                        if let Some(rem) = remaining_limit.as_mut() {
-                            *rem = rem.saturating_sub(produced_rows);
+                        let rg_arc = Arc::new(rg_buffers);
+                        validate_projected_row_group_pages(&rg_arc, &reader_meta, rg_idx, &mask)?;
+                        let immutable_rg = Arc::try_unwrap(rg_arc).unwrap_or_else(|a| (*a).clone());
+                        let mut pb = ParquetRecordBatchReaderBuilder::new_with_metadata(
+                            immutable_rg,
+                            reader_meta.clone(),
+                        )
+                        .with_row_groups(vec![rg_idx])
+                        .with_projection(mask.clone())
+                        .with_batch_size(batch_rows);
+                        if let Some(rem) = remaining_limit {
+                            pb = pb.with_limit(rem);
                         }
-                        let out_bytes = out_batch.get_array_memory_size();
-                        decode_res.try_resize(rg_resident_bytes.saturating_add(out_bytes))?;
-                        let batch_res = decode_res.split(out_bytes);
-                        #[cfg(test)]
-                        if let Some(probe) = &producer_probe
-                            && probe.batches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2
-                        {
-                            let _ = probe.reached.try_send(());
-                            if let Ok(resume) = probe.resume.lock() {
-                                let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
+                        let mut reader = pb.build().map_err(|e| e.to_string())?;
+                        loop {
+                            if rg_rows_remaining == 0
+                                || remaining_limit == Some(0)
+                                || producer_cancelled.load(Ordering::Acquire)
+                            {
+                                break;
                             }
-                        }
-                        if raw_tx.blocking_send(Ok((out_batch, batch_res))).is_err() {
-                            decode_res.free();
-                            footer_res.free();
-                            return Ok(());
+                            decode_res.try_resize(rg_decode_budget)?;
+                            let Some(batch_res) = reader.next() else {
+                                break;
+                            };
+                            let raw = batch_res.map_err(|e| e.to_string())?;
+                            let raw_bytes = raw.get_array_memory_size();
+                            let extra_cast_bytes =
+                                match (projection.as_ref(), unique_roots.as_ref()) {
+                                    (Some(indices), Some(roots)) => estimate_projection_cast_bytes(
+                                        &raw,
+                                        roots,
+                                        indices,
+                                        &projected_schema,
+                                    )?,
+                                    _ => estimate_normalize_cast_bytes(&raw, &projected_schema)?,
+                                };
+                            decode_res.try_resize(
+                                rg_resident_bytes
+                                    .saturating_add(raw_bytes)
+                                    .saturating_add(extra_cast_bytes),
+                            )?;
+                            let out_batch = match (projection.as_ref(), unique_roots.as_ref()) {
+                                (Some(indices), Some(roots)) => {
+                                    build_projected_batch(raw, roots, indices, &projected_schema)?
+                                }
+                                _ => normalize_batch_schema(raw, &projected_schema)?,
+                            };
+                            let produced_rows = out_batch.num_rows();
+                            rg_rows_remaining = rg_rows_remaining.saturating_sub(produced_rows);
+                            if let Some(rem) = remaining_limit.as_mut() {
+                                *rem = rem.saturating_sub(produced_rows);
+                            }
+                            let out_bytes = out_batch.get_array_memory_size();
+                            decode_res.try_resize(rg_resident_bytes.saturating_add(out_bytes))?;
+                            let batch_res = decode_res.split(out_bytes);
+                            #[cfg(test)]
+                            if let Some(probe) = &producer_probe
+                                && probe
+                                    .batches
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                    == 2
+                            {
+                                let _ = probe.reached.try_send(());
+                                if let Ok(resume) = probe.resume.lock() {
+                                    let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
+                                }
+                            }
+                            if raw_tx.send(Ok((out_batch, batch_res))).is_err() {
+                                decode_res.free();
+                                footer_res.free();
+                                return Ok(());
+                            }
                         }
                     }
+                    drop(reader_meta);
+                    footer_res.free();
+                    decode_res.free();
                 }
-                drop(reader_meta);
-                footer_res.free();
                 decode_res.free();
+                footer_res.free();
+                Ok(())
+            })();
+            if let Err(err) = run {
+                decode_res.free();
+                footer_res.free();
+                let _ = raw_tx.send(Err(err));
             }
-            decode_res.free();
-            footer_res.free();
-            Ok(())
         });
-        Ok(builder.build())
+
+        Ok(PinnedBatchStream {
+            rx: raw_rx,
+            cancelled,
+        })
     }
 }
 
@@ -1675,34 +1201,6 @@ fn discover_bounded_snapshot(
             Err(err)
         }
     }
-}
-
-#[cfg(test)]
-fn register_pinned_parquet_table(
-    ctx: &SessionContext,
-    table_name: &str,
-    schema: SchemaRef,
-    files: Vec<PinnedParquetFile>,
-) -> Result<(), String> {
-    register_pinned_parquet_table_with_budget(ctx, table_name, schema, files, None)
-}
-
-fn register_pinned_parquet_table_with_budget(
-    ctx: &SessionContext,
-    table_name: &str,
-    schema: SchemaRef,
-    files: Vec<PinnedParquetFile>,
-    snapshot_budget: Option<&Arc<SnapshotBudgetGuard>>,
-) -> Result<(), String> {
-    let partitions = partition_pinned_files(files, 2, snapshot_budget)?;
-    let table = PinnedParquetTable {
-        schema,
-        partitions,
-        snapshot_budget: snapshot_budget.map(Arc::clone),
-    };
-    ctx.register_table(table_name, Arc::new(table))
-        .map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 type PinnedParquetPartitions = Arc<[Arc<[PinnedParquetFile]>]>;
@@ -1753,142 +1251,6 @@ fn partition_pinned_files(
         }
     }
     Ok(partitions)
-}
-
-fn register_parquet_or_empty(
-    ctx: &SessionContext,
-    olap: &OlapParquetStore,
-    domain: &str,
-    since_ms: Option<i64>,
-    schema: SchemaRef,
-    snapshot_budget: &Arc<SnapshotBudgetGuard>,
-) -> Result<(), String> {
-    let files = discover_bounded_snapshot(olap, domain, since_ms, snapshot_budget)?;
-    if files.is_empty() {
-        snapshot_budget.free();
-        ctx.register_batch("t", RecordBatch::new_empty(schema))
-            .map_err(|e| e.to_string())?;
-    } else {
-        register_pinned_parquet_table_with_budget(ctx, "t", schema, files, Some(snapshot_budget))?;
-    }
-    Ok(())
-}
-
-async fn register_parquet_with_optional_live(
-    ctx: &SessionContext,
-    olap: &OlapParquetStore,
-    domain: &str,
-    since_ms: Option<i64>,
-    schema: SchemaRef,
-    live_batch: Option<RecordBatch>,
-    snapshot_budget: &Arc<SnapshotBudgetGuard>,
-) -> Result<(), String> {
-    let files = discover_bounded_snapshot(olap, domain, since_ms, snapshot_budget)?;
-    match (files.is_empty(), live_batch) {
-        (true, None) => {
-            snapshot_budget.free();
-            ctx.register_batch("t", RecordBatch::new_empty(schema))
-                .map_err(|e| e.to_string())?;
-        }
-        (true, Some(batch)) => {
-            snapshot_budget.free();
-            ctx.register_batch("t", batch).map_err(|e| e.to_string())?;
-        }
-        (false, None) => {
-            register_pinned_parquet_table_with_budget(
-                ctx,
-                "t",
-                schema,
-                files,
-                Some(snapshot_budget),
-            )?;
-        }
-        (false, Some(batch)) => {
-            register_pinned_parquet_table_with_budget(
-                ctx,
-                "t_pq",
-                schema,
-                files,
-                Some(snapshot_budget),
-            )?;
-            ctx.register_batch("t_live", batch)
-                .map_err(|e| e.to_string())?;
-            let union_df = ctx
-                .sql("SELECT * FROM t_pq UNION SELECT * FROM t_live")
-                .await
-                .map_err(|e| e.to_string())?;
-            ctx.register_table("t", union_df.into_view())
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
-async fn register_metrics_table(
-    ctx: &SessionContext,
-    olap: &OlapParquetStore,
-    since_ms: Option<i64>,
-    live_metrics: &[MetricPoint],
-    live_input_res: &mut MemoryReservation,
-    snapshot_budget: &Arc<SnapshotBudgetGuard>,
-) -> Result<(), String> {
-    let live_batch = if live_metrics.is_empty() {
-        None
-    } else {
-        let peak_bytes = estimate_metrics_batch_peak_bytes(live_metrics);
-        live_input_res
-            .try_resize(peak_bytes)
-            .map_err(|e| e.to_string())?;
-        let batch = metrics_to_record_batch(live_metrics)?;
-        live_input_res
-            .try_resize(retained_record_batch_bytes(&batch))
-            .map_err(|e| e.to_string())?;
-        Some(batch)
-    };
-    register_parquet_with_optional_live(
-        ctx,
-        olap,
-        "metrics",
-        since_ms,
-        METRICS_SCHEMA.clone(),
-        live_batch,
-        snapshot_budget,
-    )
-    .await
-}
-
-async fn register_fs_table(
-    ctx: &SessionContext,
-    olap: &OlapParquetStore,
-    since_ms: Option<i64>,
-    live_snapshot: Option<&HostSnapshot>,
-    live_input_res: &mut MemoryReservation,
-    snapshot_budget: &Arc<SnapshotBudgetGuard>,
-) -> Result<(), String> {
-    let live_batch = match live_snapshot.filter(|s| !s.fs_churn.is_empty()) {
-        Some(s) => {
-            let peak_bytes = estimate_fs_churn_batch_peak_bytes(&s.fs_churn);
-            live_input_res
-                .try_resize(peak_bytes)
-                .map_err(|e| e.to_string())?;
-            let batch = fs_churn_to_record_batch(s.timestamp_unix_ms, &s.fs_churn)?;
-            live_input_res
-                .try_resize(retained_record_batch_bytes(&batch))
-                .map_err(|e| e.to_string())?;
-            Some(batch)
-        }
-        None => None,
-    };
-    register_parquet_with_optional_live(
-        ctx,
-        olap,
-        "fs_events",
-        since_ms,
-        FS_EVENTS_SCHEMA.clone(),
-        live_batch,
-        snapshot_budget,
-    )
-    .await
 }
 
 #[cfg(test)]
@@ -2033,6 +1395,240 @@ mod tests {
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            match Pin::as_mut(&mut fut).poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    struct SessionConfig {
+        target_partitions: usize,
+    }
+    impl SessionConfig {
+        fn new() -> Self {
+            Self {
+                target_partitions: 2,
+            }
+        }
+        fn with_target_partitions(mut self, n: usize) -> Self {
+            self.target_partitions = n.max(1);
+            self
+        }
+    }
+
+    struct RuntimeEnv {
+        pool: Arc<GreedyMemoryPool>,
+    }
+
+    struct RuntimeEnvBuilder {
+        pool: Option<Arc<GreedyMemoryPool>>,
+    }
+    impl RuntimeEnvBuilder {
+        fn new() -> Self {
+            Self { pool: None }
+        }
+        fn with_memory_pool(mut self, pool: Arc<GreedyMemoryPool>) -> Self {
+            self.pool = Some(pool);
+            self
+        }
+        fn with_temp_file_path(self, _path: impl AsRef<Path>) -> Self {
+            self
+        }
+        fn with_max_temp_directory_size(self, _bytes: u64) -> Self {
+            self
+        }
+        fn build_arc(self) -> Result<Arc<RuntimeEnv>, String> {
+            Ok(Arc::new(RuntimeEnv {
+                pool: self
+                    .pool
+                    .unwrap_or_else(|| Arc::new(GreedyMemoryPool::new(UNIFIED_POOL_BYTES))),
+            }))
+        }
+    }
+
+    struct RegisteredPinnedTable {
+        schema: SchemaRef,
+        partitions: PinnedParquetPartitions,
+        snapshot_budget: Option<Arc<SnapshotBudgetGuard>>,
+    }
+
+    struct SessionContext {
+        pool: Arc<GreedyMemoryPool>,
+        target_partitions: usize,
+        table: Mutex<Option<RegisteredPinnedTable>>,
+    }
+    impl SessionContext {
+        fn new() -> Self {
+            Self {
+                pool: Arc::new(GreedyMemoryPool::new(UNIFIED_POOL_BYTES)),
+                target_partitions: 2,
+                table: Mutex::new(None),
+            }
+        }
+        fn new_with_config_rt(cfg: SessionConfig, env: Arc<RuntimeEnv>) -> Self {
+            Self {
+                pool: Arc::clone(&env.pool),
+                target_partitions: cfg.target_partitions,
+                table: Mutex::new(None),
+            }
+        }
+        fn task_ctx(&self) -> &Arc<GreedyMemoryPool> {
+            &self.pool
+        }
+        async fn sql(&self, sql: &str) -> Result<TestDataFrame, String> {
+            let guard = self.table.lock().map_err(|_| "table mutex poisoned")?;
+            let tbl = guard.as_ref().ok_or("table 't' not registered")?;
+            let trimmed = sql.trim();
+            let rest = trimmed
+                .strip_prefix("SELECT ")
+                .ok_or_else(|| format!("unsupported test SQL: {sql}"))?;
+            let (select_part, after_from) = rest
+                .split_once(" FROM t")
+                .ok_or_else(|| format!("unsupported test SQL: {sql}"))?;
+            let limit = after_from
+                .trim()
+                .strip_prefix("LIMIT ")
+                .map(|n| n.trim().parse::<usize>())
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            let select_trim = select_part.trim();
+            if select_trim.starts_with("COUNT(*)") {
+                let alias = select_trim
+                    .split_once(" AS ")
+                    .map_or("count(*)", |(_, a)| a.trim())
+                    .to_owned();
+                let exec = PinnedParquetExec::try_new_with_budget(
+                    Arc::clone(&tbl.schema),
+                    Arc::clone(&tbl.partitions),
+                    Some(Vec::new()),
+                    limit,
+                    tbl.snapshot_budget.clone(),
+                )?;
+                return Ok(TestDataFrame {
+                    pool: Arc::clone(&self.pool),
+                    exec,
+                    count_alias: Some(alias),
+                });
+            }
+            let mut indices = Vec::new();
+            for col in select_trim.split(',') {
+                let name = col.trim();
+                let idx = tbl
+                    .schema
+                    .index_of(name)
+                    .map_err(|e| format!("unknown test column '{name}': {e}"))?;
+                indices.push(idx);
+            }
+            let exec = PinnedParquetExec::try_new_with_budget(
+                Arc::clone(&tbl.schema),
+                Arc::clone(&tbl.partitions),
+                Some(indices),
+                limit,
+                tbl.snapshot_budget.clone(),
+            )?;
+            Ok(TestDataFrame {
+                pool: Arc::clone(&self.pool),
+                exec,
+                count_alias: None,
+            })
+        }
+    }
+
+    struct TestDataFrame {
+        pool: Arc<GreedyMemoryPool>,
+        exec: PinnedParquetExec,
+        count_alias: Option<String>,
+    }
+
+    impl TestDataFrame {
+        async fn collect(self) -> Result<Vec<RecordBatch>, String> {
+            let mut total_rows = 0i64;
+            let mut batches = Vec::new();
+            for p in 0..self.exec.partitions.len() {
+                let stream = self.exec.execute(p, &self.pool)?;
+                for batch_res in stream {
+                    let b = batch_res?;
+                    if self.count_alias.is_some() {
+                        total_rows += b.num_rows() as i64;
+                    } else {
+                        batches.push(b);
+                    }
+                }
+            }
+            if let Some(alias) = self.count_alias {
+                let schema = Arc::new(Schema::new(vec![Field::new(alias, DataType::Int64, false)]));
+                let arr: ArrayRef = Arc::new(Int64Array::from(vec![total_rows]));
+                return Ok(vec![
+                    RecordBatch::try_new(schema, vec![arr]).map_err(|e| e.to_string())?,
+                ]);
+            }
+            Ok(batches)
+        }
+
+        async fn execute_stream(self) -> Result<Vec<PinnedBatchStream>, String> {
+            let mut streams = Vec::with_capacity(self.exec.partitions.len());
+            for p in 0..self.exec.partitions.len() {
+                streams.push(self.exec.execute(p, &self.pool)?);
+            }
+            Ok(streams)
+        }
+    }
+
+    fn register_pinned_parquet_table(
+        ctx: &SessionContext,
+        _table_name: &str,
+        schema: SchemaRef,
+        files: Vec<PinnedParquetFile>,
+    ) -> Result<(), String> {
+        register_pinned_parquet_table_with_budget(ctx, _table_name, schema, files, None)
+    }
+
+    fn register_pinned_parquet_table_with_budget(
+        ctx: &SessionContext,
+        _table_name: &str,
+        schema: SchemaRef,
+        files: Vec<PinnedParquetFile>,
+        snapshot_budget: Option<&Arc<SnapshotBudgetGuard>>,
+    ) -> Result<(), String> {
+        let partitions = partition_pinned_files(files, ctx.target_partitions, snapshot_budget)?;
+        let mut guard = ctx.table.lock().map_err(|_| "table mutex poisoned")?;
+        *guard = Some(RegisteredPinnedTable {
+            schema,
+            partitions,
+            snapshot_budget: snapshot_budget.map(Arc::clone),
+        });
+        Ok(())
+    }
+
+    async fn collect_pinned_stream(stream: PinnedBatchStream) -> Result<Vec<RecordBatch>, String> {
+        let mut out = Vec::new();
+        for item in stream {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    fn wait_until(
+        timeout: std::time::Duration,
+        mut pred: impl FnMut() -> bool,
+    ) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if pred() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Err("wait_until timed out".to_owned())
+    }
+
     fn non_tmp_dir() -> TempDir {
         if let Some(env_dir) = std::env::var_os("TMPDIR") {
             let p = std::path::PathBuf::from(env_dir);
@@ -2052,8 +1648,11 @@ mod tests {
         tempfile::tempdir_in("/var/tmp").unwrap()
     }
 
-    #[tokio::test]
-    async fn spindle_receipt_probe_requires_exact_provenance_and_keeps_public_schema() {
+    #[test]
+    fn spindle_receipt_probe_requires_exact_provenance_and_keeps_public_schema() {
+        block_on(spindle_receipt_probe_requires_exact_provenance_and_keeps_public_schema_inner());
+    }
+    async fn spindle_receipt_probe_requires_exact_provenance_and_keeps_public_schema_inner() {
         let dir = non_tmp_dir();
         let missing_store = dir.path().join("uninitialized");
         let layout = validated_storage_layout(&missing_store).unwrap();
@@ -2170,8 +1769,13 @@ mod tests {
         }));
     }
 
-    #[tokio::test]
-    async fn pinned_parquet_stream_ignores_post_snapshot_ancestor_symlink_and_rejects_fifo() {
+    #[test]
+    fn pinned_parquet_stream_ignores_post_snapshot_ancestor_symlink_and_rejects_fifo() {
+        block_on(
+            pinned_parquet_stream_ignores_post_snapshot_ancestor_symlink_and_rejects_fifo_inner(),
+        );
+    }
+    async fn pinned_parquet_stream_ignores_post_snapshot_ancestor_symlink_and_rejects_fifo_inner() {
         let dir = non_tmp_dir();
         let outside = non_tmp_dir();
         let catalog = fabric_store::CatalogStore::open(dir.path()).unwrap();
@@ -2264,8 +1868,11 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pinned_producer_retains_reservations_through_drop_and_drains() {
+    #[test]
+    fn pinned_producer_retains_reservations_through_drop_and_drains() {
+        block_on(pinned_producer_retains_reservations_through_drop_and_drains_inner());
+    }
+    async fn pinned_producer_retains_reservations_through_drop_and_drains_inner() {
         use std::sync::mpsc;
         use std::time::Duration;
         let dir = non_tmp_dir();
@@ -2286,8 +1893,7 @@ mod tests {
         olap.write_metrics(&rows).unwrap();
         let pinned = olap.snapshot_pinned_parquet_files("metrics", None).unwrap();
         assert_eq!(pinned.len(), 1);
-        let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
-            Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let pool = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
         let env = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(&pool))
             .build_arc()
@@ -2318,16 +1924,8 @@ mod tests {
         exec.producer_probe = Some(probe);
         let stream = exec.execute(0, ctx.task_ctx()).unwrap();
         drop(exec);
-        tokio::time::timeout(Duration::from_secs(8), async {
-            loop {
-                if reached_rx.try_recv().is_ok() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("third real batch reached bounded stall");
+        wait_until(Duration::from_secs(8), || reached_rx.try_recv().is_ok())
+            .expect("third real batch reached bounded stall");
         assert!(pool.reserved() >= 64 * 1024);
         drop(stream);
         assert!(
@@ -2336,17 +1934,11 @@ mod tests {
         );
         assert!(pool.reserved() >= 64 * 1024);
         resume_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(8), async {
-            let mut exited = false;
-            loop {
-                exited |= exited_rx.try_recv().is_ok();
-                if exited && weak_budget.upgrade().is_none() && pool.reserved() == 0 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+        let mut exited = false;
+        wait_until(Duration::from_secs(8), || {
+            exited |= exited_rx.try_recv().is_ok();
+            exited && weak_budget.upgrade().is_none() && pool.reserved() == 0
         })
-        .await
         .expect("producer and its reservations must finish after receiver drop");
         let pinned = olap.snapshot_pinned_parquet_files("metrics", None).unwrap();
         let exec = PinnedParquetExec::try_new(
@@ -2357,13 +1949,7 @@ mod tests {
         )
         .unwrap();
         let stream = exec.execute(0, ctx.task_ctx()).unwrap();
-        let batches = tokio::time::timeout(
-            Duration::from_secs(8),
-            datafusion::physical_plan::common::collect(stream),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let batches = collect_pinned_stream(stream).await.unwrap();
         assert!(batches.len() >= 3);
         assert_eq!(
             batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
@@ -2372,8 +1958,11 @@ mod tests {
         assert_eq!(pool.reserved(), 0);
     }
 
-    #[tokio::test]
-    async fn pinned_parquet_exec_pushes_down_projection_and_enforces_memory_pool() {
+    #[test]
+    fn pinned_parquet_exec_pushes_down_projection_and_enforces_memory_pool() {
+        block_on(pinned_parquet_exec_pushes_down_projection_and_enforces_memory_pool_inner());
+    }
+    async fn pinned_parquet_exec_pushes_down_projection_and_enforces_memory_pool_inner() {
         let dir = non_tmp_dir();
         let catalog = fabric_store::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
@@ -2495,8 +2084,7 @@ mod tests {
         let ch_pinned = ch_olap
             .snapshot_pinned_parquet_files("metrics", None)
             .unwrap();
-        let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
-            Arc::new(GreedyMemoryPool::new(512 * 1024));
+        let pool = Arc::new(GreedyMemoryPool::new(512 * 1024));
         let ch_env = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(&pool))
             .build_arc()
@@ -2518,16 +2106,14 @@ mod tests {
             if (48 * 1024..80 * 1024).contains(&cur) {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(
             pool.reserved() >= 48 * 1024,
             "final queued batch must remain reserved in channel before consumer drain (reserved={})",
             pool.reserved()
         );
-        let collected = datafusion::physical_plan::common::collect(stream)
-            .await
-            .unwrap();
+        let collected = collect_pinned_stream(stream).await.unwrap();
         assert_eq!(collected.len(), 1);
         assert_eq!(collected[0].num_rows(), 1);
         assert_eq!(
@@ -2659,8 +2245,7 @@ mod tests {
             let norm_est =
                 estimate_normalize_cast_bytes(&view_batch, &expected_utf8_schema).unwrap();
             assert_eq!(norm_est, view_est);
-            let view_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
-                Arc::new(GreedyMemoryPool::new(512 * 1024));
+            let view_pool = Arc::new(GreedyMemoryPool::new(512 * 1024));
             let view_res = MemoryConsumer::new("ViewCastCheck").register(&view_pool);
             assert!(
                 view_res.try_resize(norm_est).is_err(),
@@ -2775,8 +2360,11 @@ mod tests {
         fs::write(pq_path, out).unwrap();
     }
 
-    #[tokio::test]
-    async fn malformed_thrift_list_footer_and_retained_arrow_schema_memory_are_bounded() {
+    #[test]
+    fn malformed_thrift_list_footer_and_retained_arrow_schema_memory_are_bounded() {
+        block_on(malformed_thrift_list_footer_and_retained_arrow_schema_memory_are_bounded_inner());
+    }
+    async fn malformed_thrift_list_footer_and_retained_arrow_schema_memory_are_bounded_inner() {
         use parquet::arrow::ArrowWriter;
         use parquet::file::properties::WriterProperties;
         use std::collections::HashMap;
@@ -2922,8 +2510,7 @@ mod tests {
         // Next verify against an 1152 KiB pool (accommodating the ~952 KiB try_new peak) that
         // while the stream is open and holding ArrowReaderMetadata, footer_res retains both
         // ParquetMetaData and Arrow Schema bytes and releases transient buffers after try_new.
-        let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
-            Arc::new(GreedyMemoryPool::new(1152 * 1024));
+        let pool = Arc::new(GreedyMemoryPool::new(1152 * 1024));
         let hold_env = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(&pool))
             .build_arc()
@@ -2944,7 +2531,7 @@ mod tests {
             if pool.reserved() >= 350 * 1024 {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(
             pool.reserved() >= 350 * 1024,
@@ -2957,16 +2544,17 @@ mod tests {
             "retained Arrow schema reservation must block an extra 850 KiB allocation in 1152 KiB pool"
         );
         drop(concurrent);
-        let drained = datafusion::physical_plan::common::collect(stream)
-            .await
-            .unwrap();
+        let drained = collect_pinned_stream(stream).await.unwrap();
         let total_rows: usize = drained.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total_rows, 4);
         assert_eq!(pool.reserved(), 0);
     }
 
-    #[tokio::test]
-    async fn liar_footer_page_header_and_metadata_invariants_reject_pre_decode() {
+    #[test]
+    fn liar_footer_page_header_and_metadata_invariants_reject_pre_decode() {
+        block_on(liar_footer_page_header_and_metadata_invariants_reject_pre_decode_inner());
+    }
+    async fn liar_footer_page_header_and_metadata_invariants_reject_pre_decode_inner() {
         use parquet::arrow::ArrowWriter;
         use parquet::basic::{Compression, ZstdLevel};
         use parquet::file::metadata::{FileMetaData, ParquetMetaDataBuilder};
@@ -3276,8 +2864,15 @@ mod tests {
         out
     }
 
-    #[tokio::test]
-    async fn schema_aware_thrift_deep_schema_dict_bomb_and_wire_differential_reject_pre_decode() {
+    #[test]
+    fn schema_aware_thrift_deep_schema_dict_bomb_and_wire_differential_reject_pre_decode() {
+        block_on(
+            schema_aware_thrift_deep_schema_dict_bomb_and_wire_differential_reject_pre_decode_inner(
+            ),
+        );
+    }
+    async fn schema_aware_thrift_deep_schema_dict_bomb_and_wire_differential_reject_pre_decode_inner()
+     {
         use parquet::arrow::ArrowWriter;
         use parquet::file::metadata::ParquetMetaDataWriter;
         use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -3516,9 +3111,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn sixty_five_k_row_group_queries_succeed_under_unified_pool_and_olap_splits_row_groups()
-    {
+    #[test]
+    fn sixty_five_k_row_group_queries_succeed_under_unified_pool_and_olap_splits_row_groups() {
+        block_on(sixty_five_k_row_group_queries_succeed_under_unified_pool_and_olap_splits_row_groups_inner());
+    }
+    async fn sixty_five_k_row_group_queries_succeed_under_unified_pool_and_olap_splits_row_groups_inner()
+     {
         use parquet::arrow::ArrowWriter;
         use parquet::basic::{Compression, ZstdLevel};
         use parquet::file::properties::WriterProperties;
@@ -3707,9 +3305,12 @@ mod tests {
         test_encode_base64(&fb)
     }
 
-    #[tokio::test]
-    async fn delta_encodings_v1_bitpacked_levels_and_malformed_ipc_arrow_schema_reject_pre_decode()
-    {
+    #[test]
+    fn delta_encodings_v1_bitpacked_levels_and_malformed_ipc_arrow_schema_reject_pre_decode() {
+        block_on(delta_encodings_v1_bitpacked_levels_and_malformed_ipc_arrow_schema_reject_pre_decode_inner());
+    }
+    async fn delta_encodings_v1_bitpacked_levels_and_malformed_ipc_arrow_schema_reject_pre_decode_inner()
+     {
         use parquet::arrow::ArrowWriter;
         use parquet::file::metadata::{KeyValue, ParquetMetaDataWriter};
         use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -3994,8 +3595,13 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn round18_dict_rle_panics_bool_dict_ipc_dag_preflight_and_toctou_reject_cleanly() {
+    #[test]
+    fn round18_dict_rle_panics_bool_dict_ipc_dag_preflight_and_toctou_reject_cleanly() {
+        block_on(
+            round18_dict_rle_panics_bool_dict_ipc_dag_preflight_and_toctou_reject_cleanly_inner(),
+        );
+    }
+    async fn round18_dict_rle_panics_bool_dict_ipc_dag_preflight_and_toctou_reject_cleanly_inner() {
         use arrow::array::BooleanArray;
         use arrow::datatypes::Field;
         use arrow::ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
@@ -4611,8 +4217,7 @@ mod tests {
             .unwrap();
         assert_eq!(eight_meta.num_row_groups(), 8);
         let (rg7_c1_start, rg7_c1_len) = eight_meta.row_group(7).column(1).byte_range();
-        let toctou_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
-            Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+        let toctou_pool = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
         let toctou_env = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(&toctou_pool))
             .build_arc()
@@ -4635,7 +4240,7 @@ mod tests {
             if toctou_pool.reserved() >= 64 * 1024 {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(
             toctou_pool.reserved() >= 64 * 1024,
@@ -4658,7 +4263,7 @@ mod tests {
             f.write_all(&[0x0c_u8]).unwrap();
             f.sync_all().unwrap();
         }
-        let next_res = datafusion::physical_plan::common::collect(stream)
+        let next_res = collect_pinned_stream(stream)
             .await
             .expect_err("PinnedParquetExec must reject mutated RG 7 pre-decode");
         assert!(
@@ -4667,8 +4272,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn round19_zero_rle_def_levels_dict_oob_gzip_codec_dict_ipc_and_dual_schema_peak_reject_cleanly()
+    #[test]
+    fn round19_zero_rle_def_levels_dict_oob_gzip_codec_dict_ipc_and_dual_schema_peak_reject_cleanly()
+     {
+        block_on(round19_zero_rle_def_levels_dict_oob_gzip_codec_dict_ipc_and_dual_schema_peak_reject_cleanly_inner());
+    }
+    async fn round19_zero_rle_def_levels_dict_oob_gzip_codec_dict_ipc_and_dual_schema_peak_reject_cleanly_inner()
      {
         use arrow::array::FixedSizeBinaryArray;
         use arrow::datatypes::Field;
@@ -5038,17 +4647,48 @@ mod tests {
         );
 
         // (d) Unbounded streaming codec (Compression::GZIP) must reject pre-decode.
-        let gzip_props = WriterProperties::builder()
-            .set_compression(Compression::GZIP(GzipLevel::default()))
-            .build();
         let mut gw = ArrowWriter::try_new(
             fs::File::create(&pq_path).unwrap(),
             base_batch.schema(),
-            Some(gzip_props),
+            None,
         )
         .unwrap();
         gw.write(&base_batch).unwrap();
         gw.close().unwrap();
+        rewrite_parquet_footer_with_meta(&pq_path, |meta| {
+            let rgs = meta
+                .row_groups()
+                .iter()
+                .map(|rg| {
+                    let cols = rg
+                        .columns()
+                        .iter()
+                        .map(|c| {
+                            let mut b = parquet::file::metadata::ColumnChunkMetaData::builder(
+                                c.column_descr_ptr(),
+                            )
+                            .set_compression(Compression::GZIP(GzipLevel::default()))
+                            .set_encodings(c.encodings().collect())
+                            .set_total_compressed_size(c.compressed_size())
+                            .set_total_uncompressed_size(c.uncompressed_size())
+                            .set_num_values(c.num_values())
+                            .set_data_page_offset(c.data_page_offset());
+                            if let Some(dict_off) = c.dictionary_page_offset() {
+                                b = b.set_dictionary_page_offset(Some(dict_off));
+                            }
+                            b.build().unwrap()
+                        })
+                        .collect();
+                    parquet::file::metadata::RowGroupMetaData::builder(rg.schema_descr_ptr())
+                        .set_column_metadata(cols)
+                        .set_total_byte_size(rg.total_byte_size())
+                        .set_num_rows(rg.num_rows())
+                        .build()
+                        .unwrap()
+                })
+                .collect();
+            parquet::file::metadata::ParquetMetaData::new(meta.file_metadata().clone(), rgs)
+        });
         let gzip_store_err =
             fabric_store::parquet_guard::open_verified_parquet_batch_reader_from_file(
                 fs::File::open(&pq_path).unwrap(),
@@ -5330,8 +4970,14 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn round20_zero_width_fsb_and_surplus_packed_rle_and_v2_boundaries_reject_cleanly() {
+    #[test]
+    fn round20_zero_width_fsb_and_surplus_packed_rle_and_v2_boundaries_reject_cleanly() {
+        block_on(
+            round20_zero_width_fsb_and_surplus_packed_rle_and_v2_boundaries_reject_cleanly_inner(),
+        );
+    }
+    async fn round20_zero_width_fsb_and_surplus_packed_rle_and_v2_boundaries_reject_cleanly_inner()
+    {
         use arrow::array::FixedSizeBinaryArray;
         use arrow::datatypes::Field;
         use arrow::ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
@@ -5779,8 +5425,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn round21_extraneous_v2_header_and_oversized_fixed_width_reject_cleanly() {
+    #[test]
+    fn round21_extraneous_v2_header_and_oversized_fixed_width_reject_cleanly() {
+        block_on(round21_extraneous_v2_header_and_oversized_fixed_width_reject_cleanly_inner());
+    }
+    async fn round21_extraneous_v2_header_and_oversized_fixed_width_reject_cleanly_inner() {
         use parquet::arrow::ArrowWriter;
         use parquet::basic::{Compression, Encoding, Repetition, Type as PhysicalType};
         use parquet::file::metadata::{
@@ -6017,8 +5666,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn round22_decimal_bounds_bytes_residency_index_headers_and_mixed_skew_reject_cleanly() {
+    #[test]
+    fn round22_decimal_bounds_bytes_residency_index_headers_and_mixed_skew_reject_cleanly() {
+        block_on(round22_decimal_bounds_bytes_residency_index_headers_and_mixed_skew_reject_cleanly_inner());
+    }
+    async fn round22_decimal_bounds_bytes_residency_index_headers_and_mixed_skew_reject_cleanly_inner()
+     {
         use arrow::array::BinaryArray;
         use arrow::datatypes::Field;
         use arrow::ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
@@ -6632,8 +6285,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn round23_conversion_peak_slot_expansion_and_result_collection_budget_reject_cleanly() {
+    #[test]
+    fn round23_conversion_peak_slot_expansion_and_result_collection_budget_reject_cleanly() {
+        block_on(round23_conversion_peak_slot_expansion_and_result_collection_budget_reject_cleanly_inner());
+    }
+    async fn round23_conversion_peak_slot_expansion_and_result_collection_budget_reject_cleanly_inner()
+     {
         use arrow::datatypes::Field;
         use arrow::ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
         use fabric_core::LogRecord;
@@ -7144,8 +6801,13 @@ mod tests {
         assert_eq!(under_budget_ok.row_count, 2);
     }
 
-    #[tokio::test]
-    async fn round24_bounded_pinned_snapshot_and_live_input_pre_reservation_reject_cleanly() {
+    #[test]
+    fn round24_bounded_pinned_snapshot_and_live_input_pre_reservation_reject_cleanly() {
+        block_on(
+            round24_bounded_pinned_snapshot_and_live_input_pre_reservation_reject_cleanly_inner(),
+        );
+    }
+    async fn round24_bounded_pinned_snapshot_and_live_input_pre_reservation_reject_cleanly_inner() {
         use fabric_core::{AgentSessionRecord, FsChurnEntry, UnitRecord};
 
         // 1. (#164.1) Bounded pinned parquet snapshot discovery & Arc-shared metadata accounting.
@@ -7228,7 +6890,7 @@ mod tests {
         // UnifiedQuerySnapshot pre-reserves MAX_SNAPSHOT_METADATA_BYTES (4 MiB) before discovery,
         // keeps 4 MiB reserved through partition-slice creation, shrinks after register, and
         // ties reservation lifetime to PinnedParquetTable/PinnedParquetExec/blocking readers.
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(UNIFIED_POOL_BYTES));
+        let pool = Arc::new(GreedyMemoryPool::new(UNIFIED_POOL_BYTES));
         let pressure_res = MemoryConsumer::new("Pressure").register(&pool);
         pressure_res
             .try_grow(UNIFIED_POOL_BYTES - MAX_SNAPSHOT_METADATA_BYTES + 1024)
@@ -7295,12 +6957,12 @@ mod tests {
             "UnifiedQuerySnapshot must remain reserved while stream/blocking reader may hold files"
         );
         drop(stream);
-        tokio::task::yield_now().await;
+        std::thread::yield_now();
         for _ in 0..40 {
             if pool.reserved() == UNIFIED_POOL_BYTES - MAX_SNAPSHOT_METADATA_BYTES {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(
             pool.reserved(),
@@ -7740,8 +7402,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn unified_query_computes_percentile_aggregates() {
+    #[test]
+    fn unified_query_computes_percentile_aggregates() {
+        block_on(unified_query_computes_percentile_aggregates_inner());
+    }
+    async fn unified_query_computes_percentile_aggregates_inner() {
         let dir = non_tmp_dir();
         let points: Vec<_> = (1..=100)
             .map(|i| percentile_metric(1_700_000_000_000 + i, "worker.latency_ms", i as f64, None))
@@ -7801,8 +7466,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn percentile_handles_empty_nullable_and_unsafe_inputs_without_removing_rows() {
+    #[test]
+    fn percentile_handles_empty_nullable_and_unsafe_inputs_without_removing_rows() {
+        block_on(percentile_handles_empty_nullable_and_unsafe_inputs_without_removing_rows_inner());
+    }
+    async fn percentile_handles_empty_nullable_and_unsafe_inputs_without_removing_rows_inner() {
         let dir = non_tmp_dir();
         let timestamp = 1_700_000_000_000;
         let mut spec = UnifiedQuerySpec {
@@ -7901,8 +7569,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn percentile_rejects_targets_outside_the_selected_schema() {
+    #[test]
+    fn percentile_rejects_targets_outside_the_selected_schema() {
+        block_on(percentile_rejects_targets_outside_the_selected_schema_inner());
+    }
+    async fn percentile_rejects_targets_outside_the_selected_schema_inner() {
         let dir = non_tmp_dir();
         for (agg, expected) in [
             ("p90:value", "unknown logs field"),
@@ -7922,8 +7593,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn percentile_preserves_approximate_coercion_of_wide_integers() {
+    #[test]
+    fn percentile_preserves_approximate_coercion_of_wide_integers() {
+        block_on(percentile_preserves_approximate_coercion_of_wide_integers_inner());
+    }
+    async fn percentile_preserves_approximate_coercion_of_wide_integers_inner() {
         let dir = non_tmp_dir();
         let catalog = fabric_store::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
@@ -7950,8 +7624,11 @@ mod tests {
         assert_eq!(row["p50_delta_bytes"].as_f64(), Some(i64::MIN as f64));
     }
 
-    #[tokio::test]
-    async fn percentile_over_retained_metrics_uses_bucket_means_as_individual_rows() {
+    #[test]
+    fn percentile_over_retained_metrics_uses_bucket_means_as_individual_rows() {
+        block_on(percentile_over_retained_metrics_uses_bucket_means_as_individual_rows_inner());
+    }
+    async fn percentile_over_retained_metrics_uses_bucket_means_as_individual_rows_inner() {
         let dir = non_tmp_dir();
         let catalog = fabric_store::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
@@ -7978,7 +7655,7 @@ mod tests {
         assert_eq!(raw.rows[0]["p50_value"], 0.0);
         assert_eq!(raw.rows[0]["p99_value"], 100.0);
 
-        let today = chrono::NaiveDate::from_ymd_opt(2023, 12, 1).unwrap();
+        let today = fabric_core::CivilDate::from_ymd_opt(2023, 12, 1).unwrap();
         let janitor = fabric_store::RetentionJanitor::new(olap, Default::default());
         assert_eq!(
             janitor
@@ -7996,15 +7673,15 @@ mod tests {
         assert_eq!(retained.rows[0]["p99_value"], 25.0);
     }
 
-    #[tokio::test]
-    async fn percentile_grouping_precedes_the_result_limit() {
-        check_percentile_group_budget(1).await;
+    #[test]
+    fn percentile_grouping_precedes_the_result_limit() {
+        block_on(check_percentile_group_budget(1));
     }
 
-    #[tokio::test]
+    #[test]
     #[ignore = "resource qualification: runs the real 64 MiB pool to exhaustion"]
-    async fn percentile_groups_refuse_and_recover_under_unified_query_budget() {
-        check_percentile_group_budget(24).await;
+    fn percentile_groups_refuse_and_recover_under_unified_query_budget() {
+        block_on(check_percentile_group_budget(24));
     }
 
     async fn check_percentile_group_budget(chunks: i64) {

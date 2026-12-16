@@ -1,8 +1,8 @@
 //! High-churn filesystem watcher (`rustix::fs::inotify` + bounded `O_NOFOLLOW` scanner)
 //! across `/tmp`, `/data/tmp`, `~/.cache`, and active workspace `target/` paths.
 
-use chrono::Utc;
 use fabric_core::{FsChurnEntry, FsEventRecord, MountUsage, ProcessSample};
+use fabric_store::now_unix_ms;
 use rustix::fs::inotify;
 use rustix::io::Errno;
 use std::collections::BTreeMap;
@@ -101,7 +101,7 @@ impl FsChurnTracker {
         mounts: &[MountUsage],
         processes: &[ProcessSample],
     ) -> (Vec<FsChurnEntry>, Vec<FsEventRecord>) {
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = now_unix_ms();
         let mut events = self.drain_inotify_events(now_ms, mounts, processes);
         let mut entries: BTreeMap<String, FsChurnEntry> = BTreeMap::new();
         let mut next_sizes: BTreeMap<String, u64> = BTreeMap::new();

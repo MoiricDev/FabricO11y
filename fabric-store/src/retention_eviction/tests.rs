@@ -54,12 +54,8 @@ impl Fixture {
         let roots = Roots::open(source.path(), control.path(), archive.path()).unwrap();
         let (_control, _archive) = roots.lock().unwrap();
 
-        let day = NaiveDate::from_ymd_opt(2026, 1, 22).unwrap();
-        let timestamp_ms = day
-            .and_hms_opt(1, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+        let day = CivilDate::from_ymd_opt(2026, 1, 22).unwrap();
+        let timestamp_ms = day.and_hms_utc_ms(1, 0, 0).unwrap();
         let catalog = crate::CatalogStore::open(source.path()).unwrap();
         let olap = crate::OlapParquetStore::new(catalog.layout().clone());
         let file = olap

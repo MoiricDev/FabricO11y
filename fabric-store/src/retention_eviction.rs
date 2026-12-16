@@ -9,8 +9,8 @@ use crate::olap::{
 use crate::restored_evidence::{
     ExpectedRestore, MAX_ARTIFACT_BYTES, publish_restore_files, verify_restore_files,
 };
-use chrono::NaiveDate;
 use fabric::observation::Data;
+use fabric_core::CivilDate;
 use fabric_core::StorageLayout;
 use rustix::fs::{Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -82,8 +82,8 @@ impl Binding {
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
     }
 
-    fn partition_day(&self) -> Result<NaiveDate, Refusal> {
-        let day: NaiveDate = self.day.parse().map_err(|_| Refusal::Mapping)?;
+    fn partition_day(&self) -> Result<CivilDate, Refusal> {
+        let day: CivilDate = self.day.parse().map_err(|_| Refusal::Mapping)?;
         if day.to_string() != self.day {
             return Err(Refusal::Mapping);
         }

@@ -1,4 +1,3 @@
-use chrono::Utc;
 use fabric_core::conventions::{
     ACCELERATOR_CLOCK_MHZ, ACUMEN_D8_HASH, ACUMEN_LORA_SHA256, ACUMEN_ROUTER_DISPERSION_PPM,
     ACUMEN_T0_HITS, ACUMEN_T1_HITS, ACUMEN_T2_HITS, ACUMEN_TOP32_ENTROPY_UNATS,
@@ -21,12 +20,28 @@ fn non_tmp_dir() -> TempDir {
     tempfile::tempdir_in(base).expect("create tempdir under CARGO_TARGET_TMPDIR")
 }
 
-#[tokio::test]
-async fn sovereign_unified_and_lineage_queries_end_to_end() {
+fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        match Pin::as_mut(&mut fut).poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => std::thread::yield_now(),
+        }
+    }
+}
+
+#[test]
+fn sovereign_unified_and_lineage_queries_end_to_end() {
+    block_on(sovereign_unified_and_lineage_queries_end_to_end_inner());
+}
+async fn sovereign_unified_and_lineage_queries_end_to_end_inner() {
     let dir = non_tmp_dir();
     let catalog = CatalogStore::open(dir.path()).unwrap();
     let olap = OlapParquetStore::new(catalog.layout().clone());
-    let now = Utc::now().timestamp_millis();
+    let now = fabric_store::now_unix_ms();
 
     let mut logs = Vec::new();
     let mut traces = Vec::new();
@@ -162,5 +177,198 @@ async fn sovereign_unified_and_lineage_queries_end_to_end() {
     assert!(
         !report.regime_shifts.is_empty() || !report.attributions.is_empty(),
         "expected regime_shifts or attributions in SovereignAnalysisReport"
+    );
+}
+
+#[test]
+fn wave9_silicon_energy_mesh_hardware_health_and_large_stream_quantiles() {
+    use fabric_core::conventions::{
+        ACUMEN_ELASTIC_T0_FASTPATH_RATIO_PPM, ACUMEN_L2_PERSIST_BYTES, ACUMEN_QUEST_KV_RATIO_PPM,
+        ACUMEN_SPEC_ACCEPT_LEN, ENERGY_JOULES_PER_TOKEN, ENERGY_JOULES_PER_WARRANT,
+        HARDWARE_ACCOMMODATION, HARDWARE_COMPONENT, HARDWARE_QUARANTINED_PAGES,
+        HARDWARE_SMID_OR_CORE, HARDWARE_SYMPTOM, MESH_FALLBACK_T2_COUNT, MESH_RTT_US,
+        MESH_TOPLOC_VERDICT, SILICON_PHASE,
+    };
+    use fabric_query::sovereign::{
+        execute_sovereign_lineage_query_sync, inspect_silicon_hardware_health,
+    };
+    use fabric_query::unified::execute_unified_query_sync;
+
+    let dir = non_tmp_dir();
+    let missing_dir = dir.path().join("nonexistent-store");
+    let empty_health = inspect_silicon_hardware_health(&missing_dir, 64).unwrap();
+    assert!(empty_health.is_healthy());
+    assert!(
+        !missing_dir.exists(),
+        "inspect_silicon_hardware_health must not create directories"
+    );
+
+    let catalog = CatalogStore::open(dir.path()).unwrap();
+    let olap = OlapParquetStore::new(catalog.layout().clone());
+    let now = fabric_store::now_unix_ms();
+
+    // Seed 400 metrics to exercise the Exact -> FastDDSketch<512> transition (> 256 samples).
+    let mut metrics = Vec::with_capacity(400);
+    for i in 1..=400i64 {
+        metrics.push(MetricPoint {
+            timestamp_ms: now - (400 - i) * 100,
+            name: "acumen.decode.latency_ms".into(),
+            value: i as f64,
+            host: "g15-01".into(),
+            slice: "acumen.slice".into(),
+            unit: "acumen.service".into(),
+            pid: Some(1001),
+            labels_json: serde_json::json!({
+                "correlation_id": "corr-w9-1",
+                SILICON_PHASE: "decode_knee",
+                ENERGY_JOULES_PER_TOKEN: 0.42,
+                ENERGY_JOULES_PER_WARRANT: 18.5,
+            })
+            .to_string(),
+        });
+    }
+    olap.write_metrics(&metrics).unwrap();
+
+    // Seed Wave 9 hardware self-healing and mesh TOPLOC telemetry logs.
+    olap.write_logs(&[
+        LogRecord {
+            timestamp_ms: now - 2_000,
+            level: "warn".into(),
+            source: "acumen-health".into(),
+            unit: "acumen.service".into(),
+            message: "ABFT mismatch detected and accommodated".into(),
+            attributes_json: serde_json::json!({
+                "correlation_id": "corr-w9-1",
+                SILICON_PHASE: "decode_knee",
+                ENERGY_JOULES_PER_TOKEN: 0.38,
+                ENERGY_JOULES_PER_WARRANT: 16.2,
+                ACUMEN_L2_PERSIST_BYTES: 1_048_576,
+                ACUMEN_ELASTIC_T0_FASTPATH_RATIO_PPM: 620_000,
+                ACUMEN_SPEC_ACCEPT_LEN: 3.25,
+                ACUMEN_QUEST_KV_RATIO_PPM: 180_000,
+                MESH_RTT_US: 420.0,
+                MESH_TOPLOC_VERDICT: "mismatch",
+                MESH_FALLBACK_T2_COUNT: 2,
+                HARDWARE_COMPONENT: "gpu_sm",
+                HARDWARE_SYMPTOM: "abft_mismatch",
+                HARDWARE_SMID_OR_CORE: "sm:3",
+                HARDWARE_ACCOMMODATION: "clock_ratchet_plus_45mhz",
+                HARDWARE_QUARANTINED_PAGES: 2,
+            })
+            .to_string(),
+        },
+        LogRecord {
+            timestamp_ms: now - 1_000,
+            level: "info".into(),
+            source: "acumen-health".into(),
+            unit: "acumen.service".into(),
+            message: "healthy mesh step".into(),
+            attributes_json: serde_json::json!({
+                "correlation_id": "corr-w9-1",
+                MESH_RTT_US: 310.0,
+                MESH_TOPLOC_VERDICT: "pass",
+                MESH_FALLBACK_T2_COUNT: 0,
+            })
+            .to_string(),
+        },
+    ])
+    .unwrap();
+
+    // 1. Large-stream quantile query (> 256 samples -> FastDDSketch<512>).
+    let q_res = execute_unified_query_sync(
+        dir.path(),
+        &UnifiedQuerySpec {
+            domain: QueryDomain::Metrics,
+            where_clauses: vec![
+                "name=acumen.decode.latency_ms".into(),
+                format!("{ENERGY_JOULES_PER_TOKEN}<=0.5"),
+            ],
+            group_by: vec!["name".into()],
+            agg_specs: vec![
+                "count".into(),
+                "p50:value".into(),
+                "p95:value".into(),
+                "p99:value".into(),
+            ],
+            limit: 10,
+            ..Default::default()
+        },
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_eq!(q_res.row_count, 1);
+    assert_eq!(q_res.rows[0]["count"].as_i64(), Some(400));
+    let p50 = q_res.rows[0]["p50_value"].as_f64().unwrap();
+    let p95 = q_res.rows[0]["p95_value"].as_f64().unwrap();
+    let p99 = q_res.rows[0]["p99_value"].as_f64().unwrap();
+    assert!((p50 - 200.5).abs() <= 5.0, "p50={p50}");
+    assert!((p95 - 380.0).abs() <= 10.0, "p95={p95}");
+    assert!((p99 - 396.0).abs() <= 10.0, "p99={p99}");
+
+    // 2. Unified query filters on Wave 9 hardware and mesh conventions.
+    let fault_logs = execute_unified_query_sync(
+        dir.path(),
+        &UnifiedQuerySpec {
+            domain: QueryDomain::Logs,
+            where_clauses: vec![
+                format!("{HARDWARE_QUARANTINED_PAGES}>=1"),
+                format!("{MESH_TOPLOC_VERDICT}=mismatch"),
+            ],
+            ..Default::default()
+        },
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_eq!(fault_logs.row_count, 1);
+
+    // 3. Sovereign lineage + SiliconHealthSummary captures all 15 Wave 9 fields.
+    let report = execute_sovereign_lineage_query_sync(
+        dir.path(),
+        &SovereignQuerySpec {
+            correlation_id: Some("corr-w9-1".into()),
+            since_ms: Some(now - 60_000),
+            limit: 500,
+        },
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.lineage.chains.len(), 1);
+    let chain = &report.lineage.chains[0];
+    assert_eq!(chain.nomos.silicon_phase.as_deref(), Some("decode_knee"));
+    assert_eq!(chain.nomos.hardware_component.as_deref(), Some("gpu_sm"));
+    assert_eq!(
+        chain.nomos.hardware_symptom.as_deref(),
+        Some("abft_mismatch")
+    );
+    assert_eq!(chain.nomos.hardware_smid_or_core.as_deref(), Some("sm:3"));
+    assert_eq!(
+        chain.nomos.hardware_accommodation.as_deref(),
+        Some("clock_ratchet_plus_45mhz")
+    );
+    assert_eq!(chain.nomos.hardware_quarantined_pages, Some(2));
+    assert_eq!(chain.acumen.l2_persist_bytes, Some(1_048_576));
+    assert_eq!(chain.acumen.elastic_t0_fastpath_ratio_ppm, Some(620_000));
+    assert_eq!(chain.acumen.spec_accept_len, Some(3.25));
+    assert_eq!(chain.acumen.quest_kv_ratio_ppm, Some(180_000));
+    assert_eq!(chain.acumen.mesh_fallback_t2_count, Some(0));
+
+    assert!(!report.silicon_health.is_healthy());
+    assert_eq!(report.silicon_health.max_quarantined_pages, 2);
+    assert_eq!(report.silicon_health.mesh_toploc_failures, 1);
+    assert_eq!(report.silicon_health.mesh_fallback_t2_total, 2);
+    assert!(
+        report
+            .silicon_health
+            .hardware_symptoms
+            .contains(&"gpu_sm:abft_mismatch@sm:3".to_owned())
+    );
+    assert!(
+        report
+            .silicon_health
+            .hardware_accommodations
+            .contains(&"clock_ratchet_plus_45mhz".to_owned())
     );
 }

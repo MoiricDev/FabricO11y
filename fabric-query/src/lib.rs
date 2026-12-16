@@ -1,4 +1,7 @@
 //! Rebuildable, durable Parquet projection. Canonical custody remains in Fabric.
+pub mod columnar;
+pub mod columnar_plan;
+pub mod memory_pool;
 pub mod sovereign;
 pub mod transfer;
 pub mod unified;
@@ -7,36 +10,41 @@ use arrow::{
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
 };
-use datafusion::{
-    execution::{
-        memory_pool::GreedyMemoryPool, object_store::ObjectStoreUrl, runtime_env::RuntimeEnvBuilder,
-    },
-    object_store::{limit::LimitStore, local::LocalFileSystem},
-    prelude::*,
-};
 use fabric::{
     canonical::CanonicalRow,
     observation::{self, Data, Outcome},
     query::*,
 };
 use hmac::{Hmac, Mac};
-use parquet::{arrow::ArrowWriter, file::properties::WriterProperties, schema::types::ColumnPath};
+use parquet::{
+    arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
+    file::properties::WriterProperties,
+    schema::types::ColumnPath,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cmp::Ordering as CmpOrdering,
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub use unified::probe_spindle_projection;
 type Result<T> = std::result::Result<T, String>;
+type ExecuteOutput = (
+    Vec<serde_json::Value>,
+    Vec<CursorKey>,
+    Vec<String>,
+    Vec<String>,
+    bool,
+);
 const MANIFEST: &str = "manifest.json";
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MANIFEST_DEPTH: usize = 16;
@@ -46,24 +54,6 @@ const MAX_RECEIPT_SEGMENT_BYTES: u64 = 32 * 1024 * 1024;
 const RESERVE: u64 = 64 * 1024;
 const POOL: usize = 256 * 1024 * 1024;
 const SPILL: u64 = 512 * 1024 * 1024;
-const FILE_REQUESTS: usize = 8;
-const METADATA_PREFETCH_BYTES: usize = 8 * 1024;
-const EXECUTION_THREADS: usize = 2;
-
-fn shared_query_runtime() -> Result<&'static tokio::runtime::Runtime> {
-    static RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
-        OnceLock::new();
-    match RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(EXECUTION_THREADS)
-            .enable_all()
-            .build()
-            .map_err(err)
-    }) {
-        Ok(rt) => Ok(rt),
-        Err(e) => Err(e.clone()),
-    }
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1015,24 +1005,8 @@ impl Projection {
         if cancel.load(Ordering::Acquire) {
             return Err("query cancelled".into());
         }
-        // Scope-selected files only enter this session; filters precede every aggregate.
-        let runtime = shared_query_runtime()?;
-        let result = runtime.block_on(async {
-            let query = self.execute(&r, &selected, offset, after.as_ref());
-            tokio::pin!(query);
-            let timeout = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
-            tokio::pin!(timeout);
-            let mut poll = tokio::time::interval(Duration::from_millis(5));
-            loop {
-                tokio::select! {
-                    result = &mut query => break result,
-                    _ = &mut timeout => break Err("query timeout".into()),
-                    _ = poll.tick() => if cancel.load(Ordering::Acquire) {
-                        break Err("query cancelled".into());
-                    }
-                }
-            }
-        });
+        // Scope-selected files only enter this scan; filters precede every aggregate.
+        let result = self.execute(&r, &selected, offset, after.as_ref(), cancel, deadline);
         let (mut rows, mut cursor_keys, gaps, schemas, has_more) = result?;
         let mut coverage = Coverage {
             canonical_authority: self
@@ -1118,19 +1092,15 @@ impl Projection {
             .map_err(|_| "invalid cursor signature")?;
         serde_json::from_slice(&bytes).map_err(err)
     }
-    async fn execute(
+    fn execute(
         &self,
         r: &QueryRequest,
         segments: &[&Segment],
         offset: u64,
         after: Option<&CursorKey>,
-    ) -> Result<(
-        Vec<serde_json::Value>,
-        Vec<CursorKey>,
-        Vec<String>,
-        Vec<String>,
-        bool,
-    )> {
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<ExecuteOutput> {
         if matches!(r.operation, Operation::Capabilities) {
             return Ok((
                 vec![
@@ -1142,237 +1112,378 @@ impl Projection {
                 false,
             ));
         }
-        let env = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(GreedyMemoryPool::new(POOL)))
-            .with_temp_file_path(self.dir.join("spill"))
-            .with_max_temp_directory_size(SPILL)
-            .build_arc()
-            .map_err(err)?;
-        // ListingTable eagerly heads every singleton table path before its
-        // metadata-concurrency buffer. Bound requests at the store, including
-        // that earlier phase, rather than relying on target_partitions.
-        env.register_object_store(
-            ObjectStoreUrl::local_filesystem().as_ref(),
-            Arc::new(LimitStore::new(LocalFileSystem::new(), FILE_REQUESTS)),
-        );
-        let config = SessionConfig::new()
-            .with_target_partitions(EXECUTION_THREADS)
-            .set_usize("datafusion.execution.meta_fetch_concurrency", FILE_REQUESTS);
-        let ctx = SessionContext::new_with_config_rt(config, env);
-        if segments.is_empty() {
-            ctx.register_batch("observations", RecordBatch::new_empty(schema()))
-                .map_err(err)?;
+        // Validate cursor key type against operation upfront.
+        let (after_id, after_key, activity_next_start, activity_empty) = match (&r.operation, after)
+        {
+            (Operation::Evidence, None) => (None, None, None, false),
+            (Operation::Evidence, Some(CursorKey::CanonicalId(id))) => {
+                (Some(*id), None, None, false)
+            }
+            (
+                Operation::ListRuns
+                | Operation::RunSummary
+                | Operation::ToolSummary
+                | Operation::ServiceSummary,
+                None,
+            ) => (None, None, None, false),
+            (
+                Operation::ListRuns
+                | Operation::RunSummary
+                | Operation::ToolSummary
+                | Operation::ServiceSummary,
+                Some(CursorKey::Key(key)),
+            ) => (None, Some(key.as_str()), None, false),
+            (Operation::Activity { .. }, None) => (None, None, None, false),
+            (Operation::Activity { bucket_ns }, Some(CursorKey::BucketNs(last_bucket))) => {
+                match last_bucket.checked_add(*bucket_ns) {
+                    Some(next_start) => (None, None, Some(next_start), false),
+                    None => (None, None, None, true),
+                }
+            }
+            (Operation::Capabilities, _) => unreachable!(),
+            _ => return Err("cursor key type mismatch".into()),
+        };
+
+        let run_filter = r.filter.run.as_ref().map(RunKey::encoded);
+        let skip = if after.is_none() {
+            usize::try_from(offset).unwrap_or(usize::MAX)
         } else {
-            let paths = segments
-                .iter()
-                .map(|s| self.dir.join(&s.file).to_string_lossy().into_owned())
-                .collect::<Vec<_>>();
-            let fixed_schema = schema();
-            let df = ctx
-                .read_parquet(
-                    paths,
-                    ParquetReadOptions::default()
-                        .schema(&fixed_schema)
-                        .metadata_size_hint(Some(METADATA_PREFETCH_BYTES)),
-                )
-                .await
+            0
+        };
+        let want = usize::try_from(r.budgets.rows).unwrap_or(usize::MAX);
+        let heap_cap = skip.saturating_add(want).saturating_add(1);
+
+        let pool = Arc::new(memory_pool::GreedyMemoryPool::new(POOL));
+        let mem_res = memory_pool::MemoryConsumer::new("ProjectionQuery").register(&pool);
+
+        let mut gaps: BTreeSet<String> = BTreeSet::new();
+        let mut evidence_heap: BinaryHeap<EvidenceRow> = BinaryHeap::new();
+        let mut str_groups: BTreeMap<SqlOptStr, StatsAcc> = BTreeMap::new();
+        let mut bucket_groups: BTreeMap<u64, StatsAcc> = BTreeMap::new();
+
+        for seg in segments {
+            if cancel.load(Ordering::Acquire) {
+                return Err("query cancelled".into());
+            }
+            if Instant::now() >= deadline {
+                return Err("query timeout".into());
+            }
+            let path = self.dir.join(&seg.file);
+            let file = File::open(&path).map_err(err)?;
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+                .map_err(err)?
+                .with_batch_size(4096)
+                .build()
                 .map_err(err)?;
-            ctx.register_table("observations", df.into_view())
-                .map_err(err)?;
+            for batch_res in reader {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("query cancelled".into());
+                }
+                if Instant::now() >= deadline {
+                    return Err("query timeout".into());
+                }
+                let batch = batch_res.map_err(err)?;
+                let c_id = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .ok_or("invalid canonical_id column")?;
+                let c_origin = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or("invalid origin column")?;
+                let c_source = batch
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .ok_or("invalid source_id column")?;
+                let c_ts = batch
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .ok_or("invalid timestamp_ns column")?;
+                let c_run = batch
+                    .column(4)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or("invalid run_key column")?;
+                let c_resource = batch
+                    .column(5)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or("invalid resource column")?;
+                let c_kind = batch
+                    .column(6)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or("invalid kind column")?;
+                let c_name = batch
+                    .column(7)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or("invalid name column")?;
+                let c_dur = batch
+                    .column(8)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .ok_or("invalid duration_ns column")?;
+                let c_status = batch
+                    .column(9)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or("invalid status column")?;
+                let c_raw = batch
+                    .column(10)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or("invalid raw column")?;
+                let c_gap = batch
+                    .column(12)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or("invalid gap column")?;
+
+                for row in 0..batch.num_rows() {
+                    let origin = c_origin.value(row);
+                    let source_id = c_source.value(row);
+                    if !r
+                        .snapshot
+                        .get(origin)
+                        .is_some_and(|&max_source| source_id <= max_source)
+                    {
+                        continue;
+                    }
+                    let run_key = (!c_run.is_null(row)).then(|| c_run.value(row));
+                    if let Some(expected_run) = run_filter.as_deref()
+                        && run_key != Some(expected_run)
+                    {
+                        continue;
+                    }
+                    let ts = c_ts.value(row);
+                    if let Some(start) = r.filter.start_ns
+                        && ts < start
+                    {
+                        continue;
+                    }
+                    if let Some(end) = r.filter.end_ns
+                        && ts >= end
+                    {
+                        continue;
+                    }
+                    let resource = c_resource.value(row);
+                    if let Some(expected_res) = r.filter.resource.as_deref()
+                        && resource != expected_res
+                    {
+                        continue;
+                    }
+
+                    if !c_gap.is_null(row) {
+                        let gap_val = c_gap.value(row);
+                        if !gaps.contains(gap_val) {
+                            if gaps.len() >= 256 {
+                                return Err("gap metadata exceeds coverage budget".into());
+                            }
+                            mem_res.try_grow(gap_val.len().saturating_add(64))?;
+                            gaps.insert(gap_val.to_owned());
+                        }
+                    }
+
+                    let dur = (!c_dur.is_null(row)).then(|| c_dur.value(row));
+                    let status = (!c_status.is_null(row)).then(|| c_status.value(row));
+
+                    match &r.operation {
+                        Operation::Evidence => {
+                            let canonical_id = c_id.value(row);
+                            if after_id.is_some_and(|id| canonical_id <= id) {
+                                continue;
+                            }
+                            if evidence_heap.len() >= heap_cap
+                                && evidence_heap
+                                    .peek()
+                                    .is_some_and(|worst| canonical_id >= worst.canonical_id)
+                            {
+                                continue;
+                            }
+                            let item = EvidenceRow {
+                                canonical_id,
+                                origin: origin.to_owned(),
+                                source_id,
+                                timestamp_ns: ts,
+                                run_key: run_key.map(str::to_owned),
+                                resource: resource.to_owned(),
+                                raw: c_raw.value(row).to_owned(),
+                            };
+                            let bytes = item.approx_bytes();
+                            mem_res.try_grow(bytes)?;
+                            evidence_heap.push(item);
+                            if evidence_heap.len() > heap_cap
+                                && let Some(evicted) = evidence_heap.pop()
+                            {
+                                mem_res.shrink(evicted.approx_bytes());
+                            }
+                        }
+                        Operation::ListRuns | Operation::RunSummary => {
+                            let Some(rk) = run_key else { continue };
+                            if after_key.is_some_and(|k| rk <= k) {
+                                continue;
+                            }
+                            let key = SqlOptStr(Some(rk.to_owned()));
+                            if !str_groups.contains_key(&key) {
+                                mem_res.try_grow(rk.len().saturating_add(128))?;
+                                str_groups.insert(key.clone(), StatsAcc::default());
+                            }
+                            str_groups.get_mut(&key).unwrap().observe(status, dur)?;
+                        }
+                        Operation::ToolSummary => {
+                            if c_kind.value(row) != "tool_execution" {
+                                continue;
+                            }
+                            let name = (!c_name.is_null(row)).then(|| c_name.value(row));
+                            if let Some(k) = after_key
+                                && !name.is_some_and(|n| n > k)
+                            {
+                                continue;
+                            }
+                            let key = SqlOptStr(name.map(str::to_owned));
+                            if !str_groups.contains_key(&key) {
+                                mem_res.try_grow(name.map_or(0, str::len).saturating_add(128))?;
+                                str_groups.insert(key.clone(), StatsAcc::default());
+                            }
+                            str_groups.get_mut(&key).unwrap().observe(status, dur)?;
+                        }
+                        Operation::ServiceSummary => {
+                            if c_kind.value(row) != "service_request" {
+                                continue;
+                            }
+                            let name = (!c_name.is_null(row)).then(|| c_name.value(row));
+                            if let Some(k) = after_key
+                                && !name.is_some_and(|n| n > k)
+                            {
+                                continue;
+                            }
+                            let key = SqlOptStr(name.map(str::to_owned));
+                            if !str_groups.contains_key(&key) {
+                                mem_res.try_grow(name.map_or(0, str::len).saturating_add(128))?;
+                                str_groups.insert(key.clone(), StatsAcc::default());
+                            }
+                            str_groups.get_mut(&key).unwrap().observe(status, dur)?;
+                        }
+                        Operation::Activity { bucket_ns } => {
+                            if activity_empty {
+                                continue;
+                            }
+                            if activity_next_start.is_some_and(|min_ts| ts < min_ts) {
+                                continue;
+                            }
+                            let bucket = ts
+                                .checked_div(*bucket_ns)
+                                .ok_or("invalid zero bucket_ns")?
+                                .saturating_mul(*bucket_ns);
+                            if let std::collections::btree_map::Entry::Vacant(e) =
+                                bucket_groups.entry(bucket)
+                            {
+                                mem_res.try_grow(128)?;
+                                e.insert(StatsAcc::default());
+                            }
+                            bucket_groups
+                                .get_mut(&bucket)
+                                .unwrap()
+                                .observe(status, dur)?;
+                        }
+                        Operation::Capabilities => unreachable!(),
+                    }
+                }
+            }
         }
-        let mut predicates = vec![format!(
-            "({})",
-            r.snapshot
-                .iter()
-                .map(|(o, p)| format!(
-                    "(origin={} AND source_id <= CAST({} AS BIGINT UNSIGNED))",
-                    quote(o),
-                    quote(&p.to_string())
-                ))
-                .collect::<Vec<_>>()
-                .join(" OR ")
-        )];
-        if let Some(run) = &r.filter.run {
-            predicates.push(format!("run_key={}", quote(&run.encoded())));
-        }
-        if let Some(start) = r.filter.start_ns {
-            predicates.push(format!(
-                "timestamp_ns >= CAST({} AS BIGINT UNSIGNED)",
-                quote(&start.to_string())
-            ));
-        }
-        if let Some(end) = r.filter.end_ns {
-            predicates.push(format!(
-                "timestamp_ns < CAST({} AS BIGINT UNSIGNED)",
-                quote(&end.to_string())
-            ));
-        }
-        if let Some(resource) = &r.filter.resource {
-            predicates.push(format!("resource={}", quote(resource)));
-        }
-        let filtered = ctx
-            .sql(&format!(
-                "SELECT * FROM observations WHERE {}",
-                predicates.join(" AND ")
-            ))
-            .await
-            .map_err(err)?;
-        ctx.register_table("scoped", filtered.into_view())
-            .map_err(err)?;
-        let gap_batches = ctx
-            .sql("SELECT DISTINCT gap FROM scoped WHERE gap IS NOT NULL ORDER BY gap LIMIT 257")
-            .await
-            .map_err(err)?
-            .collect()
-            .await
-            .map_err(err)?;
-        let gap_values = values(&gap_batches)?;
-        if gap_values.len() > 256 {
-            return Err("gap metadata exceeds coverage budget".into());
-        }
-        let gaps = gap_values
-            .into_iter()
-            .filter_map(|v| v.get("gap").and_then(|s| s.as_str()).map(str::to_owned))
-            .collect();
-        let stats = "COUNT(*) AS count, SUM(CASE WHEN status='error' THEN 1 ELSE 0 END) AS errors, SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END) AS cancelled, COUNT(duration_ns) AS duration_count, MIN(duration_ns) AS min_ns, MAX(duration_ns) AS max_ns, SUM(CAST(duration_ns AS DECIMAL(38,0))) AS sum_ns";
-        let schemas = segments
+
+        let gaps: Vec<String> = gaps.into_iter().collect();
+        let schemas: Vec<String> = segments
             .iter()
             .flat_map(|s| s.schemas.iter().cloned())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let base = match (&r.operation, after) {
-            (Operation::Evidence, Some(CursorKey::CanonicalId(id))) => format!(
-                "SELECT canonical_id, origin, source_id, timestamp_ns, run_key, resource, raw FROM scoped WHERE canonical_id > CAST({} AS BIGINT UNSIGNED) ORDER BY canonical_id",
-                quote(&id.to_string())
-            ),
-            (Operation::Evidence, None) => {
-                "SELECT canonical_id, origin, source_id, timestamp_ns, run_key, resource, raw FROM scoped ORDER BY canonical_id".into()
-            }
-            (Operation::ListRuns | Operation::RunSummary, Some(CursorKey::Key(key))) => format!(
-                "SELECT run_key, {stats} FROM scoped WHERE run_key IS NOT NULL AND run_key > {} GROUP BY run_key ORDER BY run_key",
-                quote(key)
-            ),
-            (Operation::ListRuns | Operation::RunSummary, None) => format!(
-                "SELECT run_key, {stats} FROM scoped WHERE run_key IS NOT NULL GROUP BY run_key ORDER BY run_key"
-            ),
-            (Operation::ToolSummary, Some(CursorKey::Key(key))) => format!(
-                "SELECT name AS tool, {stats} FROM scoped WHERE kind='tool_execution' AND name > {} GROUP BY name ORDER BY name",
-                quote(key)
-            ),
-            (Operation::ToolSummary, None) => format!(
-                "SELECT name AS tool, {stats} FROM scoped WHERE kind='tool_execution' GROUP BY name ORDER BY name"
-            ),
-            (Operation::ServiceSummary, Some(CursorKey::Key(key))) => format!(
-                "SELECT name AS service, {stats} FROM scoped WHERE kind='service_request' AND name > {} GROUP BY name ORDER BY name",
-                quote(key)
-            ),
-            (Operation::ServiceSummary, None) => format!(
-                "SELECT name AS service, {stats} FROM scoped WHERE kind='service_request' GROUP BY name ORDER BY name"
-            ),
-            (Operation::Activity { bucket_ns }, Some(CursorKey::BucketNs(last_bucket))) => {
-                let Some(next_start) = last_bucket.checked_add(*bucket_ns) else {
-                    return Ok((Vec::new(), Vec::new(), gaps, schemas, false));
-                };
-                format!(
-                    "SELECT (timestamp_ns / CAST({} AS BIGINT UNSIGNED))*CAST({} AS BIGINT UNSIGNED) AS bucket_start_ns, {stats} FROM scoped WHERE timestamp_ns >= CAST({} AS BIGINT UNSIGNED) GROUP BY bucket_start_ns ORDER BY bucket_start_ns",
-                    quote(&bucket_ns.to_string()),
-                    quote(&bucket_ns.to_string()),
-                    quote(&next_start.to_string())
-                )
-            }
-            (Operation::Activity { bucket_ns }, None) => format!(
-                "SELECT (timestamp_ns / CAST({} AS BIGINT UNSIGNED))*CAST({} AS BIGINT UNSIGNED) AS bucket_start_ns, {stats} FROM scoped GROUP BY bucket_start_ns ORDER BY bucket_start_ns",
-                quote(&bucket_ns.to_string()),
-                quote(&bucket_ns.to_string())
-            ),
-            (Operation::Capabilities, _) => unreachable!(),
-            _ => return Err("cursor key type mismatch".into()),
-        };
-        let sql = if after.is_none() && offset > 0 {
-            format!(
-                "{base} LIMIT {} OFFSET {offset}",
-                u64::from(r.budgets.rows) + 1
-            )
-        } else {
-            format!("{base} LIMIT {}", u64::from(r.budgets.rows) + 1)
-        };
-        let batches = ctx
-            .sql(&sql)
-            .await
-            .map_err(err)?
-            .collect()
-            .await
-            .map_err(err)?;
-        let mut rows = values(&batches)?;
-        let has_more = rows.len() > r.budgets.rows as usize;
-        rows.truncate(r.budgets.rows as usize);
-        let mut cursor_keys = Vec::with_capacity(rows.len());
-        for row in &mut rows {
-            if let Some(o) = row.as_object_mut() {
-                match &r.operation {
-                    Operation::Evidence => {
-                        let id = o
-                            .get("canonical_id")
-                            .and_then(|v| v.as_str())
-                            .ok_or("missing canonical_id for cursor")?
-                            .parse::<u64>()
-                            .map_err(err)?;
-                        cursor_keys.push(CursorKey::CanonicalId(id));
-                    }
-                    Operation::ListRuns | Operation::RunSummary => {
-                        let key = o
-                            .get("run_key")
-                            .and_then(|v| v.as_str())
-                            .ok_or("missing run_key for cursor")?;
-                        cursor_keys.push(CursorKey::Key(key.to_owned()));
-                    }
-                    Operation::ToolSummary => {
-                        let key = o
-                            .get("tool")
-                            .and_then(|v| v.as_str())
-                            .ok_or("missing tool for cursor")?;
-                        cursor_keys.push(CursorKey::Key(key.to_owned()));
-                    }
-                    Operation::ServiceSummary => {
-                        let key = o
-                            .get("service")
-                            .and_then(|v| v.as_str())
-                            .ok_or("missing service for cursor")?;
-                        cursor_keys.push(CursorKey::Key(key.to_owned()));
-                    }
-                    Operation::Activity { .. } => {
-                        let b = o
-                            .get("bucket_start_ns")
-                            .and_then(|v| v.as_str())
-                            .ok_or("missing bucket_start_ns for cursor")?
-                            .parse::<u64>()
-                            .map_err(err)?;
-                        cursor_keys.push(CursorKey::BucketNs(b));
-                    }
-                    Operation::Capabilities => {}
-                }
-                if let Some(key) = o.remove("run_key") {
-                    let key = match key.as_str() {
-                        Some(s) => serde_json::from_str(s).map_err(err)?,
+
+        if activity_empty {
+            return Ok((Vec::new(), Vec::new(), gaps, schemas, false));
+        }
+
+        let mut rows: Vec<serde_json::Value> = Vec::new();
+        let mut cursor_keys: Vec<CursorKey> = Vec::new();
+
+        let has_more = match &r.operation {
+            Operation::Evidence => {
+                let mut sorted = evidence_heap.into_sorted_vec();
+                let mut iter = sorted.drain(..).skip(skip);
+                for item in iter.by_ref().take(want) {
+                    let run_val = match item.run_key {
+                        Some(s) => serde_json::from_str(&s).map_err(err)?,
                         None => serde_json::Value::Null,
                     };
-                    o.insert("run".into(), key);
+                    cursor_keys.push(CursorKey::CanonicalId(item.canonical_id));
+                    rows.push(serde_json::json!({
+                        "canonical_id": item.canonical_id.to_string(),
+                        "origin": item.origin,
+                        "source_id": item.source_id.to_string(),
+                        "timestamp_ns": item.timestamp_ns.to_string(),
+                        "run": run_val,
+                        "resource": item.resource,
+                        "raw": item.raw,
+                    }));
                 }
-                if let (Some(sum), Some(count)) =
-                    (o.get("sum_ns").cloned(), o.get("duration_count").cloned())
-                {
-                    o.insert(
-                        "mean_ns".into(),
-                        if sum.is_null() {
-                            serde_json::Value::Null
-                        } else {
-                            serde_json::json!({"numerator":sum,"denominator":count})
-                        },
-                    );
-                }
+                iter.next().is_some()
             }
-        }
+            Operation::ListRuns | Operation::RunSummary => {
+                let mut iter = str_groups.into_iter().skip(skip);
+                for (SqlOptStr(key_opt), acc) in iter.by_ref().take(want) {
+                    let key_str = key_opt.ok_or("missing run_key for cursor")?;
+                    let run_val: serde_json::Value = serde_json::from_str(&key_str).map_err(err)?;
+                    cursor_keys.push(CursorKey::Key(key_str));
+                    let mut obj = acc.to_json_map();
+                    obj.insert("run".into(), run_val);
+                    rows.push(serde_json::Value::Object(obj));
+                }
+                iter.next().is_some()
+            }
+            Operation::ToolSummary => {
+                let mut iter = str_groups.into_iter().skip(skip);
+                for (SqlOptStr(key_opt), acc) in iter.by_ref().take(want) {
+                    let key_str = key_opt.ok_or("missing tool for cursor")?;
+                    cursor_keys.push(CursorKey::Key(key_str.clone()));
+                    let mut obj = acc.to_json_map();
+                    obj.insert("tool".into(), serde_json::Value::String(key_str));
+                    rows.push(serde_json::Value::Object(obj));
+                }
+                iter.next().is_some()
+            }
+            Operation::ServiceSummary => {
+                let mut iter = str_groups.into_iter().skip(skip);
+                for (SqlOptStr(key_opt), acc) in iter.by_ref().take(want) {
+                    let key_str = key_opt.ok_or("missing service for cursor")?;
+                    cursor_keys.push(CursorKey::Key(key_str.clone()));
+                    let mut obj = acc.to_json_map();
+                    obj.insert("service".into(), serde_json::Value::String(key_str));
+                    rows.push(serde_json::Value::Object(obj));
+                }
+                iter.next().is_some()
+            }
+            Operation::Activity { .. } => {
+                let mut iter = bucket_groups.into_iter().skip(skip);
+                for (bucket, acc) in iter.by_ref().take(want) {
+                    cursor_keys.push(CursorKey::BucketNs(bucket));
+                    let mut obj = acc.to_json_map();
+                    obj.insert(
+                        "bucket_start_ns".into(),
+                        serde_json::Value::String(bucket.to_string()),
+                    );
+                    rows.push(serde_json::Value::Object(obj));
+                }
+                iter.next().is_some()
+            }
+            Operation::Capabilities => unreachable!(),
+        };
+
         Ok((rows, cursor_keys, gaps, schemas, has_more))
     }
 }
@@ -1429,8 +1540,141 @@ fn identity(r: &QueryRequest) -> Result<String> {
     r.query_id.clear();
     Ok(digest(&serde_json::to_vec(&r).map_err(err)?))
 }
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+#[derive(Clone, PartialEq, Eq)]
+struct SqlOptStr(Option<String>);
+
+impl Ord for SqlOptStr {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => a.cmp(b),
+            (Some(_), None) => CmpOrdering::Less,
+            (None, Some(_)) => CmpOrdering::Greater,
+            (None, None) => CmpOrdering::Equal,
+        }
+    }
+}
+
+impl PartialOrd for SqlOptStr {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Default)]
+struct StatsAcc {
+    count: u64,
+    errors: u64,
+    cancelled: u64,
+    duration_count: u64,
+    min_ns: Option<u64>,
+    max_ns: Option<u64>,
+    sum_ns: u128,
+}
+
+impl StatsAcc {
+    fn observe(&mut self, status: Option<&str>, duration: Option<u64>) -> Result<()> {
+        self.count = self.count.saturating_add(1);
+        match status {
+            Some("error") => self.errors = self.errors.saturating_add(1),
+            Some("cancelled") => self.cancelled = self.cancelled.saturating_add(1),
+            _ => {}
+        }
+        if let Some(dur) = duration {
+            self.duration_count = self.duration_count.saturating_add(1);
+            self.min_ns = Some(self.min_ns.map_or(dur, |m| m.min(dur)));
+            self.max_ns = Some(self.max_ns.map_or(dur, |m| m.max(dur)));
+            self.sum_ns = self
+                .sum_ns
+                .checked_add(u128::from(dur))
+                .ok_or("duration sum overflow")?;
+        }
+        Ok(())
+    }
+
+    fn to_json_map(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "count".into(),
+            serde_json::Value::String(self.count.to_string()),
+        );
+        obj.insert(
+            "errors".into(),
+            serde_json::Value::String(self.errors.to_string()),
+        );
+        obj.insert(
+            "cancelled".into(),
+            serde_json::Value::String(self.cancelled.to_string()),
+        );
+        obj.insert(
+            "duration_count".into(),
+            serde_json::Value::String(self.duration_count.to_string()),
+        );
+        obj.insert(
+            "min_ns".into(),
+            self.min_ns.map_or(serde_json::Value::Null, |v| {
+                serde_json::Value::String(v.to_string())
+            }),
+        );
+        obj.insert(
+            "max_ns".into(),
+            self.max_ns.map_or(serde_json::Value::Null, |v| {
+                serde_json::Value::String(v.to_string())
+            }),
+        );
+        if self.duration_count == 0 {
+            obj.insert("sum_ns".into(), serde_json::Value::Null);
+            obj.insert("mean_ns".into(), serde_json::Value::Null);
+        } else {
+            let sum = self.sum_ns.to_string();
+            let denom = self.duration_count.to_string();
+            obj.insert("sum_ns".into(), serde_json::Value::String(sum.clone()));
+            obj.insert(
+                "mean_ns".into(),
+                serde_json::json!({"numerator": sum, "denominator": denom}),
+            );
+        }
+        obj
+    }
+}
+
+struct EvidenceRow {
+    canonical_id: u64,
+    origin: String,
+    source_id: u64,
+    timestamp_ns: u64,
+    run_key: Option<String>,
+    resource: String,
+    raw: String,
+}
+
+impl EvidenceRow {
+    fn approx_bytes(&self) -> usize {
+        128_usize
+            .saturating_add(self.origin.len())
+            .saturating_add(self.run_key.as_ref().map_or(0, String::len))
+            .saturating_add(self.resource.len())
+            .saturating_add(self.raw.len())
+    }
+}
+
+impl PartialEq for EvidenceRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.canonical_id == other.canonical_id
+    }
+}
+
+impl Eq for EvidenceRow {}
+
+impl Ord for EvidenceRow {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.canonical_id.cmp(&other.canonical_id)
+    }
+}
+
+impl PartialOrd for EvidenceRow {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
 }
 struct TypedRow {
     canonical_id: u64,
@@ -1607,75 +1851,6 @@ fn to_batch(rows: &[TypedRow]) -> Result<RecordBatch> {
         )),
     ];
     RecordBatch::try_new(schema(), cols).map_err(err)
-}
-fn values(batches: &[RecordBatch]) -> Result<Vec<serde_json::Value>> {
-    use arrow::array::{Decimal128Array, Int64Array, StringViewArray, UInt32Array};
-    let mut rows = Vec::new();
-    for batch in batches {
-        for row in 0..batch.num_rows() {
-            let mut object = serde_json::Map::new();
-            for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
-                let value = if array.is_null(row) {
-                    serde_json::Value::Null
-                } else {
-                    match array.data_type() {
-                        DataType::Utf8 => serde_json::Value::String(
-                            array
-                                .as_any()
-                                .downcast_ref::<StringArray>()
-                                .ok_or("invalid string array")?
-                                .value(row)
-                                .into(),
-                        ),
-                        DataType::Utf8View => serde_json::Value::String(
-                            array
-                                .as_any()
-                                .downcast_ref::<StringViewArray>()
-                                .ok_or("invalid string view array")?
-                                .value(row)
-                                .into(),
-                        ),
-                        DataType::UInt64 => serde_json::Value::String(
-                            array
-                                .as_any()
-                                .downcast_ref::<UInt64Array>()
-                                .ok_or("invalid integer array")?
-                                .value(row)
-                                .to_string(),
-                        ),
-                        DataType::Int64 => serde_json::Value::String(
-                            array
-                                .as_any()
-                                .downcast_ref::<Int64Array>()
-                                .ok_or("invalid integer array")?
-                                .value(row)
-                                .to_string(),
-                        ),
-                        DataType::UInt32 => serde_json::Value::String(
-                            array
-                                .as_any()
-                                .downcast_ref::<UInt32Array>()
-                                .ok_or("invalid integer array")?
-                                .value(row)
-                                .to_string(),
-                        ),
-                        DataType::Decimal128(_, 0) => serde_json::Value::String(
-                            array
-                                .as_any()
-                                .downcast_ref::<Decimal128Array>()
-                                .ok_or("invalid decimal array")?
-                                .value(row)
-                                .to_string(),
-                        ),
-                        other => return Err(format!("unsupported output type {other}")),
-                    }
-                };
-                object.insert(field.name().clone(), value);
-            }
-            rows.push(serde_json::Value::Object(object));
-        }
-    }
-    Ok(rows)
 }
 
 /// Refuse a write before it can consume the publication/recovery reserve.
