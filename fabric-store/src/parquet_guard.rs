@@ -5,7 +5,8 @@ use arrow::compute::can_cast_types;
 use arrow::datatypes::{DataType, Field, IntervalUnit, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use arrow::record_batch::{RecordBatch, RecordBatchReader};
-use fabric_core::{LOGS_SCHEMA, METRICS_SCHEMA, SPINDLE_PROVENANCE_COLUMN, TRACES_SCHEMA};
+use fabric_arrow::{LOGS_SCHEMA, METRICS_SCHEMA, TRACES_SCHEMA};
+use fabric_core::SPINDLE_PROVENANCE_COLUMN;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
 };

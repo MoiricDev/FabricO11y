@@ -1,10 +1,6 @@
+#![forbid(unsafe_code)]
 //! Arrow schemas, RecordBatch builders, and IPC stream serialization.
 
-use crate::anomaly::{DriftReport, PillarFinding};
-use crate::model::{
-    AgentSessionRecord, BlameReport, DoctorReport, FsChurnEntry, FsEventRecord, GraphEdgeRecord,
-    HostSnapshot, LogRecord, MetricPoint, TraceSpanRecord, UnitRecord,
-};
 use arrow::array::{
     BooleanArray, BooleanBuilder, Float64Array, Float64Builder, Int64Array, Int64Builder,
     StringArray, StringBuilder, UInt32Array, UInt32Builder, UInt64Array, UInt64Builder,
@@ -12,6 +8,11 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
+use fabric_core::anomaly::{DriftReport, PillarFinding};
+use fabric_core::model::{
+    AgentSessionRecord, BlameReport, DoctorReport, FsChurnEntry, FsEventRecord, GraphEdgeRecord,
+    HostSnapshot, LogRecord, MetricPoint, TraceSpanRecord, UnitRecord,
+};
 use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
 

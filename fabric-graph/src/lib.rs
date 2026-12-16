@@ -2,7 +2,7 @@
 
 use arrow::array::StringArray;
 use arrow::record_batch::RecordBatch;
-use fabric_core::arrow_schemas::LINEAGE_NODES_SCHEMA;
+use fabric_arrow::LINEAGE_NODES_SCHEMA;
 use fabric_core::{
     BlameEntry, BlameReport, BlameResource, FsChurnEntry, GraphEdgeRecord, HostSnapshot,
     PillarFinding, ProcessSample,

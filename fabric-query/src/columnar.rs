@@ -1038,8 +1038,8 @@ fn compare_f64(lhs: f64, rhs: f64, op: CompOp) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fabric_arrow::metrics_to_record_batch;
     use fabric_core::MetricPoint;
-    use fabric_core::arrow_schemas::metrics_to_record_batch;
     use fabric_core::query_spec::{QueryDomain, UnifiedQuerySpec};
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};

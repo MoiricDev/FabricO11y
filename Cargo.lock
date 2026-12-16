@@ -579,6 +579,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabric-app"
+version = "0.2.0-rc.1"
+dependencies = [
+ "admission-kernel",
+ "fabric-core",
+ "fabric-ports",
+]
+
+[[package]]
+name = "fabric-arrow"
+version = "0.2.0-rc.1"
+dependencies = [
+ "arrow",
+ "fabric-core",
+]
+
+[[package]]
 name = "fabric-cli"
 version = "0.2.0-rc.1"
 dependencies = [
@@ -586,10 +603,13 @@ dependencies = [
  "arrow",
  "clap",
  "fabric",
+ "fabric-app",
+ "fabric-arrow",
  "fabric-collect",
  "fabric-core",
  "fabric-corpus",
  "fabric-graph",
+ "fabric-ports",
  "fabric-query",
  "fabric-store",
  "rustix",
@@ -639,7 +659,6 @@ name = "fabric-core"
 version = "0.2.0-rc.1"
 dependencies = [
  "admission-kernel",
- "arrow",
  "fabric-evidence",
  "proptest",
  "serde",
@@ -668,6 +687,7 @@ name = "fabric-graph"
 version = "0.2.0-rc.1"
 dependencies = [
  "arrow",
+ "fabric-arrow",
  "fabric-core",
  "proptest",
  "serde",
@@ -698,12 +718,17 @@ name = "fabric-ops"
 version = "0.2.0-rc.1"
 
 [[package]]
+name = "fabric-ports"
+version = "0.2.0-rc.1"
+
+[[package]]
 name = "fabric-query"
 version = "0.2.0-rc.1"
 dependencies = [
  "arrow",
  "bytes",
  "fabric",
+ "fabric-arrow",
  "fabric-core",
  "fabric-graph",
  "fabric-store",
@@ -758,6 +783,7 @@ dependencies = [
  "admission-kernel",
  "arrow",
  "fabric",
+ "fabric-arrow",
  "fabric-core",
  "fabric-corpus",
  "fabric-graph",

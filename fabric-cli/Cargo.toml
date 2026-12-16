@@ -13,10 +13,13 @@ admission-kernel = { path = "../admission-kernel" }
 arrow.workspace = true
 clap = { version = "=4.6.7", features = ["derive", "env"] }
 fabric = { path = "../fabric" }
+fabric-app = { path = "../fabric-app" }
+fabric-arrow = { path = "../fabric-arrow" }
 fabric-collect = { path = "../fabric-collect" }
 fabric-corpus = { path = "../fabric-corpus" }
 fabric-core = { path = "../fabric-core" }
 fabric-graph = { path = "../fabric-graph" }
+fabric-ports = { path = "../fabric-ports" }
 fabric-query = { path = "../fabric-query" }
 fabric-store = { path = "../fabric-store" }
 rustix = { version = "1", features = ["fs"] }

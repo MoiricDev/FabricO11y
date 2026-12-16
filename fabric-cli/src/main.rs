@@ -6,14 +6,14 @@ use arrow::record_batch::RecordBatch;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use fabric::canonical::{self, Request as CanonicalRequest, Response as CanonicalResponse};
 use fabric::spindle::{Reply as SpindleReply, Request as SpindleRequest, transport};
+use fabric_arrow::{
+    blame_to_record_batch, doctor_to_record_batch, drift_to_record_batch,
+    encode_batches_to_ipc_stream, snapshot_to_record_batch,
+};
 use fabric_collect::{
     CollectedState, DaemonRequest, DaemonResponse, IngestEnvelope, SelfPreservationGuard,
     collect_once, configured_host_export_node, default_spindle_socket, is_forwarded_host_signal,
     poll_spindle_projection_records, query_running_daemon, run_daemon, run_spindle_only_daemon,
-};
-use fabric_core::arrow_schemas::{
-    blame_to_record_batch, doctor_to_record_batch, drift_to_record_batch,
-    encode_batches_to_ipc_stream, snapshot_to_record_batch,
 };
 use fabric_core::{
     BlameReport, BlameResource, CliEnvelope, DEFAULT_TMP_DIR, DoctorCheck, DoctorReport,
@@ -35,9 +35,11 @@ use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 mod alert_inbox;
+mod capabilities;
 mod corpus;
 mod device_memory;
 mod guide;
+mod ingest_receipt;
 mod live_cursor;
 mod production_ready;
 mod projection_ready;
@@ -91,6 +93,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// List every active single-owner capability, Rust API entrypoint, and CLI surface.
+    Capabilities(capabilities::Args),
+    /// Decode and verify a Signet JSON, SGNTSAT\0, or SGNTCOUN receipt from stdin or file.
+    IngestReceipt(ingest_receipt::Args),
     /// Compare caller-selected dependencies in two portable research views.
     Corpus(corpus::Args),
     /// Inspect a selected semantic mapping of one retained Spindle record (JSON only).
@@ -310,6 +316,12 @@ fn run() -> Result<(), String> {
         OutputFormat::Json
     };
 
+    if let Commands::Capabilities(args) = &cli.command {
+        return capabilities::run(args, format);
+    }
+    if let Commands::IngestReceipt(args) = &cli.command {
+        std::process::exit(ingest_receipt::run(args, format));
+    }
     if let Commands::SpindleOtelMapping(args) = &cli.command {
         return spindle_otel_mapping::run(args, format);
     }
@@ -352,7 +364,9 @@ fn run() -> Result<(), String> {
     let layout = validated_storage_layout(&data_dir)?;
 
     match &cli.command {
-        Commands::Guide(_)
+        Commands::Capabilities(_)
+        | Commands::IngestReceipt(_)
+        | Commands::Guide(_)
         | Commands::AlertInbox(_)
         | Commands::Corpus(_)
         | Commands::SpindleOtelMapping(_)
