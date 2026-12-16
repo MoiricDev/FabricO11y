@@ -14,8 +14,9 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// EPIPE-tolerant stdin test helper: tolerates child exiting early (e.g., on flag
-/// errors or oversized frames) without panicking on `ErrorKind::BrokenPipe`.
+/// EPIPE-tolerant threaded stdin test helper: writes on a dedicated thread so
+/// large (> 64 KiB) payloads cannot deadlock against early child exit or pipe
+/// backpressure, tolerating `ErrorKind::BrokenPipe`.
 fn run_with_stdin_epipe_safe(args: &[&str], stdin_bytes: &[u8]) -> Output {
     let mut child = Command::new(fabric_bin())
         .args(args)
@@ -24,20 +25,26 @@ fn run_with_stdin_epipe_safe(args: &[&str], stdin_bytes: &[u8]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn fabric");
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(err) = stdin.write_all(stdin_bytes)
-            && err.kind() != ErrorKind::BrokenPipe
-        {
-            panic!("unexpected stdin write error: {err}");
-        }
-        if let Err(err) = stdin.flush()
-            && err.kind() != ErrorKind::BrokenPipe
-        {
-            panic!("unexpected stdin flush error: {err}");
-        }
-        drop(stdin);
+    let writer = child.stdin.take().map(|mut stdin| {
+        let payload = stdin_bytes.to_vec();
+        std::thread::spawn(move || {
+            if let Err(err) = stdin.write_all(&payload)
+                && err.kind() != ErrorKind::BrokenPipe
+            {
+                panic!("unexpected stdin write error: {err}");
+            }
+            if let Err(err) = stdin.flush()
+                && err.kind() != ErrorKind::BrokenPipe
+            {
+                panic!("unexpected stdin flush error: {err}");
+            }
+        })
+    });
+    let output = child.wait_with_output().expect("wait fabric");
+    if let Some(handle) = writer {
+        handle.join().expect("stdin writer thread");
     }
-    child.wait_with_output().expect("wait fabric")
+    output
 }
 
 fn valid_ablation_record_json() -> &'static [u8] {
@@ -303,12 +310,19 @@ fn strict_flag_parsing_rejects_typos_unknown_and_dangling_flags_with_exit_2() {
         &["ingest-ablation", "--input", "-", "--format", "xml"],
         &["ingest-ablation", "--input", "-", "--arrow"],
         &["ingest-ablation", "--input", "", "--format", "json"],
+        &["ingest-ablation", "--input", "-", "--input", "-"],
+        &["ingest-ablation", "--table", "--format", "json"],
+        &["ingest-ablation", "--json", "--format", "text"],
+        &["ingest-ablation", "--json", "--format", "ndjson"],
         &["analyze-interference", "--bogus-flag"],
         &["analyze-interference", "--inpt", "-"],
         &["analyze-interference", "--input"],
         &["analyze-interference", "--input", "-", "--format"],
         &["analyze-interference", "--input", "-", "--format", "yaml"],
         &["analyze-interference", "--input", "-", "--arrow"],
+        &["analyze-interference", "--input", "-", "--input", "-"],
+        &["analyze-interference", "--table", "--format", "json"],
+        &["analyze-interference", "--json", "--format", "text"],
         &[
             "analyze-interference",
             "--input",
@@ -353,6 +367,14 @@ fn fail_closed_json_rejection_returns_exit_2_including_epipe_safe_oversized_inpu
             "unknown_pattern",
             br#"{"rung_id":0,"active_patterns":["BOGUS"],"llc_load_misses":1,"l1_icache_load_misses":1,"cu_launch_count":1,"io_uring_overlap_bps":100,"treewy_zero_copy_rollbacks":0,"raw_tok_s":10.0,"effective_tok_s":10.0,"mj_per_verified_task":1.0}"#,
         ),
+        (
+            "duplicate_json_key",
+            br#"{"rung_id":99,"rung_id":0,"active_patterns":[],"llc_load_misses":1,"l1_icache_load_misses":1,"cu_launch_count":1,"io_uring_overlap_bps":100,"treewy_zero_copy_rollbacks":0,"raw_tok_s":10.0,"effective_tok_s":10.0,"mj_per_verified_task":1.0}"#,
+        ),
+        (
+            "null_scalar_field",
+            br#"{"rung_id":null,"active_patterns":[],"llc_load_misses":1,"l1_icache_load_misses":1,"cu_launch_count":1,"io_uring_overlap_bps":100,"treewy_zero_copy_rollbacks":0,"raw_tok_s":10.0,"effective_tok_s":10.0,"mj_per_verified_task":1.0}"#,
+        ),
         ("missing_fields", br#"{"rung_id": 0}"#),
     ];
 
@@ -371,13 +393,26 @@ fn fail_closed_json_rejection_returns_exit_2_including_epipe_safe_oversized_inpu
         }
     }
 
-    // Unknown top-level key in analyze-interference object wrapper
-    let unknown_wrapper_key = br#"{"records": [], "unexpected_flag": 1}"#;
-    let out = run_with_stdin_epipe_safe(
-        &["analyze-interference", "--input", "-", "--format", "json"],
-        unknown_wrapper_key,
-    );
-    assert_eq!(out.status.code(), Some(2));
+    // Unknown top-level key and null/wrong-typed override in analyze-interference object wrapper
+    for bad_wrapper in [
+        br#"{"records": [], "unexpected_flag": 1}"#.as_slice(),
+        br#"{"records": [], "additive_band_bps": null}"#.as_slice(),
+        br#"{"records": [], "additive_band_bps": "bad"}"#.as_slice(),
+    ] {
+        let out = run_with_stdin_epipe_safe(
+            &[
+                "analyze-interference",
+                "--input",
+                "-",
+                "--format",
+                "json",
+                "--additive-band-bps",
+                "50",
+            ],
+            bad_wrapper,
+        );
+        assert_eq!(out.status.code(), Some(2));
+    }
 
     // EPIPE-tolerant oversized input (> 1 MiB) must exit 2 without panicking on BrokenPipe
     let oversized = vec![b' '; 1_100_000];
@@ -419,6 +454,16 @@ fn invalid_domain_bounds_and_hostile_overflow_return_exit_3_structured_json_zero
         (
             "hostile_u64_max_overflow",
             br#"{"rung_id":0,"active_patterns":[],"llc_load_misses":18446744073709551615,"l1_icache_load_misses":1,"cu_launch_count":1,"io_uring_overlap_bps":100,"treewy_zero_copy_rollbacks":0,"raw_tok_s":10.0,"effective_tok_s":10.0,"mj_per_verified_task":1.0}"#,
+            "arithmetic_overflow",
+        ),
+        (
+            "hostile_u32_max_overlap",
+            br#"{"rung_id":0,"active_patterns":[],"llc_load_misses":1,"l1_icache_load_misses":1,"cu_launch_count":1,"io_uring_overlap_bps":4294967295,"treewy_zero_copy_rollbacks":0,"raw_tok_s":10.0,"effective_tok_s":10.0,"mj_per_verified_task":1.0}"#,
+            "overlap_bps_out_of_bounds",
+        ),
+        (
+            "hostile_f64_overflow",
+            br#"{"rung_id":0,"active_patterns":[],"llc_load_misses":1,"l1_icache_load_misses":1,"cu_launch_count":1,"io_uring_overlap_bps":100,"treewy_zero_copy_rollbacks":0,"raw_tok_s":1e308,"effective_tok_s":10.0,"mj_per_verified_task":1.0}"#,
             "arithmetic_overflow",
         ),
     ];
@@ -480,6 +525,32 @@ fn invalid_domain_bounds_and_hostile_overflow_return_exit_3_structured_json_zero
     assert_eq!(parsed_band["data"]["ok"], false);
     assert_eq!(
         parsed_band["data"]["error_code"],
+        "additive_band_out_of_bounds"
+    );
+
+    // Out-of-bounds JSON additive_band_bps must NOT be silently bypassed by CLI --additive-band-bps
+    let bad_json_band = format!(
+        r#"{{"records": {}, "additive_band_bps": 99999}}"#,
+        std::str::from_utf8(four_rung_interference_json()).unwrap()
+    );
+    let out_bypass = run_with_stdin_epipe_safe(
+        &[
+            "analyze-interference",
+            "--input",
+            "-",
+            "--format",
+            "json",
+            "--additive-band-bps",
+            "50",
+        ],
+        bad_json_band.as_bytes(),
+    );
+    assert_eq!(out_bypass.status.code(), Some(3));
+    assert!(out_bypass.stderr.is_empty());
+    let parsed_bypass: serde_json::Value = serde_json::from_slice(&out_bypass.stdout).unwrap();
+    assert_eq!(parsed_bypass["data"]["ok"], false);
+    assert_eq!(
+        parsed_bypass["data"]["error_code"],
         "additive_band_out_of_bounds"
     );
 }
