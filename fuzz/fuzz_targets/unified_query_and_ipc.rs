@@ -1,11 +1,14 @@
 #![no_main]
 use arrow::array::Float64Array;
 use arrow::ipc::reader::StreamReader;
+use fabric_arrow::{
+    encode_batches_to_ipc_stream, logs_to_record_batch, metrics_to_record_batch,
+    traces_to_record_batch,
+};
 use fabric_core::query_spec::{parse_agg_expr, parse_where_predicate, validate_ident};
 use fabric_core::{
     DDSketch, LogRecord, MetricPoint, QueryDomain, TraceSpanRecord, UnifiedQuerySpec,
-    build_unified_sql, encode_batches_to_ipc_stream, logs_to_record_batch, metrics_to_record_batch,
-    parse_duration_ms, traces_to_record_batch,
+    build_unified_sql, parse_duration_ms,
 };
 use libfuzzer_sys::fuzz_target;
 use std::io::Cursor;

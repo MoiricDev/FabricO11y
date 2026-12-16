@@ -11,6 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 arrow = { version = "=59.2.0", default-features = false, features = ["ipc"] }
+fabric-arrow = { path = "../fabric-arrow" }
 fabric-core = { path = "../fabric-core" }
 fabric-graph = { path = "../fabric-graph" }
 libfuzzer-sys = "=0.4.10"
