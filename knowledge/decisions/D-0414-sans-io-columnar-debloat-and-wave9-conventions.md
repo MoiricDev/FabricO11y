@@ -1,4 +1,4 @@
-# D-0413 · Sans-I/O Columnar Query Engine, DataFusion/Chrono Retirement, and Wave 9 Silicon Health Conventions
+# D-0414 · Sans-I/O Columnar Query Engine, DataFusion/Chrono Retirement, and Wave 9 Silicon Health Conventions
 
 ## Context
 

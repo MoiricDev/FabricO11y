@@ -746,8 +746,8 @@ human_ratified = false
 related = ["D-0410"]
 
 [[records]]
-id = "D-0412"
-source_path = "knowledge/decisions/D-0412-sovereign-epistemic-observability.md"
+id = "D-0413"
+source_path = "knowledge/decisions/D-0413-sovereign-epistemic-observability.md"
 title = "Sovereign Epistemic Observability, Zero-Alloc Sketches, and Causal Lineage"
 type = "decision"
 status = "proposed"
@@ -757,12 +757,12 @@ human_ratified = false
 related = ["R-0001"]
 
 [[records]]
-id = "D-0413"
-source_path = "knowledge/decisions/D-0413-sans-io-columnar-debloat-and-wave9-conventions.md"
+id = "D-0414"
+source_path = "knowledge/decisions/D-0414-sans-io-columnar-debloat-and-wave9-conventions.md"
 title = "Sans-I/O Columnar Query Engine, DataFusion/Chrono Retirement, and Wave 9 Silicon Health Conventions"
 type = "decision"
 status = "proposed"
 date = 2026-12-15
 added_by = "agent"
 human_ratified = false
-related = ["D-0412", "R-0001"]
+related = ["D-0413", "R-0001"]

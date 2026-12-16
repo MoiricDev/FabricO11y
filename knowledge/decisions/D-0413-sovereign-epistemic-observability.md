@@ -1,4 +1,4 @@
-# D-0412 · Sovereign Epistemic Observability, Zero-Alloc Sketches, and Causal Lineage
+# D-0413 · Sovereign Epistemic Observability, Zero-Alloc Sketches, and Causal Lineage
 
 ## Context
 

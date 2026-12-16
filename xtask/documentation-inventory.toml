@@ -1210,7 +1210,7 @@ semantic_directive = false
 historical_evidence = true
 
 [[files]]
-path = "knowledge/decisions/D-0412-sovereign-epistemic-observability.md"
+path = "knowledge/decisions/D-0413-sovereign-epistemic-observability.md"
 classification = "knowledge-record"
 presentation_metadata = "relocated-to-knowledge/records.toml"
 machine_required_metadata = true
@@ -1220,7 +1220,7 @@ semantic_directive = false
 historical_evidence = true
 
 [[files]]
-path = "knowledge/decisions/D-0413-sans-io-columnar-debloat-and-wave9-conventions.md"
+path = "knowledge/decisions/D-0414-sans-io-columnar-debloat-and-wave9-conventions.md"
 classification = "knowledge-record"
 presentation_metadata = "relocated-to-knowledge/records.toml"
 machine_required_metadata = true
