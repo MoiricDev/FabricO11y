@@ -245,7 +245,17 @@ fn ingest_ablation_stdin_json_and_ndjson_emit_normalized_records_with_zero_stder
 #[test]
 fn analyze_interference_stdin_computes_exact_pairwise_matrix_with_zero_stderr() {
     let out = run_with_stdin_epipe_safe(
-        &["analyze-interference", "--input", "-", "--format", "json"],
+        &[
+            "analyze-interference",
+            "--input",
+            "-",
+            "--format",
+            "json",
+            "--coordinate",
+            "throughput-tok-s",
+            "--additive-band-bps",
+            "0",
+        ],
         four_rung_interference_json(),
     );
     assert_eq!(
@@ -262,6 +272,7 @@ fn analyze_interference_stdin_computes_exact_pairwise_matrix_with_zero_stderr() 
     assert_eq!(parsed["command"], "analyze-interference");
     assert_eq!(parsed["data"]["ok"], true);
     let matrix = &parsed["data"]["matrix"];
+    assert_eq!(matrix["coordinate"], "throughput_micro_tok_s");
     assert_eq!(matrix["total_records"], 7);
     assert_eq!(matrix["constructive_pairs"], 1);
     assert_eq!(matrix["destructive_pairs"], 1);
@@ -282,9 +293,9 @@ fn analyze_interference_stdin_computes_exact_pairwise_matrix_with_zero_stderr() 
     assert_eq!(pairs[2]["pattern_b"], "HWW");
     assert_eq!(pairs[2]["overall_classification"], "destructive");
 
-    // Object request form with additive_band_bps
+    // Object request form with explicit coordinate and additive_band_bps
     let wrapped = format!(
-        r#"{{"records": {}, "additive_band_bps": 0}}"#,
+        r#"{{"records": {}, "coordinate": "throughput_micro_tok_s", "additive_band_bps": 0}}"#,
         std::str::from_utf8(four_rung_interference_json()).unwrap()
     );
     let out_wrapped = run_with_stdin_epipe_safe(
@@ -334,6 +345,30 @@ fn strict_flag_parsing_rejects_typos_unknown_and_dangling_flags_with_exit_2() {
             "-",
             "--additive-band-bps",
             "not-a-number",
+        ],
+        &["analyze-interference", "--input", "-", "--coordinate"],
+        &[
+            "analyze-interference",
+            "--input",
+            "-",
+            "--coordinate",
+            "bogus-coord",
+        ],
+        &[
+            "analyze-interference",
+            "--input",
+            "-",
+            "--coordinate",
+            "additive-ns",
+            "--coordinate",
+            "throughput-tok-s",
+        ],
+        &[
+            "analyze-interference",
+            "--input",
+            "-",
+            "--require-live-joules",
+            "--require-live-joules",
         ],
     ];
     for args in cases {
