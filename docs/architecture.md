@@ -4,11 +4,11 @@
 
 ## 1. Crate & Authority Boundaries
 
-Pure domain logic, schema contracts, statistical sketches, causal graph traversal, proleptic Gregorian `CivilDate` calendar arithmetic, and formal admission arithmetic live in **Sans-I/O** crates (`admission-kernel`, `fabric-core`, `fabric-graph`, `fabric-corpus`, `fabric-colloquium`, `fabric-alert`, `fabric-ops`, `fabric-evidence`, `fabric-query-contract`). All Linux kernel probing, embedded disk/memory custody, Sans-I/O columnar Arrow/Parquet query execution, and CLI rendering are isolated in dedicated I/O crates (`fabric-store`, `fabric-collect`, `fabric-query`, `fabric-cli`, plus preserved custody/protocol crates `fabric`, `fabric-server`, and `fabric-mcp`). Downstream Rust integrators consume `fabric.cli.v1` JSON outputs and `fabric-query` over bounded subprocess pipes via the lightweight, headless [`fabric-client`](../fabric-client/Cargo.toml) crate without pulling in Arrow or UI crates. Dependency boundaries are machine-verified by [`verification/architecture.toml`](../verification/architecture.toml) via `cargo xtask architecture`. Corpus representation selection is a bounded in-memory projection over caller-supplied handoffs and carries no expansion authority. A store integration fixture uses Corpus only as a development dependency to compare portable availability claims with independently checked local artifact reads.
+Pure domain logic, schema contracts, statistical sketches, causal graph traversal, proleptic Gregorian `CivilDate` calendar arithmetic, Signet receipt decoding (`SGNTCOUN`, `SGNTSAT\0`, and JSON), and formal admission arithmetic live in **Sans-I/O** crates (`admission-kernel`, `fabric-core`, `fabric-ports`, `fabric-app`, `fabric-graph`, `fabric-corpus`, `fabric-colloquium`, `fabric-alert`, `fabric-ops`, `fabric-evidence`, `fabric-query-contract`). `fabric-core` has zero `arrow` dependency; Arrow IPC schemas and `RecordBatch` builders live in the dedicated `fabric-arrow` wire adapter crate. `fabric-ports` is `#![no_std]` + `alloc` with zero external dependencies and defines single-operation domain traits for receipt ingestion, fleet telemetry queries, drift evaluation, and lineage/columnar query dispatch. `fabric-app` is a pure Layer-3 Sans-I/O facade depending strictly on `admission-kernel`, `fabric-core`, and `fabric-ports`, exposing every active capability in [`docs/architecture/capabilities.toml`](architecture/capabilities.toml) alongside 1:1 composable CLI commands (`fabric capabilities [--json]`, `fabric ingest-receipt --input <path|-> [--json]`, `doctor`, `blame`, `drift`, `snapshot`, `lineage`, `query`, `daemon`). All Linux kernel probing, embedded disk/memory custody, Sans-I/O columnar Arrow/Parquet query execution, and CLI rendering are isolated in dedicated adapter crates (`fabric-arrow`, `fabric-store`, `fabric-collect`, `fabric-query`, `fabric-cli`, plus preserved custody/protocol crates `fabric`, `fabric-server`, and `fabric-mcp`). Downstream Rust integrators consume `fabric.cli.v1` JSON outputs and `fabric-query` over bounded subprocess pipes via the lightweight, headless [`fabric-client`](../fabric-client/Cargo.toml) crate without pulling in Arrow or UI crates. Dependency boundaries are machine-verified by [`verification/architecture.toml`](../verification/architecture.toml) via `cargo xtask architecture`. Corpus representation selection is a bounded in-memory projection over caller-supplied handoffs and carries no expansion authority. A store integration fixture uses Corpus only as a development dependency to compare portable availability claims with independently checked local artifact reads.
 
 ```mermaid
 flowchart TD
-    subgraph SansIO["Sans-I/O Core & Formal Verification"]
+    subgraph SansIO["Sans-I/O Core, Ports, App & Formal Verification"]
         ALERT["fabric-alert (pure alert lifecycle)"]
         CP["fabric-corpus (research revision contracts)"]
         CC["fabric-colloquium (bounded causal contribution projection)"]
@@ -17,18 +17,27 @@ flowchart TD
         QC["fabric-query-contract (portable query DTOs)"]
         QC --> OPS
         AK["admission-kernel (Verus / Charon / Aeneas)"]
-        FC["fabric-core (Models, CivilDate, PathPolicy, Gorilla HotMetricRing, UnifiedQuerySpec, run/attempt and application result contracts, DDSketch/FastDDSketch, PageHinkleyCusum, WelfordCovariance, EWMA-MAD, Five Pillars, Arrow)"]
+        FP["fabric-ports (#![no_std] + alloc, zero deps)"]
+        FC["fabric-core (Arrow-free Models, CivilDate, PathPolicy, Gorilla HotMetricRing, UnifiedQuerySpec, Signet receipt codec, DDSketch/FastDDSketch, PageHinkleyCusum, WelfordCovariance, EWMA-MAD, Five Pillars)"]
+        FA["fabric-app (Pure Sans-I/O Layer-3 API Facade)"]
         FG["fabric-graph (CausalGraph, BFS lineage, ranked blame, SovereignLineage Nomos->Acumen->Imprint->HexCore)"]
         FC --> AK
         FC --> EVID
+        FA --> AK
+        FA --> FC
+        FA --> FP
         FG --> FC
     end
 
-    subgraph StorageAndCollection["Embedded Storage & Linux Sensory Plane"]
+    subgraph StorageAndCollection["Wire Adapters, Embedded Storage & Linux Sensory Plane"]
+        FAR["fabric-arrow (Arrow IPC schemas & RecordBatch builders)"]
         FS["fabric-store (redb OLTP/Graph, ZSTD Parquet, Janitor; re-exports HotMetricRing)"]
         COL["fabric-collect (Bounded mpsc try_send, cgroups v2, PSI/zram0, systemd, inotify/fd, Spindle bridge, SelfGuard)"]
+        FAR --> FC
+        FG --> FAR
         FS --> AK
         FS --> FC
+        FS --> FAR
         FS --> FG
         COL --> AK
         COL --> FC
@@ -39,13 +48,17 @@ flowchart TD
 
     subgraph QueryAndCLI["Query Engine & Deterministic CLI"]
         FQ["fabric-query (Preserved Projection + Sans-I/O Columnar Arrow/Parquet Engine; zero DataFusion/Tokio)"]
-        CLI["fabric-cli ('fabric' binary: query, custody, projection-ready, doctor, drift)"]
+        CLI["fabric-cli ('fabric' binary: capabilities, ingest-receipt, query, custody, projection-ready, doctor, drift)"]
         FQ --> FC
+        FQ --> FAR
         FQ --> FG
         FQ --> FS
         FQ --> FAB
         CLI --> AK
         CLI --> FC
+        CLI --> FP
+        CLI --> FA
+        CLI --> FAR
         CLI --> FG
         CLI --> FS
         CLI --> COL

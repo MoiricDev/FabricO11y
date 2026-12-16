@@ -1,56 +1,90 @@
 # Single-owner capability registry for FabricO11y (Sovereign Hexagonal Standardization Blueprint).
 #
-# Each entry assigns one owning crate, architectural layer, and canonical symbol.
-# `admission-kernel` and `fabric-core` remain strictly Sans-I/O and model-agnostic.
+# Each entry assigns one owning crate, architectural layer, canonical symbol,
+# programmatic Rust API surface, and composable CLI command.
+# `admission-kernel`, `fabric-core`, `fabric-ports`, and `fabric-app` remain
+# strictly Sans-I/O and model-agnostic.
 
 [capabilities.admission-kernel]
 owner = "admission-kernel::Slot"
 layer = "kernel"
 status = "active"
-consumers = ["fabric", "fabric-core", "fabric-store", "fabric-collect", "fabric-server", "fabric-cli"]
+consumers = ["fabric", "fabric-core", "fabric-app", "fabric-store", "fabric-collect", "fabric-server", "fabric-cli"]
 forbid_redefinition = ["pub struct AdmissionKernel"]
+api_surface = "fabric_app::FabricApp::reserve_admission_slot"
+cli_command = "fabric doctor"
 
 [capabilities.sans-io-calendar]
 owner = "fabric-core::calendar::CivilDate"
 layer = "core"
 status = "active"
-consumers = ["fabric-store", "fabric-collect", "fabric-query", "fabric-cli"]
+consumers = ["fabric-app", "fabric-store", "fabric-collect", "fabric-query", "fabric-cli"]
 forbid_redefinition = ["pub struct CivilDate"]
+api_surface = "fabric_app::FabricApp::format_rfc3339_ns"
+cli_command = "fabric snapshot"
 
 [capabilities.fast-ddsketch]
 owner = "fabric-core::fast_sketch::FastDDSketch"
 layer = "core"
 status = "active"
-consumers = ["fabric-query", "fabric-cli"]
+consumers = ["fabric-app", "fabric-query", "fabric-cli"]
 forbid_redefinition = ["pub struct FastDDSketch"]
+api_surface = "fabric_app::FabricApp::summarize_quantiles"
+cli_command = "fabric query"
 
 [capabilities.changepoint-cusum]
 owner = "fabric-core::changepoint::PageHinkleyCusum"
 layer = "core"
 status = "active"
-consumers = ["fabric-query", "fabric-cli"]
+consumers = ["fabric-app", "fabric-query", "fabric-cli"]
 forbid_redefinition = ["pub struct PageHinkleyCusum"]
+api_surface = "fabric_app::FabricApp::detect_regime_shifts"
+cli_command = "fabric drift"
 
 [capabilities.bivariate-attribution]
 owner = "fabric-core::attribution::StreamingBivariateAttribution"
 layer = "core"
 status = "active"
-consumers = ["fabric-query", "fabric-cli"]
+consumers = ["fabric-app", "fabric-query", "fabric-cli"]
 forbid_redefinition = ["pub struct StreamingBivariateAttribution"]
+api_surface = "fabric_app::FabricApp::attribute_bivariate"
+cli_command = "fabric drift --sovereign"
 
 [capabilities.path-policy]
 owner = "fabric-core::paths::StorageLayout"
 layer = "core"
 status = "active"
-consumers = ["fabric-store", "fabric-collect", "fabric-query", "fabric-cli"]
+consumers = ["fabric-app", "fabric-store", "fabric-collect", "fabric-query", "fabric-cli"]
 forbid_redefinition = ["pub struct StorageLayout", "pub fn validate_non_tmp_path"]
+api_surface = "fabric_app::FabricApp::validate_storage_path"
+cli_command = "fabric doctor"
 
 [capabilities.telemetry-conventions]
 owner = "fabric-core::conventions::NUMERIC"
 layer = "core"
 status = "active"
-consumers = ["fabric-graph", "fabric-query", "fabric-collect", "fabric-cli"]
+consumers = ["fabric-app", "fabric-graph", "fabric-query", "fabric-collect", "fabric-cli"]
 forbid_redefinition = ["pub const CORRELATION_ID"]
+api_surface = "fabric_app::FabricApp::telemetry_conventions"
+cli_command = "fabric query"
+
+[capabilities.fleet-engram-telemetry]
+owner = "fabric-core::fleet_engram::FleetEngramAggregator"
+layer = "core"
+status = "active"
+consumers = ["fabric-app", "fabric-query", "fabric-cli"]
+forbid_redefinition = ["pub struct FleetEngramAggregator", "pub struct EnergyMicroJoules"]
+api_surface = "fabric_app::FabricApp::aggregate_fleet_engram"
+cli_command = "fabric drift --sovereign"
+
+[capabilities.signet-receipt-ingest]
+owner = "fabric-core::signet_receipt::decode_signet_receipt"
+layer = "core"
+status = "active"
+consumers = ["fabric-app", "fabric-cli"]
+forbid_redefinition = ["pub fn decode_signet_receipt"]
+api_surface = "fabric_app::FabricApp::ingest_signet_receipt"
+cli_command = "fabric ingest-receipt"
 
 [capabilities.sovereign-causal-lineage]
 owner = "fabric-graph::sovereign_lineage::build_sovereign_lineage"
@@ -58,6 +92,17 @@ layer = "core"
 status = "active"
 consumers = ["fabric-query", "fabric-cli"]
 forbid_redefinition = ["pub fn build_sovereign_lineage"]
+api_surface = "fabric_app::FabricApp::query_lineage"
+cli_command = "fabric lineage"
+
+[capabilities.arrow-ipc-schemas]
+owner = "fabric-arrow::METRICS_SCHEMA"
+layer = "adapter"
+status = "active"
+consumers = ["fabric-graph", "fabric-store", "fabric-query", "fabric-cli"]
+forbid_redefinition = ["pub static METRICS_SCHEMA", "pub fn encode_batches_to_ipc_stream"]
+api_surface = "fabric_arrow::encode_batches_to_ipc_stream"
+cli_command = "fabric snapshot --arrow"
 
 [capabilities.columnar-query-engine]
 owner = "fabric-query::columnar::ColumnarExecutor"
@@ -65,3 +110,5 @@ layer = "adapter"
 status = "active"
 consumers = ["fabric-cli", "fabric-server"]
 forbid_redefinition = ["pub struct ColumnarExecutor"]
+api_surface = "fabric_app::FabricApp::compile_unified_query"
+cli_command = "fabric query"
