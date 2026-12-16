@@ -142,7 +142,10 @@ fn fabric_app_covers_all_core_and_port_capabilities_sans_io() {
     ));
 
     // 2. sans-io-calendar
-    assert_eq!(FabricApp::format_rfc3339_ns(0), "1970-01-01T00:00:00Z");
+    assert_eq!(
+        FabricApp::format_rfc3339_ns(0),
+        "1970-01-01T00:00:00.000000000Z"
+    );
 
     // 3. fast-ddsketch
     let q = FabricApp::summarize_quantiles(&[
