@@ -112,3 +112,12 @@ consumers = ["fabric-cli", "fabric-server"]
 forbid_redefinition = ["pub struct ColumnarExecutor"]
 api_surface = "fabric_app::FabricApp::compile_unified_query"
 cli_command = "fabric query"
+
+[capabilities.ablation-interference-analyzer]
+owner = "fabric-core::ablation::analyze_pairwise_interference"
+layer = "core"
+status = "active"
+consumers = ["fabric-app", "fabric-cli"]
+forbid_redefinition = ["pub struct AblationRecord", "pub enum PostVonNeumannPattern", "pub fn analyze_pairwise_interference"]
+api_surface = "fabric_app::FabricApp::analyze_interference"
+cli_command = "fabric analyze-interference / fabric ingest-ablation"
