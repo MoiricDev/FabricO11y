@@ -75,26 +75,50 @@ struct DomainRejectedPayload {
     error: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlobalFormatFlags {
+    pub json: bool,
+    pub table: bool,
+    pub arrow: bool,
+}
+
 fn resolve_render_mode(
     command: &str,
     explicit: Option<&str>,
     default_format: OutputFormat,
-    arrow_requested: bool,
+    global_flags: GlobalFormatFlags,
 ) -> Result<RenderMode, String> {
-    if arrow_requested {
+    if global_flags.arrow {
         return Err(format!(
             "--arrow is not supported for `fabric {command}`; use --format json, ndjson, or text"
         ));
     }
     match explicit {
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "json" => Ok(RenderMode::Json),
-            "ndjson" => Ok(RenderMode::Ndjson),
-            "text" | "table" => Ok(RenderMode::Text),
-            other => Err(format!(
-                "unsupported --format '{other}' (expected json, ndjson, or text)"
-            )),
-        },
+        Some(raw) => {
+            let mode = match raw.trim().to_ascii_lowercase().as_str() {
+                "json" => RenderMode::Json,
+                "ndjson" => RenderMode::Ndjson,
+                "text" | "table" => RenderMode::Text,
+                other => {
+                    return Err(format!(
+                        "unsupported --format '{other}' (expected json, ndjson, or text)"
+                    ));
+                }
+            };
+            if global_flags.json && mode != RenderMode::Json {
+                return Err(format!(
+                    "conflicting format flags: --json cannot be combined with --format {}",
+                    raw.trim()
+                ));
+            }
+            if global_flags.table && mode != RenderMode::Text {
+                return Err(format!(
+                    "conflicting format flags: --table cannot be combined with --format {}",
+                    raw.trim()
+                ));
+            }
+            Ok(mode)
+        }
         None => match default_format {
             OutputFormat::Json => Ok(RenderMode::Json),
             OutputFormat::Table => Ok(RenderMode::Text),
@@ -213,7 +237,11 @@ fn emit_domain_rejection(
     }
 }
 
-pub fn run_ingest(args: &IngestArgs, default_format: OutputFormat, arrow_requested: bool) -> i32 {
+pub fn run_ingest(
+    args: &IngestArgs,
+    default_format: OutputFormat,
+    global_flags: GlobalFormatFlags,
+) -> i32 {
     if let Err(err) = validate_io_flags(&args.input, &args.output) {
         eprintln!("fabric: {}", sanitize_terminal_text(&err));
         return 2;
@@ -222,7 +250,7 @@ pub fn run_ingest(args: &IngestArgs, default_format: OutputFormat, arrow_request
         "ingest-ablation",
         args.format.as_deref(),
         default_format,
-        arrow_requested,
+        global_flags,
     ) {
         Ok(m) => m,
         Err(err) => {
@@ -306,7 +334,11 @@ pub fn run_ingest(args: &IngestArgs, default_format: OutputFormat, arrow_request
     }
 }
 
-pub fn run_analyze(args: &AnalyzeArgs, default_format: OutputFormat, arrow_requested: bool) -> i32 {
+pub fn run_analyze(
+    args: &AnalyzeArgs,
+    default_format: OutputFormat,
+    global_flags: GlobalFormatFlags,
+) -> i32 {
     if let Err(err) = validate_io_flags(&args.input, &args.output) {
         eprintln!("fabric: {}", sanitize_terminal_text(&err));
         return 2;
@@ -315,7 +347,7 @@ pub fn run_analyze(args: &AnalyzeArgs, default_format: OutputFormat, arrow_reque
         "analyze-interference",
         args.format.as_deref(),
         default_format,
-        arrow_requested,
+        global_flags,
     ) {
         Ok(m) => m,
         Err(err) => {
