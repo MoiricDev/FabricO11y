@@ -53,7 +53,7 @@ const MAX_APPLY_RAW_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RECEIPT_SEGMENT_BYTES: u64 = 32 * 1024 * 1024;
 const RESERVE: u64 = 64 * 1024;
 const POOL: usize = 256 * 1024 * 1024;
-const SPILL: u64 = 512 * 1024 * 1024;
+const SPILL: u64 = 0;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

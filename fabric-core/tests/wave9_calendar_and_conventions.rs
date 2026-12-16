@@ -1,9 +1,10 @@
 use fabric_core::calendar::{CivilDate, days_in_month, format_rfc3339_ns, is_leap_year};
 use fabric_core::conventions::{
     ACUMEN_ELASTIC_T0_FASTPATH_RATIO_PPM, ACUMEN_L2_PERSIST_BYTES, ACUMEN_QUEST_KV_RATIO_PPM,
-    ACUMEN_SPEC_ACCEPT_LEN, ENERGY_JOULES_PER_TOKEN, ENERGY_JOULES_PER_WARRANT,
-    HARDWARE_ACCOMMODATION, HARDWARE_COMPONENT, HARDWARE_QUARANTINED_PAGES, HARDWARE_SMID_OR_CORE,
-    HARDWARE_SYMPTOM, MESH_FALLBACK_T2_COUNT, MESH_RTT_US, MESH_TOPLOC_VERDICT, NUMERIC,
+    ACUMEN_SPEC_ACCEPT_LEN, ENERGY_JOULES_PER_TOKEN, ENERGY_JOULES_PER_TOKEN_UJ,
+    ENERGY_JOULES_PER_WARRANT, ENERGY_JOULES_PER_WARRANT_UJ, HARDWARE_ACCOMMODATION,
+    HARDWARE_COMPONENT, HARDWARE_QUARANTINED_PAGES, HARDWARE_SMID_OR_CORE, HARDWARE_SYMPTOM,
+    IMPRINT_LORA_SHA256, MESH_FALLBACK_T2_COUNT, MESH_RTT_US, MESH_TOPLOC_VERDICT, NUMERIC,
     SILICON_PHASE,
 };
 use std::path::Path;
@@ -14,6 +15,17 @@ fn wave9_conventions_are_complete_and_numeric_membership_is_exact() {
         (SILICON_PHASE, "silicon.phase", false),
         (ENERGY_JOULES_PER_TOKEN, "energy.joules_per_token", true),
         (ENERGY_JOULES_PER_WARRANT, "energy.joules_per_warrant", true),
+        (
+            ENERGY_JOULES_PER_TOKEN_UJ,
+            "energy.joules_per_token_uj",
+            true,
+        ),
+        (
+            ENERGY_JOULES_PER_WARRANT_UJ,
+            "energy.joules_per_warrant_uj",
+            true,
+        ),
+        (IMPRINT_LORA_SHA256, "imprint.lora_sha256", false),
         (ACUMEN_L2_PERSIST_BYTES, "acumen.l2_persist_bytes", true),
         (
             ACUMEN_ELASTIC_T0_FASTPATH_RATIO_PPM,

@@ -372,3 +372,66 @@ fn wave9_silicon_energy_mesh_hardware_health_and_large_stream_quantiles() {
             .contains(&"clock_ratchet_plus_45mhz".to_owned())
     );
 }
+
+#[test]
+fn hexcore_microjoules_and_imprint_lora_populate_sovereign_health_and_lineage() {
+    use fabric_core::conventions::{
+        ENERGY_JOULES_PER_TOKEN_UJ, ENERGY_JOULES_PER_WARRANT_UJ, IMPRINT_LORA_SHA256,
+    };
+    use fabric_query::sovereign::execute_sovereign_lineage_query_sync;
+
+    let dir = non_tmp_dir();
+    let catalog = CatalogStore::open(dir.path()).unwrap();
+    let olap = OlapParquetStore::new(catalog.layout().clone());
+    let now = fabric_store::now_unix_ms();
+
+    olap.write_logs(&[LogRecord {
+        timestamp_ms: now - 1_000,
+        level: "info".into(),
+        source: "hexcore".into(),
+        unit: "hexcore.service".into(),
+        message: "warranted turn energy telemetry".into(),
+        attributes_json: serde_json::json!({
+            "correlation_id": "corr-hc-uj",
+            ENERGY_JOULES_PER_TOKEN_UJ: 420_000,
+            ENERGY_JOULES_PER_WARRANT_UJ: 18_500_000,
+            IMPRINT_LORA_SHA256: "imprint-capsule-sha256",
+            HEXCORE_WARRANT_STATUS: "granted",
+        })
+        .to_string(),
+    }])
+    .unwrap();
+
+    let report = execute_sovereign_lineage_query_sync(
+        dir.path(),
+        &SovereignQuerySpec {
+            correlation_id: Some("corr-hc-uj".into()),
+            since_ms: Some(now - 60_000),
+            limit: 64,
+        },
+        &[],
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(report.lineage.chains.len(), 1);
+    let chain = &report.lineage.chains[0];
+    let jpt = chain.nomos.energy_joules_per_token.expect("jpt from _uj");
+    let jpw = chain.nomos.energy_joules_per_warrant.expect("jpw from _uj");
+    assert!((jpt - 0.42).abs() < 1e-9, "jpt={jpt}");
+    assert!((jpw - 18.5).abs() < 1e-9, "jpw={jpw}");
+    assert_eq!(
+        chain.imprint.lora_sha256.as_deref(),
+        Some("imprint-capsule-sha256")
+    );
+    let p50_jpt = report
+        .silicon_health
+        .energy_joules_per_token_p50
+        .expect("p50 jpt");
+    let p50_jpw = report
+        .silicon_health
+        .energy_joules_per_warrant_p50
+        .expect("p50 jpw");
+    assert!((p50_jpt - 0.42).abs() < 0.01, "p50_jpt={p50_jpt}");
+    assert!((p50_jpw - 18.5).abs() < 0.2, "p50_jpw={p50_jpw}");
+}

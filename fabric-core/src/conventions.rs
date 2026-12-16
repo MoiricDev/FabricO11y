@@ -14,11 +14,14 @@ pub const HEXCORE_WARRANT_STATUS: &str = "hexcore.warrant_status";
 pub const HEXCORE_VOC_ACTION: &str = "hexcore.voc_action";
 pub const IMPRINT_DELTA_NLL_UB_UNATS: &str = "imprint.delta_nll_ub_unats";
 pub const IMPRINT_CANARY_VERDICT: &str = "imprint.canary_verdict";
+pub const IMPRINT_LORA_SHA256: &str = "imprint.lora_sha256";
 
 // Wave 9 Silicon, Energy, Acumen, Mesh, and Hardware Health conventions.
 pub const SILICON_PHASE: &str = "silicon.phase";
 pub const ENERGY_JOULES_PER_TOKEN: &str = "energy.joules_per_token";
 pub const ENERGY_JOULES_PER_WARRANT: &str = "energy.joules_per_warrant";
+pub const ENERGY_JOULES_PER_TOKEN_UJ: &str = "energy.joules_per_token_uj";
+pub const ENERGY_JOULES_PER_WARRANT_UJ: &str = "energy.joules_per_warrant_uj";
 pub const ACUMEN_L2_PERSIST_BYTES: &str = "acumen.l2_persist_bytes";
 pub const ACUMEN_ELASTIC_T0_FASTPATH_RATIO_PPM: &str = "acumen.elastic_t0_fastpath_ratio_ppm";
 pub const ACUMEN_SPEC_ACCEPT_LEN: &str = "acumen.spec_accept_len";
@@ -46,6 +49,8 @@ pub const NUMERIC: &[&str] = &[
     "acumen.quest_kv_ratio_ppm",
     "energy.joules_per_token",
     "energy.joules_per_warrant",
+    "energy.joules_per_token_uj",
+    "energy.joules_per_warrant_uj",
     "mesh.rtt_us",
     "mesh.fallback_t2_count",
     "hardware.quarantined_pages",
