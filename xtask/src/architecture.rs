@@ -325,7 +325,131 @@ pub fn check(root: &Path) -> Result<(), String> {
         }
     }
     files(&root.join("admission-kernel/src"))?;
+    check_governance_manifests(root, &metadata)?;
+    check_model_agnostic_inner_crates(root)?;
     println!("Architecture boundaries passed");
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct PurityPolicy {
+    policy: PurityFlags,
+    crates: BTreeMap<String, PurityCrateEntry>,
+    deny: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct PurityFlags {
+    sans_io: bool,
+    build_scripts: bool,
+    model_agnostic: bool,
+}
+
+#[derive(Deserialize)]
+struct PurityCrateEntry {
+    allowed_workspace_deps: Vec<String>,
+    allowed_external_deps: Vec<String>,
+}
+
+fn check_governance_manifests(root: &Path, metadata: &serde_json::Value) -> Result<(), String> {
+    let caps_raw = fs::read_to_string(root.join("docs/architecture/capabilities.toml"))
+        .map_err(|e| format!("missing docs/architecture/capabilities.toml: {e}"))?;
+    let caps_val: toml::Value = toml::from_str(&caps_raw)
+        .map_err(|e| format!("invalid docs/architecture/capabilities.toml: {e}"))?;
+    let caps_table = caps_val
+        .get("capabilities")
+        .and_then(toml::Value::as_table)
+        .ok_or("docs/architecture/capabilities.toml missing [capabilities] table")?;
+    if caps_table.is_empty() {
+        return Err("docs/architecture/capabilities.toml declares zero capabilities".into());
+    }
+
+    let tb_raw = fs::read_to_string(root.join("verification/trust-boundary.toml"))
+        .map_err(|e| format!("missing verification/trust-boundary.toml: {e}"))?;
+    let tb_val: toml::Value = toml::from_str(&tb_raw)
+        .map_err(|e| format!("invalid verification/trust-boundary.toml: {e}"))?;
+    if tb_val.get("protected").is_none() || tb_val.get("implementation").is_none() {
+        return Err(
+            "verification/trust-boundary.toml must define [protected.*] and [implementation]"
+                .into(),
+        );
+    }
+
+    let purity_raw = fs::read_to_string(root.join("fabric-core/PURITY.toml"))
+        .map_err(|e| format!("missing fabric-core/PURITY.toml: {e}"))?;
+    let purity: PurityPolicy =
+        toml::from_str(&purity_raw).map_err(|e| format!("invalid fabric-core/PURITY.toml: {e}"))?;
+    if !purity.policy.sans_io || purity.policy.build_scripts || !purity.policy.model_agnostic {
+        return Err("fabric-core/PURITY.toml must enforce sans_io=true, build_scripts=false, model_agnostic=true".into());
+    }
+
+    let packages = metadata["packages"]
+        .as_array()
+        .ok_or("missing packages in cargo metadata")?;
+    for (crate_name, rules) in &purity.crates {
+        let pkg = packages
+            .iter()
+            .find(|p| p["name"].as_str() == Some(crate_name.as_str()))
+            .ok_or_else(|| format!("PURITY.toml lists unknown crate `{crate_name}`"))?;
+        for dep in pkg["dependencies"]
+            .as_array()
+            .ok_or("missing dependencies")?
+        {
+            if dep["kind"].as_str() == Some("dev") {
+                continue;
+            }
+            let dep_name = dep["name"].as_str().ok_or("missing dependency name")?;
+            for (class, denied) in &purity.deny {
+                if denied.iter().any(|d| d == dep_name) {
+                    return Err(format!(
+                        "purity violation: `{crate_name}` depends on denied {class} crate `{dep_name}`"
+                    ));
+                }
+            }
+            let allowed = rules.allowed_workspace_deps.iter().any(|d| d == dep_name)
+                || rules.allowed_external_deps.iter().any(|d| d == dep_name);
+            if !allowed {
+                return Err(format!(
+                    "purity violation: `{crate_name}` depends on unallowlisted crate `{dep_name}`"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_dir_for_vendor_models(root: &Path, dir: &Path, forbidden: &[&str]) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.is_dir() {
+            scan_dir_for_vendor_models(root, &path, forbidden)?;
+        } else if matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("rs" | "toml")
+        ) {
+            let body = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let lower = body.to_ascii_lowercase();
+            for needle in forbidden {
+                if lower.contains(needle) {
+                    let rel = path.strip_prefix(root).unwrap_or(&path).display();
+                    return Err(format!(
+                        "model-agnostic inner-crate violation: `{rel}` references forbidden vendor model identifier `{needle}`"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_model_agnostic_inner_crates(root: &Path) -> Result<(), String> {
+    const FORBIDDEN_VENDORS: &[&str] = &["qwen4", "qwen_4", "lfm2", "lfm_2"];
+    for crate_dir in ["fabric-core", "admission-kernel"] {
+        let dir = root.join(crate_dir);
+        if dir.is_dir() {
+            scan_dir_for_vendor_models(root, &dir, FORBIDDEN_VENDORS)?;
+        }
+    }
     Ok(())
 }
 #[cfg(test)]
@@ -416,5 +540,24 @@ mod tests {
         assert!(super::audit("pub struct State { pub used: usize }".parse().unwrap()).is_err());
         assert!(super::audit("pub struct State(pub usize);".parse().unwrap()).is_err());
         assert!(super::audit("pub struct State { used: usize } impl State { pub fn used(&self) -> usize { self.used } }".parse().unwrap()).is_ok());
+    }
+    #[test]
+    fn model_agnostic_inner_crate_guard_rejects_vendor_symbols() {
+        let dir = crate::evidence::non_tmp_tempdir().unwrap();
+        let core_src = dir.path().join("fabric-core/src");
+        std::fs::create_dir_all(&core_src).unwrap();
+        std::fs::write(
+            core_src.join("ok.rs"),
+            "pub const METRIC: &str = \"foundry.tflops\";\n",
+        )
+        .unwrap();
+        assert!(super::check_model_agnostic_inner_crates(dir.path()).is_ok());
+        std::fs::write(
+            core_src.join("bad.rs"),
+            "pub const MODEL: &str = \"Qwen4\";\n",
+        )
+        .unwrap();
+        let err = super::check_model_agnostic_inner_crates(dir.path()).unwrap_err();
+        assert!(err.contains("model-agnostic inner-crate violation"));
     }
 }
