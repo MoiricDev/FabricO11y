@@ -1,6 +1,7 @@
 //! Sans-I/O core domain models, path policy enforcement, statistical sketches,
 //! Five Data Observability Pillar evaluators, and Signet receipt verification (Arrow-free).
 
+pub mod ablation;
 pub mod anomaly;
 pub mod application_result {
     pub use fabric_evidence::application_result::*;
@@ -27,6 +28,15 @@ pub mod signet_receipt;
 pub mod sketch;
 pub mod terminal;
 
+pub use ablation::{
+    AblationError, AblationRecord, InterferenceAnalysisRequest, InterferenceClass,
+    InterferenceMatrix, InterferenceMetric, MAX_ABLATION_BATCH_RECORDS, MAX_ABLATION_INPUT_BYTES,
+    MAX_ABLATION_METRIC_MAGNITUDE, MAX_ABLATION_RUNG_ID, MAX_ADDITIVE_BAND_BPS, MAX_OVERLAP_BPS,
+    MICRO_UNITS_SCALE, MetricInterference, MetricPolarity, NormalizedAblationRecord,
+    PairwiseInterferenceEntry, PostVonNeumannPattern, analyze_pairwise_interference,
+    decode_ablation_batch_json, decode_ablation_record_json, decode_and_analyze_interference_json,
+    validate_ablation_record,
+};
 pub use anomaly::{
     AnomalyScore, DriftContext, DriftReport, EwmaMadDetector, PillarFinding, PillarKind, Severity,
     evaluate_five_pillars,
