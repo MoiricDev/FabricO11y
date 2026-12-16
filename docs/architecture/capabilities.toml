@@ -1,0 +1,67 @@
+# Single-owner capability registry for FabricO11y (Sovereign Hexagonal Standardization Blueprint).
+#
+# Each entry assigns one owning crate, architectural layer, and canonical symbol.
+# `admission-kernel` and `fabric-core` remain strictly Sans-I/O and model-agnostic.
+
+[capabilities.admission-kernel]
+owner = "admission-kernel::Slot"
+layer = "kernel"
+status = "active"
+consumers = ["fabric", "fabric-core", "fabric-store", "fabric-collect", "fabric-server", "fabric-cli"]
+forbid_redefinition = ["pub struct AdmissionKernel"]
+
+[capabilities.sans-io-calendar]
+owner = "fabric-core::calendar::CivilDate"
+layer = "core"
+status = "active"
+consumers = ["fabric-store", "fabric-collect", "fabric-query", "fabric-cli"]
+forbid_redefinition = ["pub struct CivilDate"]
+
+[capabilities.fast-ddsketch]
+owner = "fabric-core::fast_sketch::FastDDSketch"
+layer = "core"
+status = "active"
+consumers = ["fabric-query", "fabric-cli"]
+forbid_redefinition = ["pub struct FastDDSketch"]
+
+[capabilities.changepoint-cusum]
+owner = "fabric-core::changepoint::PageHinkleyCusum"
+layer = "core"
+status = "active"
+consumers = ["fabric-query", "fabric-cli"]
+forbid_redefinition = ["pub struct PageHinkleyCusum"]
+
+[capabilities.bivariate-attribution]
+owner = "fabric-core::attribution::StreamingBivariateAttribution"
+layer = "core"
+status = "active"
+consumers = ["fabric-query", "fabric-cli"]
+forbid_redefinition = ["pub struct StreamingBivariateAttribution"]
+
+[capabilities.path-policy]
+owner = "fabric-core::paths::StorageLayout"
+layer = "core"
+status = "active"
+consumers = ["fabric-store", "fabric-collect", "fabric-query", "fabric-cli"]
+forbid_redefinition = ["pub struct StorageLayout", "pub fn validate_non_tmp_path"]
+
+[capabilities.telemetry-conventions]
+owner = "fabric-core::conventions::NUMERIC"
+layer = "core"
+status = "active"
+consumers = ["fabric-graph", "fabric-query", "fabric-collect", "fabric-cli"]
+forbid_redefinition = ["pub const CORRELATION_ID"]
+
+[capabilities.sovereign-causal-lineage]
+owner = "fabric-graph::sovereign_lineage::build_sovereign_lineage"
+layer = "core"
+status = "active"
+consumers = ["fabric-query", "fabric-cli"]
+forbid_redefinition = ["pub fn build_sovereign_lineage"]
+
+[capabilities.columnar-query-engine]
+owner = "fabric-query::columnar::ColumnarExecutor"
+layer = "adapter"
+status = "active"
+consumers = ["fabric-cli", "fabric-server"]
+forbid_redefinition = ["pub struct ColumnarExecutor"]
