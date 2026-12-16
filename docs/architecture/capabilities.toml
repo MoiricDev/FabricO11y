@@ -118,6 +118,6 @@ owner = "fabric-core::ablation::analyze_pairwise_interference"
 layer = "core"
 status = "active"
 consumers = ["fabric-app", "fabric-cli"]
-forbid_redefinition = ["pub struct AblationRecord", "pub enum PostVonNeumannPattern", "pub fn analyze_pairwise_interference"]
+forbid_redefinition = ["pub struct AblationRecord", "pub enum PostVonNeumannPattern", "pub enum InterferenceCoordinate", "pub fn analyze_pairwise_interference"]
 api_surface = "fabric_app::FabricApp::analyze_interference"
 cli_command = "fabric analyze-interference / fabric ingest-ablation"
