@@ -117,8 +117,9 @@ fn fabric_capabilities_json_matches_capabilities_toml_one_to_one() {
         String::from_utf8_lossy(&out.stderr)
     );
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(parsed["schema_version"], "fabric.cli.v1");
     assert_eq!(parsed["command"], "capabilities");
-    let reported = parsed["payload"]["capabilities"]
+    let reported = parsed["data"]["capabilities"]
         .as_array()
         .expect("capabilities array");
     assert_eq!(reported.len(), expected.len());
@@ -163,13 +164,13 @@ fn ingest_receipt_accepts_binary_sgntsat_sgntcoun_and_signet_json_on_stdin() {
     );
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["command"], "ingest-receipt");
-    assert_eq!(parsed["payload"]["verified"], true);
-    assert_eq!(parsed["payload"]["format"], "binary_sgntsat");
-    assert_eq!(parsed["payload"]["kind"], "foundry_saturation");
-    assert_eq!(parsed["payload"]["verdict"], "saturated");
-    assert_eq!(parsed["payload"]["healthy"], true);
-    assert_eq!(parsed["payload"]["energy_microjoules"], 42_500_000);
-    assert_eq!(parsed["payload"]["tokens_processed"], 250_000);
+    assert_eq!(parsed["data"]["verified"], true);
+    assert_eq!(parsed["data"]["format"], "binary_sgntsat");
+    assert_eq!(parsed["data"]["kind"], "foundry_saturation");
+    assert_eq!(parsed["data"]["verdict"], "saturated");
+    assert_eq!(parsed["data"]["healthy"], true);
+    assert_eq!(parsed["data"]["energy_microjoules"], 42_500_000);
+    assert_eq!(parsed["data"]["tokens_processed"], 250_000);
 
     // 2. Binary SGNTCOUN signed frame
     let coun_frame = build_sgntcoun_frame();
@@ -180,12 +181,12 @@ fn ingest_receipt_accepts_binary_sgntsat_sgntcoun_and_signet_json_on_stdin() {
         String::from_utf8_lossy(&out.stderr)
     );
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(parsed["payload"]["verified"], true);
-    assert_eq!(parsed["payload"]["format"], "binary_sgntcoun");
-    assert_eq!(parsed["payload"]["kind"], "teacher_council");
-    assert_eq!(parsed["payload"]["verdict"], "approved");
-    assert_eq!(parsed["payload"]["vote_count"], 2);
-    assert_eq!(parsed["payload"]["approved_votes"], 2);
+    assert_eq!(parsed["data"]["verified"], true);
+    assert_eq!(parsed["data"]["format"], "binary_sgntcoun");
+    assert_eq!(parsed["data"]["kind"], "teacher_council");
+    assert_eq!(parsed["data"]["verdict"], "approved");
+    assert_eq!(parsed["data"]["vote_count"], 2);
+    assert_eq!(parsed["data"]["approved_votes"], 2);
 
     // 3. Signet JSON council receipt
     let json_council = br#"{
@@ -219,9 +220,26 @@ fn ingest_receipt_accepts_binary_sgntsat_sgntcoun_and_signet_json_on_stdin() {
         String::from_utf8_lossy(&out.stderr)
     );
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(parsed["payload"]["verified"], true);
-    assert_eq!(parsed["payload"]["kind"], "teacher_council");
-    assert_eq!(parsed["payload"]["verdict"], "approved");
+    assert_eq!(parsed["data"]["verified"], true);
+    assert_eq!(parsed["data"]["kind"], "teacher_council");
+    assert_eq!(parsed["data"]["verdict"], "approved");
+
+    // 4. Piped `signet receipt verify --format json` summary payload
+    let signet_cli_json = br#"{"ok":true,"verified":true,"kind":"FoundrySaturation","verdict":"saturated","gpu_profile_id":7,"compute_util_bps":4550,"hbm_util_bps":4477,"energy_microjoules":42500000,"tokens_processed":250000,"receipt_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+    let out = run_with_stdin(
+        &["ingest-receipt", "--input", "-", "--json"],
+        signet_cli_json,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["data"]["verified"], true);
+    assert_eq!(parsed["data"]["format"], "json_signet_cli_saturation");
+    assert_eq!(parsed["data"]["kind"], "foundry_saturation");
+    assert_eq!(parsed["data"]["verdict"], "saturated");
 }
 
 #[test]
@@ -238,9 +256,9 @@ fn ingest_receipt_rejects_tampered_binary_frame_with_exit_3() {
     );
     let parsed: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("structured JSON rejection");
-    assert_eq!(parsed["payload"]["verified"], false);
+    assert_eq!(parsed["data"]["verified"], false);
     assert!(
-        parsed["payload"]["error"]
+        parsed["data"]["error"]
             .as_str()
             .unwrap()
             .to_ascii_lowercase()

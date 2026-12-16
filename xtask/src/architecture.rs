@@ -648,8 +648,9 @@ fn verify_capabilities_cli_parity(
 
     let cli_val: serde_json::Value = serde_json::from_str(cli_json_raw)
         .map_err(|e| format!("invalid JSON from `fabric capabilities --json`: {e}"))?;
-    let reported_list = cli_val["payload"]["capabilities"]
+    let reported_list = cli_val["data"]["capabilities"]
         .as_array()
+        .or_else(|| cli_val["payload"]["capabilities"].as_array())
         .or_else(|| cli_val["capabilities"].as_array())
         .ok_or("`fabric capabilities --json` missing capabilities array")?;
 

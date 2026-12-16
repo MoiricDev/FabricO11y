@@ -399,11 +399,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabric-arrow"
+version = "0.2.0-rc.1"
+dependencies = [
+ "arrow",
+ "fabric-core",
+]
+
+[[package]]
 name = "fabric-core"
 version = "0.2.0-rc.1"
 dependencies = [
  "admission-kernel",
- "arrow",
  "fabric-evidence",
  "serde",
  "serde_json",
@@ -424,6 +431,7 @@ version = "0.0.0"
 dependencies = [
  "arrow",
  "fabric",
+ "fabric-arrow",
  "fabric-core",
  "fabric-graph",
  "libfuzzer-sys",
@@ -436,6 +444,7 @@ name = "fabric-graph"
 version = "0.2.0-rc.1"
 dependencies = [
  "arrow",
+ "fabric-arrow",
  "fabric-core",
  "serde",
  "serde_json",
