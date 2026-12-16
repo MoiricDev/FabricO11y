@@ -1,7 +1,9 @@
 //! `fabric capabilities [--json|--format json|ndjson|text]` self-description command.
 
+use super::ablation::GlobalFormatFlags;
 use super::{OutputFormat, emit_json};
 use fabric_app::{CapabilityDescriptor, FabricApp};
+use fabric_core::sanitize_terminal_text;
 use serde::Serialize;
 use std::io::{self, Write};
 
@@ -47,36 +49,69 @@ struct CapabilitiesPayload {
     capabilities: Vec<CapabilityEntry>,
 }
 
-pub fn run(args: &Args, default_format: OutputFormat) -> Result<(), String> {
+fn resolve_mode(
+    explicit: Option<&str>,
+    default_format: OutputFormat,
+    global_flags: GlobalFormatFlags,
+) -> Result<&'static str, String> {
+    if global_flags.arrow {
+        return Err(
+            "--arrow is not supported for `fabric capabilities`; use --json, --format ndjson, or --table"
+                .into(),
+        );
+    }
+    match explicit {
+        Some(raw) => {
+            let mode = match raw.trim().to_ascii_lowercase().as_str() {
+                "json" => "json",
+                "ndjson" => "ndjson",
+                "text" | "table" => "text",
+                other => {
+                    return Err(format!(
+                        "unsupported --format '{other}' (expected json, ndjson, or text)"
+                    ));
+                }
+            };
+            if global_flags.json && mode != "json" {
+                return Err(format!(
+                    "conflicting format flags: --json cannot be combined with --format {}",
+                    raw.trim()
+                ));
+            }
+            if global_flags.table && mode != "text" {
+                return Err(format!(
+                    "conflicting format flags: --table cannot be combined with --format {}",
+                    raw.trim()
+                ));
+            }
+            Ok(mode)
+        }
+        None => match default_format {
+            OutputFormat::Json => Ok("json"),
+            OutputFormat::Table => Ok("text"),
+            OutputFormat::Arrow => Err(
+                "--arrow is not supported for `fabric capabilities`; use --json, --format ndjson, or --table"
+                    .into(),
+            ),
+        },
+    }
+}
+
+pub fn run(args: &Args, default_format: OutputFormat, global_flags: GlobalFormatFlags) -> i32 {
+    let mode = match resolve_mode(args.format.as_deref(), default_format, global_flags) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("fabric: {}", sanitize_terminal_text(&err));
+            return 2;
+        }
+    };
+
     let entries: Vec<CapabilityEntry> = FabricApp::capabilities()
         .iter()
         .map(CapabilityEntry::from)
         .collect();
 
-    let mode = match args.format.as_deref() {
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "json" => "json",
-            "ndjson" => "ndjson",
-            "text" | "table" => "text",
-            other => {
-                return Err(format!(
-                    "unsupported --format '{other}' (expected json, ndjson, or text)"
-                ));
-            }
-        },
-        None => match default_format {
-            OutputFormat::Json => "json",
-            OutputFormat::Table => "text",
-            OutputFormat::Arrow => {
-                return Err(
-                    "--arrow is not supported for `fabric capabilities`; use --json, --format ndjson, or --table"
-                        .into(),
-                );
-            }
-        },
-    };
-
-    match mode {
+    let result = match mode {
         "json" => {
             let payload = CapabilitiesPayload {
                 count: entries.len(),
@@ -86,34 +121,57 @@ pub fn run(args: &Args, default_format: OutputFormat) -> Result<(), String> {
         }
         "ndjson" => {
             let mut stdout = io::stdout().lock();
+            let mut write_res = Ok(());
             for entry in &entries {
-                let line = serde_json::to_string(entry).map_err(|e| e.to_string())?;
-                writeln!(stdout, "{line}").map_err(|e| e.to_string())?;
+                match serde_json::to_string(entry) {
+                    Ok(line) => {
+                        if let Err(e) = writeln!(stdout, "{line}") {
+                            write_res = Err(e.to_string());
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        write_res = Err(e.to_string());
+                        break;
+                    }
+                }
             }
-            stdout.flush().map_err(|e| e.to_string())
+            write_res.and_then(|()| stdout.flush().map_err(|e| e.to_string()))
         }
         _ => {
             let mut stdout = io::stdout().lock();
-            writeln!(
+            let mut write_res = writeln!(
                 stdout,
                 "{:<26} {:<8} {:<24} {:<44} FORMATS",
                 "CAPABILITY", "LAYER", "CLI COMMAND", "API SURFACE"
             )
-            .map_err(|e| e.to_string())?;
-            for entry in &entries {
-                writeln!(
-                    stdout,
-                    "{:<26} {:<8} {:<24} {:<44} in=[{}] out=[{}]",
-                    entry.id,
-                    entry.layer,
-                    entry.cli_command,
-                    entry.api_surface,
-                    entry.input_formats.join(","),
-                    entry.output_formats.join(",")
-                )
-                .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string());
+            if write_res.is_ok() {
+                for entry in &entries {
+                    if let Err(e) = writeln!(
+                        stdout,
+                        "{:<26} {:<8} {:<24} {:<44} in=[{}] out=[{}]",
+                        entry.id,
+                        entry.layer,
+                        entry.cli_command,
+                        entry.api_surface,
+                        entry.input_formats.join(","),
+                        entry.output_formats.join(",")
+                    ) {
+                        write_res = Err(e.to_string());
+                        break;
+                    }
+                }
             }
-            stdout.flush().map_err(|e| e.to_string())
+            write_res.and_then(|()| stdout.flush().map_err(|e| e.to_string()))
+        }
+    };
+
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("fabric: {}", sanitize_terminal_text(&err));
+            1
         }
     }
 }

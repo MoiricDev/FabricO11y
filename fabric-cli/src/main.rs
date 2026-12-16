@@ -321,22 +321,22 @@ fn run() -> Result<(), String> {
         OutputFormat::Json
     };
 
-    if let Commands::Capabilities(args) = &cli.command {
-        return capabilities::run(args, format);
-    }
-    if let Commands::IngestReceipt(args) = &cli.command {
-        std::process::exit(ingest_receipt::run(args, format));
-    }
-    let ablation_flags = ablation::GlobalFormatFlags {
+    let format_flags = ablation::GlobalFormatFlags {
         json: cli.json,
         table: cli.table,
         arrow: cli.arrow,
     };
+    if let Commands::Capabilities(args) = &cli.command {
+        std::process::exit(capabilities::run(args, format, format_flags));
+    }
+    if let Commands::IngestReceipt(args) = &cli.command {
+        std::process::exit(ingest_receipt::run(args, format));
+    }
     if let Commands::IngestAblation(args) = &cli.command {
-        std::process::exit(ablation::run_ingest(args, format, ablation_flags));
+        std::process::exit(ablation::run_ingest(args, format, format_flags));
     }
     if let Commands::AnalyzeInterference(args) = &cli.command {
-        std::process::exit(ablation::run_analyze(args, format, ablation_flags));
+        std::process::exit(ablation::run_analyze(args, format, format_flags));
     }
     if let Commands::SpindleOtelMapping(args) = &cli.command {
         return spindle_otel_mapping::run(args, format);

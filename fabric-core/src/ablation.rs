@@ -372,7 +372,7 @@ fn f64_to_micro_units(field: &str, value: f64) -> Result<u64, AblationError> {
             format!("{field} must be finite"),
         ));
     }
-    if value < 0.0 {
+    if value.is_sign_negative() {
         return Err(AblationError::domain(
             "negative_metric",
             format!("{field} must be non-negative (got {value})"),
@@ -501,6 +501,21 @@ pub fn validate_ablation_record(
         }
     }
     let active_patterns: Vec<PostVonNeumannPattern> = pattern_set.into_iter().collect();
+    if record.rung_id == 0 && !active_patterns.is_empty() {
+        return Err(AblationError::domain(
+            "rung_pattern_mismatch",
+            "rung_id 0 (baseline) requires empty active_patterns []",
+        ));
+    }
+    if record.rung_id > 0 && active_patterns.is_empty() {
+        return Err(AblationError::domain(
+            "rung_pattern_mismatch",
+            format!(
+                "rung_id {} requires at least one active pattern",
+                record.rung_id
+            ),
+        ));
+    }
 
     let llc_load_misses = check_counter_bound("llc_load_misses", record.llc_load_misses)?;
     let l1_icache_load_misses =
