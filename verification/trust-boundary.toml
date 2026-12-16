@@ -1,0 +1,50 @@
+# Trust-boundary policy for FabricO11y (Sovereign Hexagonal Standardization Blueprint).
+#
+# Specification and verifier paths are protected; commits touching them declare
+# `Trust-Boundary: specification` or `Trust-Boundary: verifier` separately from
+# implementation commits.
+
+[protected.specification]
+paths = [
+    "docs/architecture.md",
+    "docs/architecture/capabilities.toml",
+    "docs/direction.md",
+    "knowledge/",
+    "proofs/",
+    "registry/",
+]
+
+[protected.verifier]
+paths = [
+    "xtask/",
+    "verification/",
+    "fabric-core/PURITY.toml",
+    "*/tests/",
+    "fuzz/",
+    ".github/workflows/",
+    ".github/CODEOWNERS",
+    ".cargo/",
+    "Cargo.toml",
+    "rust-toolchain.toml",
+]
+
+[implementation]
+paths = [
+    "admission-kernel/src/",
+    "fabric-core/src/",
+    "fabric-evidence/src/",
+    "fabric-ops/src/",
+    "fabric-colloquium/src/",
+    "fabric-corpus/src/",
+    "fabric-alert/src/",
+    "fabric-query-contract/src/",
+    "fabric-graph/src/",
+    "fabric/src/",
+    "fabric-store/src/",
+    "fabric-collect/src/",
+    "fabric-query/src/",
+    "fabric-server/src/",
+    "fabric-client/src/",
+    "fabric-mcp/src/",
+    "fabric-cli/src/",
+]
