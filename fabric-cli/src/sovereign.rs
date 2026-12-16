@@ -5,7 +5,8 @@ use fabric_core::{
 };
 use fabric_graph::SovereignLineageReport;
 use fabric_query::sovereign::{
-    SovereignAnalysisReport, SovereignQuerySpec, execute_sovereign_lineage_query,
+    SiliconHealthSummary, SovereignAnalysisReport, SovereignQuerySpec,
+    execute_sovereign_lineage_query_sync,
 };
 use fabric_query::unified::parse_duration_ms;
 use serde::Serialize;
@@ -20,6 +21,7 @@ pub struct SovereignDriftPayload {
     pub latency_p95_ms: Option<f64>,
     pub latency_p99_ms: Option<f64>,
     pub latency_samples: u64,
+    pub silicon_health: SiliconHealthSummary,
 }
 
 /// Builds a `SovereignQuerySpec` from CLI arguments in `O(1)` time.
@@ -40,8 +42,8 @@ pub fn build_sovereign_query_spec(
     })
 }
 
-/// Runs `execute_sovereign_lineage_query` and applies optional CLI warrant/canary post-filters.
-pub async fn run_sovereign_query(
+/// Runs `execute_sovereign_lineage_query_sync` and applies optional CLI warrant/canary post-filters.
+pub fn run_sovereign_query(
     layout: &StorageLayout,
     spec: &SovereignQuerySpec,
     warrant_status: Option<&str>,
@@ -50,8 +52,7 @@ pub async fn run_sovereign_query(
     host_snapshot: Option<&HostSnapshot>,
 ) -> Result<SovereignAnalysisReport, String> {
     let mut report =
-        execute_sovereign_lineage_query(layout.data_dir(), spec, live_metrics, host_snapshot)
-            .await?;
+        execute_sovereign_lineage_query_sync(layout.data_dir(), spec, live_metrics, host_snapshot)?;
     if let Some(ws) = clean_opt(warrant_status) {
         report
             .lineage
@@ -68,8 +69,8 @@ pub async fn run_sovereign_query(
     Ok(report)
 }
 
-/// Merges sovereign changepoint, attribution, and lineage findings into `DriftReport` in `O(R + A)` time.
-pub async fn run_sovereign_drift(
+/// Merges sovereign changepoint, attribution, silicon/hardware health, and lineage findings into `DriftReport`.
+pub fn run_sovereign_drift(
     layout: &StorageLayout,
     mut drift: DriftReport,
     spec: &SovereignQuerySpec,
@@ -77,7 +78,7 @@ pub async fn run_sovereign_drift(
     host_snapshot: Option<&HostSnapshot>,
 ) -> Result<SovereignDriftPayload, String> {
     let analysis =
-        execute_sovereign_lineage_query(layout.data_dir(), spec, &[], host_snapshot).await?;
+        execute_sovereign_lineage_query_sync(layout.data_dir(), spec, &[], host_snapshot)?;
     let include_dist = pillar_filter.is_none_or(|p| p == PillarKind::Distribution);
 
     if include_dist {
@@ -124,6 +125,51 @@ pub async fn run_sovereign_drift(
                 });
             }
         }
+        for symptom in &analysis.silicon_health.hardware_symptoms {
+            let acc = if analysis.silicon_health.hardware_accommodations.is_empty() {
+                "none".to_owned()
+            } else {
+                analysis.silicon_health.hardware_accommodations.join(",")
+            };
+            drift.findings.push(PillarFinding {
+                pillar: PillarKind::Distribution.to_string(),
+                severity: Severity::Warn.to_string(),
+                target: format!("hardware:{symptom}"),
+                summary: format!(
+                    "silicon hardware fault {symptom} (accommodations={acc}, quarantined_pages={})",
+                    analysis.silicon_health.max_quarantined_pages
+                ),
+                metric_value: analysis.silicon_health.max_quarantined_pages as f64,
+                threshold_value: 0.0,
+            });
+        }
+        if analysis.silicon_health.max_quarantined_pages > 0 {
+            drift.findings.push(PillarFinding {
+                pillar: PillarKind::Distribution.to_string(),
+                severity: Severity::Critical.to_string(),
+                target: "hardware:quarantined_pages".into(),
+                summary: format!(
+                    "non-ECC VRAM page quarantine active ({} pages retired)",
+                    analysis.silicon_health.max_quarantined_pages
+                ),
+                metric_value: analysis.silicon_health.max_quarantined_pages as f64,
+                threshold_value: 0.0,
+            });
+        }
+        if analysis.silicon_health.mesh_toploc_failures > 0 {
+            drift.findings.push(PillarFinding {
+                pillar: PillarKind::Distribution.to_string(),
+                severity: Severity::Critical.to_string(),
+                target: "mesh:toploc_verdict".into(),
+                summary: format!(
+                    "TOPLOC-D8 commitment failures detected ({} failed, fallback_t2={})",
+                    analysis.silicon_health.mesh_toploc_failures,
+                    analysis.silicon_health.mesh_fallback_t2_total
+                ),
+                metric_value: analysis.silicon_health.mesh_toploc_failures as f64,
+                threshold_value: 0.0,
+            });
+        }
     }
 
     recompute_drift_counts(&mut drift);
@@ -135,6 +181,7 @@ pub async fn run_sovereign_drift(
         latency_p95_ms: analysis.latency_p95_ms,
         latency_p99_ms: analysis.latency_p99_ms,
         latency_samples: analysis.latency_samples,
+        silicon_health: analysis.silicon_health,
     })
 }
 
@@ -151,6 +198,7 @@ pub fn print_sovereign_query_table(report: &SovereignAnalysisReport) {
         report.latency_p99_ms.unwrap_or(0.0),
     );
     print_lineage_chains(&report.lineage);
+    print_silicon_health(&report.silicon_health);
     print_regime_shifts(&report.regime_shifts);
     print_attributions(&report.attributions);
 }
@@ -176,8 +224,33 @@ pub fn print_sovereign_drift_table(payload: &SovereignDriftPayload) {
         );
     }
     print_lineage_chains(&payload.sovereign_lineage);
+    print_silicon_health(&payload.silicon_health);
     print_regime_shifts(&payload.drift.regime_shifts);
     print_attributions(&payload.drift.attributions);
+}
+
+fn print_silicon_health(health: &SiliconHealthSummary) {
+    let phases = if health.silicon_phases.is_empty() {
+        "-".to_owned()
+    } else {
+        health.silicon_phases.join(",")
+    };
+    let symptoms = if health.hardware_symptoms.is_empty() {
+        "none".to_owned()
+    } else {
+        health.hardware_symptoms.join(",")
+    };
+    println!(
+        "\nSILICON & HARDWARE HEALTH phases={} j_per_tok_p50={:.4} j_per_warrant_p50={:.4} mesh_rtt_p95_us={:.1} toploc_fail={} fallback_t2={} quarantined_pages={} symptoms={}",
+        phases,
+        health.energy_joules_per_token_p50.unwrap_or(0.0),
+        health.energy_joules_per_warrant_p50.unwrap_or(0.0),
+        health.mesh_rtt_us_p95.unwrap_or(0.0),
+        health.mesh_toploc_failures,
+        health.mesh_fallback_t2_total,
+        health.max_quarantined_pages,
+        symptoms,
+    );
 }
 
 fn print_lineage_chains(lineage: &SovereignLineageReport) {

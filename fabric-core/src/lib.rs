@@ -7,6 +7,7 @@ pub mod application_result {
 }
 pub mod arrow_schemas;
 pub mod attribution;
+pub mod calendar;
 pub mod changepoint;
 pub mod conventions;
 pub mod evidence_manifest {
@@ -43,6 +44,7 @@ pub use arrow_schemas::{
 pub use attribution::{
     AttributionFinding, AttributionPair, StreamingBivariateAttribution, WelfordCovariance,
 };
+pub use calendar::{CivilDate, format_rfc3339_ns};
 pub use changepoint::{NamedRegimeShift, PageHinkleyCusum, RegimeShiftFinding, ShiftDirection};
 pub use evidence_manifest::{
     ArtifactContentDigest, ArtifactKind, ArtifactReference, AttemptManifest, AttemptManifestDigest,

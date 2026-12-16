@@ -1,7 +1,7 @@
 //! ACID MVCC OLTP & hot adjacency graph storage backed by `redb` (`3.1.3`),
 //! paired with lock-free atomic JSON live state snapshots for concurrent CLI reads.
 
-use chrono::Utc;
+use crate::olap::now_unix_ms;
 use fabric_core::{DriftReport, HostSnapshot, SCHEMA_VERSION, StorageLayout};
 use fabric_graph::CausalGraph;
 use redb::{
@@ -381,7 +381,7 @@ impl CatalogStore {
         let now_ms = if snapshot.timestamp_unix_ms > 0 {
             snapshot.timestamp_unix_ms
         } else {
-            Utc::now().timestamp_millis()
+            now_unix_ms()
         };
 
         let db = self.open_db_with_retry()?;

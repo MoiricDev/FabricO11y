@@ -1,7 +1,8 @@
 //! Retention janitor enforcing OLAP compaction, >7d downsampling, and `4 GiB` disk cap.
 
+use crate::olap::today_utc;
 use arrow::array::{Array, Float64Array, Int64Array, StringArray, UInt32Array};
-use chrono::{NaiveDate, Utc};
+use fabric_core::CivilDate;
 use fabric_core::MetricPoint;
 use fabric_core::arrow_schemas::{METRICS_SCHEMA, metrics_to_record_batch};
 use parquet::file::reader::ChunkReader;
@@ -85,7 +86,7 @@ impl RetentionJanitor {
 
     /// Runs compaction, >7d metric downsampling, and disk quota eviction.
     /// Scratch reservation refusal defers quota eviction; other maintenance errors do not.
-    pub fn run_pass(&self, now_day: Option<NaiveDate>) -> Result<JanitorStats, String> {
+    pub fn run_pass(&self, now_day: Option<CivilDate>) -> Result<JanitorStats, String> {
         self.run_pass_excluding(now_day, &BTreeSet::new())
     }
 
@@ -94,8 +95,8 @@ impl RetentionJanitor {
     /// sticky-filename retries cannot have their published files removed mid-flush.
     pub fn run_pass_excluding(
         &self,
-        now_day: Option<NaiveDate>,
-        protected_partitions: &BTreeSet<(&str, NaiveDate)>,
+        now_day: Option<CivilDate>,
+        protected_partitions: &BTreeSet<(&str, CivilDate)>,
     ) -> Result<JanitorStats, String> {
         for &(domain, _) in protected_partitions {
             crate::olap::validate_olap_domain(domain)?;
@@ -103,13 +104,13 @@ impl RetentionJanitor {
         let maint_guard = acquire_maintenance_lock(self.olap.layout())?;
         let persisted_protected =
             load_live_writer_uncommitted_partitions_unlocked(self.olap.layout(), &maint_guard)?;
-        let is_protected = |domain: &str, day: NaiveDate| {
+        let is_protected = |domain: &str, day: CivilDate| {
             protected_partitions.contains(&(domain, day))
                 || persisted_protected
                     .iter()
                     .any(|(d, dt)| d == domain && *dt == day)
         };
-        let today = now_day.unwrap_or_else(|| Utc::now().date_naive());
+        let today = now_day.unwrap_or_else(today_utc);
         let (total_bytes_before, scan_before_errs) = olap_disk_bytes_confined(self.olap.layout())?;
         let mut compacted_partitions = 0;
         let mut downsampled_partitions = 0;
@@ -189,7 +190,7 @@ impl RetentionJanitor {
                     }
                 };
                 cleanup_orphan_rollup_sidecars_on_fd(&part_fd, &file_names);
-                let age_days = (today - day).num_days();
+                let age_days = today.signed_days_since(day);
                 if domain == "metrics"
                     && age_days >= self.config.downsample_after_days
                     && !file_names.is_empty()
@@ -258,7 +259,7 @@ impl RetentionJanitor {
                 self.config.max_disk_bytes,
             )
         {
-            let mut candidates: Vec<(NaiveDate, &'static str)> = Vec::new();
+            let mut candidates: Vec<(CivilDate, &'static str)> = Vec::new();
             for &domain in OLAP_DOMAINS {
                 match list_day_partitions_confined(self.olap.layout(), domain) {
                     Ok((parts, part_errors)) => {
@@ -550,7 +551,7 @@ fn list_partition_parquet_names_on_fd(
 
 #[derive(Debug, Clone)]
 struct PartitionCandidate {
-    day: NaiveDate,
+    day: CivilDate,
     part_dir: PathBuf,
     dev: u64,
     ino: u64,
@@ -601,7 +602,7 @@ fn list_day_partitions_confined(
         let Some(date_str) = name.strip_prefix("dt=") else {
             continue;
         };
-        let Ok(day) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
+        let Some(day) = CivilDate::parse_ymd(date_str) else {
             continue;
         };
         let part_fd = match open_child_dir_nofollow(&domain_fd, &name, "partition dir") {
@@ -656,13 +657,13 @@ fn list_day_partitions_confined(
 fn evict_partition_dir_confined(
     layout: &fabric_core::StorageLayout,
     domain: &str,
-    day: NaiveDate,
+    day: CivilDate,
     _maint: &MaintenanceLockGuard,
 ) -> Result<Option<u64>, (u64, String)> {
     if let Err(e) = crate::olap::validate_olap_domain(domain) {
         return Err((0, e));
     }
-    let part_name = format!("dt={}", day.format("%Y-%m-%d"));
+    let part_name = format!("dt={}", day.format_ymd());
     let data_fd = crate::olap::open_anchor_data_dir(layout).map_err(|e| (0, e))?;
     let Some(olap_fd) =
         open_child_dir_nofollow(&data_fd, "olap", "olap dir").map_err(|e| (0, e))?
@@ -802,7 +803,7 @@ fn needs_metrics_downsample_on_fd(part_fd: &File, file_names: &[String]) -> bool
 fn compact_partition_classified(
     olap: &OlapParquetStore,
     domain: &str,
-    day: NaiveDate,
+    day: CivilDate,
     part_dir: &Path,
     part_fd: &File,
     file_names: &[String],
@@ -828,7 +829,7 @@ fn compact_partition_classified(
 fn compact_partition_with_limits(
     olap: &OlapParquetStore,
     domain: &str,
-    day: NaiveDate,
+    day: CivilDate,
     part_dir: &Path,
     part_fd: &File,
     file_names: &[String],
@@ -860,7 +861,7 @@ fn compact_partition_with_limits(
 fn compact_partition_with_limits_classified(
     olap: &OlapParquetStore,
     domain: &str,
-    day: NaiveDate,
+    day: CivilDate,
     part_dir: &Path,
     part_fd: &File,
     file_names: &[String],
@@ -1078,7 +1079,7 @@ fn load_rollup_counts_on_fd(
 
 fn downsample_metrics_partition_step(
     olap: &OlapParquetStore,
-    day: NaiveDate,
+    day: CivilDate,
     part_dir: &Path,
     part_fd: &Arc<File>,
     file_names: &[String],
@@ -1414,7 +1415,7 @@ fn downsample_metrics_partition_step(
 
 fn downsample_metrics_partition(
     olap: &OlapParquetStore,
-    day: NaiveDate,
+    day: CivilDate,
     part_dir: &Path,
     part_fd: &Arc<File>,
     file_names: &[String],
@@ -1439,8 +1440,8 @@ fn downsample_metrics_partition(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::olap::{dir_disk_bytes, write_atomic_json_in_dir_bounded};
-    use chrono::Duration;
+    use crate::olap::{dir_disk_bytes, now_unix_ms, write_atomic_json_in_dir_bounded};
+    use fabric_core::calendar::MILLIS_PER_DAY;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use tempfile::TempDir;
 
@@ -1487,12 +1488,8 @@ mod tests {
         let data_dir = non_tmp_dir();
         let catalog = crate::CatalogStore::open(data_dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
-        let old_day = (Utc::now() - Duration::days(10)).date_naive();
-        let old_bucket_ms = old_day
-            .and_hms_opt(12, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+        let old_day = today_utc().checked_sub_days(10).unwrap();
+        let old_bucket_ms = old_day.and_hms_utc_ms(12, 0, 0).unwrap();
         olap.write_metrics(&[
             MetricPoint {
                 timestamp_ms: old_bucket_ms,
@@ -1527,7 +1524,7 @@ mod tests {
         let part_dir = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", old_day.format("%Y-%m-%d")));
+            .join(format!("dt={}", old_day.format_ymd()));
         let first_rollup = olap.list_parquet_files("metrics", None).unwrap();
         assert_eq!(first_rollup.len(), 1);
         let first_rollup_name = first_rollup[0]
@@ -1632,7 +1629,7 @@ mod tests {
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
         let metric = MetricPoint {
-            timestamp_ms: (Utc::now() - Duration::days(10)).timestamp_millis(),
+            timestamp_ms: now_unix_ms() - 10 * MILLIS_PER_DAY,
             name: "spindle.receipt-test".into(),
             value: 1.0,
             host: "host".into(),
@@ -1672,9 +1669,9 @@ mod tests {
         let dir = non_tmp_dir();
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
-        let now = Utc::now();
+        let now_ms = now_unix_ms();
         let point = |offset: i64| MetricPoint {
-            timestamp_ms: (now - Duration::days(offset)).timestamp_millis(),
+            timestamp_ms: now_ms - offset * MILLIS_PER_DAY,
             name: format!("scratch.{offset}"),
             value: 1.0,
             host: "h".into(),
@@ -1708,7 +1705,9 @@ mod tests {
                 compaction_file_threshold: 1,
             },
         );
-        let err = janitor.run_pass(Some(now.date_naive())).unwrap_err();
+        let err = janitor
+            .run_pass(Some(crate::olap::day_from_ms(now_ms)))
+            .unwrap_err();
         drop(reset);
         assert!(err.contains("scratch reservation refused; quota eviction deferred"));
         let after = olap
@@ -1726,8 +1725,8 @@ mod tests {
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
 
-        let old_day_ms = (Utc::now() - Duration::days(10)).timestamp_millis();
-        let today_ms = Utc::now().timestamp_millis();
+        let old_day_ms = now_unix_ms() - 10 * MILLIS_PER_DAY;
+        let today_ms = now_unix_ms();
 
         olap.write_metrics(&[
             MetricPoint {
@@ -1798,12 +1797,8 @@ mod tests {
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
 
-        let old_day = (Utc::now() - Duration::days(10)).date_naive();
-        let old_bucket_ms = old_day
-            .and_hms_opt(12, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+        let old_day = today_utc().checked_sub_days(10).unwrap();
+        let old_bucket_ms = old_day.and_hms_utc_ms(12, 0, 0).unwrap();
 
         olap.write_metrics(&[
             MetricPoint {
@@ -1853,7 +1848,7 @@ mod tests {
         let part_dir = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", old_day.format("%Y-%m-%d")));
+            .join(format!("dt={}", old_day.format_ymd()));
         let first_files = olap.list_parquet_files("metrics", None).unwrap();
         assert_eq!(first_files.len(), 1);
         assert!(
@@ -1965,11 +1960,11 @@ mod tests {
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
 
-        let mid_day = (Utc::now() - Duration::days(9)).date_naive();
+        let mid_day = today_utc().checked_sub_days(9).unwrap();
         let part_dir = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", mid_day.format("%Y-%m-%d")));
+            .join(format!("dt={}", mid_day.format_ymd()));
         fs::create_dir_all(&part_dir).unwrap();
 
         // Valid readable 1-column Parquet file (fewer than 8 expected columns).
@@ -2014,12 +2009,8 @@ mod tests {
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
 
-        let old_day = (Utc::now() - Duration::days(9)).date_naive();
-        let old_ts = old_day
-            .and_hms_opt(12, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+        let old_day = today_utc().checked_sub_days(9).unwrap();
+        let old_ts = old_day.and_hms_utc_ms(12, 0, 0).unwrap();
         olap.write_metrics(&[MetricPoint {
             timestamp_ms: old_ts,
             name: "cpu".into(),
@@ -2034,7 +2025,7 @@ mod tests {
         let part_dir = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", old_day.format("%Y-%m-%d")));
+            .join(format!("dt={}", old_day.format_ymd()));
         let old_file = list_partition_parquet_files(&part_dir).unwrap().remove(0);
         let old_name = old_file.file_name().unwrap().to_str().unwrap().to_owned();
         let new_name = "downsampled-5m-recovered.parquet";
@@ -2461,8 +2452,8 @@ mod tests {
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
 
-        let old_day_ms = (Utc::now() - Duration::days(12)).timestamp_millis();
-        let mid_day = (Utc::now() - Duration::days(9)).date_naive();
+        let old_day_ms = now_unix_ms() - 12 * MILLIS_PER_DAY;
+        let mid_day = today_utc().checked_sub_days(9).unwrap();
         olap.write_metrics(&[MetricPoint {
             timestamp_ms: old_day_ms,
             name: "old.metric".into(),
@@ -2478,7 +2469,7 @@ mod tests {
         let bad_part = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", mid_day.format("%Y-%m-%d")));
+            .join(format!("dt={}", mid_day.format_ymd()));
         fs::create_dir_all(&bad_part).unwrap();
         fs::write(bad_part.join("part-corrupt.parquet"), b"corrupt-bytes").unwrap();
 
@@ -2507,12 +2498,8 @@ mod tests {
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
 
-        let old_day = (Utc::now() - Duration::days(10)).date_naive();
-        let old_bucket_ms = old_day
-            .and_hms_opt(12, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+        let old_day = today_utc().checked_sub_days(10).unwrap();
+        let old_bucket_ms = old_day.and_hms_utc_ms(12, 0, 0).unwrap();
 
         // 1. Non-Spindle metrics must retain distinct `"sequence"` labels across >7d downsampling.
         olap.write_metrics(&[
@@ -2566,7 +2553,7 @@ mod tests {
         let part_dir = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", old_day.format("%Y-%m-%d")));
+            .join(format!("dt={}", old_day.format_ymd()));
         let first_ds = &files1[0];
         let first_name = first_ds.file_name().unwrap().to_str().unwrap().to_owned();
         let legacy_path = part_dir.join("downsampled-5m-legacy.parquet");
@@ -2651,12 +2638,12 @@ mod tests {
 
         // Populate > compaction_file_threshold downsampled-5m-* files with sidecars on a
         // recent day (< downsample_after_days); generic compaction must never erase them.
-        let recent_day_ms = (Utc::now() - Duration::days(2)).timestamp_millis();
+        let recent_day_ms = now_unix_ms() - 2 * MILLIS_PER_DAY;
         let recent_day = crate::olap::day_from_ms(recent_day_ms);
         let part_dir = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", recent_day.format("%Y-%m-%d")));
+            .join(format!("dt={}", recent_day.format_ymd()));
         fs::create_dir_all(&part_dir).unwrap();
 
         for i in 0..4_u32 {
@@ -2727,7 +2714,7 @@ mod tests {
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
 
-        let today_ms = Utc::now().timestamp_millis();
+        let today_ms = now_unix_ms();
         olap.write_metrics(&[MetricPoint {
             timestamp_ms: today_ms,
             name: "keep.quota".into(),
@@ -2816,11 +2803,11 @@ mod tests {
         let pending_dir = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", pending_day.format("%Y-%m-%d")));
+            .join(format!("dt={}", pending_day.format_ymd()));
         let old_dir = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", old_day.format("%Y-%m-%d")));
+            .join(format!("dt={}", old_day.format_ymd()));
         assert!(
             !old_dir.exists(),
             "unprotected older partition must be evicted"
@@ -2922,7 +2909,7 @@ mod tests {
         let sym_part = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", old_day.format("%Y-%m-%d")));
+            .join(format!("dt={}", old_day.format_ymd()));
         fs::remove_dir_all(&sym_part).unwrap();
         symlink(outside.path(), &sym_part).unwrap();
 
@@ -2960,7 +2947,7 @@ mod tests {
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
 
-        let old_ms = (Utc::now() - Duration::days(10)).timestamp_millis();
+        let old_ms = now_unix_ms() - 10 * MILLIS_PER_DAY;
         let old_day = crate::olap::day_from_ms(old_ms);
         let raw_path = olap
             .write_metrics(&[MetricPoint {
@@ -3139,8 +3126,8 @@ mod tests {
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
 
-        let old_ms = (Utc::now() - Duration::days(12)).timestamp_millis();
-        let recent_ms = Utc::now().timestamp_millis();
+        let old_ms = now_unix_ms() - 12 * MILLIS_PER_DAY;
+        let recent_ms = now_unix_ms();
 
         let mk_log = |ts: i64, body: &str| fabric_core::LogRecord {
             timestamp_ms: ts,
@@ -3261,9 +3248,7 @@ mod tests {
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
 
-        let old_ms = fabric_core::align_rollup_bucket_ms(
-            (Utc::now() - Duration::days(10)).timestamp_millis(),
-        );
+        let old_ms = fabric_core::align_rollup_bucket_ms(now_unix_ms() - 10 * MILLIS_PER_DAY);
         let old_day = crate::olap::day_from_ms(old_ms);
         for idx in 1..=40_u32 {
             olap.write_metrics(&[MetricPoint {
@@ -3283,7 +3268,7 @@ mod tests {
         let part_dir = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", old_day.format("%Y-%m-%d")));
+            .join(format!("dt={}", old_day.format_ymd()));
         // Verify each bounded step folds strictly within MAX_DOWNSAMPLE_OPEN_FDS (40 -> 25 -> 11 -> 1).
         {
             let maint = acquire_maintenance_lock(catalog.layout()).unwrap();
@@ -3364,9 +3349,7 @@ mod tests {
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
 
-        let old_ms = fabric_core::align_rollup_bucket_ms(
-            (Utc::now() - Duration::days(10)).timestamp_millis(),
-        );
+        let old_ms = fabric_core::align_rollup_bucket_ms(now_unix_ms() - 10 * MILLIS_PER_DAY);
         let old_day = crate::olap::day_from_ms(old_ms);
         let empty_batch = metrics_to_record_batch(&[]).unwrap();
         for idx in 0..18_u32 {
@@ -3410,7 +3393,7 @@ mod tests {
         let part_dir = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", old_day.format("%Y-%m-%d")));
+            .join(format!("dt={}", old_day.format_ymd()));
         let remaining = list_partition_parquet_files(&part_dir).unwrap();
         assert_eq!(remaining.len(), 1);
         assert!(has_rollup_sidecar(&part_dir, &remaining[0]));
@@ -3434,14 +3417,12 @@ mod tests {
         let dir = non_tmp_dir();
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
-        let old_ms = fabric_core::align_rollup_bucket_ms(
-            (Utc::now() - Duration::days(10)).timestamp_millis(),
-        );
+        let old_ms = fabric_core::align_rollup_bucket_ms(now_unix_ms() - 10 * MILLIS_PER_DAY);
         let old_day = crate::olap::day_from_ms(old_ms);
         let old_part = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", old_day.format("%Y-%m-%d")));
+            .join(format!("dt={}", old_day.format_ymd()));
         fs::create_dir_all(&old_part).unwrap();
         let bad_pq = old_part.join("part-bad-downsample.parquet");
         let diff_footer = [
@@ -3473,7 +3454,7 @@ mod tests {
         let dir2 = non_tmp_dir();
         let catalog2 = crate::CatalogStore::open(dir2.path()).unwrap();
         let olap2 = OlapParquetStore::new(catalog2.layout().clone());
-        let day_ms = Utc::now().timestamp_millis();
+        let day_ms = now_unix_ms();
         let day = crate::olap::day_from_ms(day_ms);
         let mk_pts = |start: i64, n: i64, blob_len: usize| -> Vec<MetricPoint> {
             (0..n)

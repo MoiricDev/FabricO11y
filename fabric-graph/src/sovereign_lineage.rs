@@ -196,6 +196,9 @@ fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut Soverei
         || a.contains_key("verification.status")
         || a.contains_key("nomos.gate")
         || a.contains_key("nomos.slice")
+        || a.contains_key("silicon.phase")
+        || a.keys()
+            .any(|k| k.starts_with("energy.") || k.starts_with("hardware."))
     {
         chain.nomos.observation_count += 1;
         if let Some(h) = &obs.host {
@@ -226,9 +229,40 @@ fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut Soverei
             "accelerator.clock_mhz",
             &mut chain.nomos.accelerator_clock_mhz,
         );
+        attr_str(a, "silicon.phase", &mut chain.nomos.silicon_phase);
+        attr_f64(
+            a,
+            "energy.joules_per_token",
+            &mut chain.nomos.energy_joules_per_token,
+        );
+        attr_f64(
+            a,
+            "energy.joules_per_warrant",
+            &mut chain.nomos.energy_joules_per_warrant,
+        );
+        attr_str(a, "hardware.component", &mut chain.nomos.hardware_component);
+        attr_str(a, "hardware.symptom", &mut chain.nomos.hardware_symptom);
+        attr_str(
+            a,
+            "hardware.smid_or_core",
+            &mut chain.nomos.hardware_smid_or_core,
+        );
+        attr_str(
+            a,
+            "hardware.accommodation",
+            &mut chain.nomos.hardware_accommodation,
+        );
+        attr_num(
+            a,
+            "hardware.quarantined_pages",
+            &mut chain.nomos.hardware_quarantined_pages,
+        );
     }
 
-    if a.keys().any(|k| k.starts_with("acumen.")) || a.contains_key("execution.duration_ms") {
+    if a.keys()
+        .any(|k| k.starts_with("acumen.") || k.starts_with("mesh."))
+        || a.contains_key("execution.duration_ms")
+    {
         chain.acumen.observation_count += 1;
         attr_num(a, "acumen.t0_hits", &mut chain.acumen.t0_hits);
         attr_num(a, "acumen.t1_hits", &mut chain.acumen.t1_hits);
@@ -250,6 +284,37 @@ fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut Soverei
             a,
             "execution.duration_ms",
             &mut chain.acumen.step_latency_ms,
+        );
+        attr_num(
+            a,
+            "acumen.l2_persist_bytes",
+            &mut chain.acumen.l2_persist_bytes,
+        );
+        attr_num(
+            a,
+            "acumen.elastic_t0_fastpath_ratio_ppm",
+            &mut chain.acumen.elastic_t0_fastpath_ratio_ppm,
+        );
+        attr_f64(
+            a,
+            "acumen.spec_accept_len",
+            &mut chain.acumen.spec_accept_len,
+        );
+        attr_num(
+            a,
+            "acumen.quest_kv_ratio_ppm",
+            &mut chain.acumen.quest_kv_ratio_ppm,
+        );
+        attr_f64(a, "mesh.rtt_us", &mut chain.acumen.mesh_rtt_us);
+        attr_str(
+            a,
+            "mesh.toploc_verdict",
+            &mut chain.acumen.mesh_toploc_verdict,
+        );
+        attr_num(
+            a,
+            "mesh.fallback_t2_count",
+            &mut chain.acumen.mesh_fallback_t2_count,
         );
     }
 

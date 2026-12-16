@@ -1,4 +1,3 @@
-use chrono::Utc;
 use fabric_core::conventions::{
     ACCELERATOR_CLOCK_MHZ, ACUMEN_D8_HASH, ACUMEN_LORA_SHA256, ACUMEN_ROUTER_DISPERSION_PPM,
     ACUMEN_T0_HITS, ACUMEN_T1_HITS, ACUMEN_T2_HITS, ACUMEN_TOP32_ENTROPY_UNATS,
@@ -29,7 +28,9 @@ fn non_tmp_scratch(name: &str) -> ScratchDir {
     let dir = root.join(format!(
         "fabric-cli-{name}-{}-{}",
         std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
     ));
     std::fs::create_dir_all(&dir).unwrap();
     ScratchDir(dir)
@@ -38,7 +39,7 @@ fn non_tmp_scratch(name: &str) -> ScratchDir {
 fn seed_sovereign_store(data_dir: &Path) {
     let catalog = CatalogStore::open(data_dir).unwrap();
     let olap = OlapParquetStore::new(catalog.layout().clone());
-    let now = Utc::now().timestamp_millis();
+    let now = fabric_store::now_unix_ms();
 
     let mut logs = Vec::new();
     let mut traces = Vec::new();
@@ -234,4 +235,117 @@ fn sovereign_cli_query_logs_sovereign_and_drift_json_and_table() {
     let drift_table_str = String::from_utf8_lossy(&drift_table_out.stdout);
     assert!(!drift_table_str.trim().is_empty());
     assert!(drift_table_str.contains("corr-sov-1"));
+}
+
+#[test]
+fn wave9_doctor_and_drift_surface_hardware_faults_and_toploc_failures() {
+    use fabric_core::conventions::{
+        ENERGY_JOULES_PER_TOKEN, HARDWARE_ACCOMMODATION, HARDWARE_COMPONENT,
+        HARDWARE_QUARANTINED_PAGES, HARDWARE_SMID_OR_CORE, HARDWARE_SYMPTOM,
+        MESH_FALLBACK_T2_COUNT, MESH_RTT_US, MESH_TOPLOC_VERDICT, SILICON_PHASE,
+    };
+
+    let scratch = non_tmp_scratch("wave9-health");
+    let data_dir = scratch.0.join("data");
+    let tmp_dir = scratch.0.join("tmp");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let catalog = CatalogStore::open(&data_dir).unwrap();
+    let olap = OlapParquetStore::new(catalog.layout().clone());
+    let now = fabric_store::now_unix_ms();
+
+    olap.write_logs(&[LogRecord {
+        timestamp_ms: now - 1_000,
+        level: "warn".into(),
+        source: "acumen-health".into(),
+        unit: "acumen.service".into(),
+        message: "non-ECC page retired and TOPLOC mismatch".into(),
+        attributes_json: serde_json::json!({
+            "correlation_id": "corr-w9-cli",
+            SILICON_PHASE: "hybrid_moe",
+            ENERGY_JOULES_PER_TOKEN: 0.55,
+            MESH_RTT_US: 890.0,
+            MESH_TOPLOC_VERDICT: "corrupt",
+            MESH_FALLBACK_T2_COUNT: 3,
+            HARDWARE_COMPONENT: "vram_page",
+            HARDWARE_SYMPTOM: "vram_crc_error",
+            HARDWARE_SMID_OR_CORE: "sm:7",
+            HARDWARE_ACCOMMODATION: "page_retire_reload",
+            HARDWARE_QUARANTINED_PAGES: 4,
+        })
+        .to_string(),
+    }])
+    .unwrap();
+
+    // 1. fabric doctor --json flags silicon_hardware_health failure.
+    let doc_out = run_fabric(&data_dir, &tmp_dir, &["doctor", "--json"]);
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_json["data"]["healthy"], false);
+    let checks = doc_json["data"]["checks"].as_array().unwrap();
+    let hw_check = checks
+        .iter()
+        .find(|c| c["name"] == "silicon_hardware_health")
+        .expect("silicon_hardware_health check must be present");
+    assert_eq!(hw_check["passed"], false);
+    let actual = hw_check["actual"].as_str().unwrap();
+    assert!(actual.contains("vram_page:vram_crc_error@sm:7"), "{actual}");
+    assert!(actual.contains("quarantined_pages=4"), "{actual}");
+    assert!(actual.contains("toploc_failures=1"), "{actual}");
+
+    // 2. fabric drift --sovereign --json surfaces hardware + TOPLOC findings.
+    let drift_out = run_fabric(
+        &data_dir,
+        &tmp_dir,
+        &[
+            "drift",
+            "--sovereign",
+            "--correlation-id",
+            "corr-w9-cli",
+            "--json",
+        ],
+    );
+    let drift_json: serde_json::Value = serde_json::from_slice(&drift_out.stdout).unwrap();
+    assert_eq!(
+        drift_json["data"]["silicon_health"]["max_quarantined_pages"],
+        4
+    );
+    assert_eq!(
+        drift_json["data"]["silicon_health"]["mesh_toploc_failures"],
+        1
+    );
+    let findings = drift_json["data"]["findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["target"] == "hardware:vram_page:vram_crc_error@sm:7")
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["target"] == "hardware:quarantined_pages" && f["severity"] == "critical")
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["target"] == "mesh:toploc_verdict" && f["severity"] == "critical")
+    );
+
+    // 3. fabric drift --sovereign --table renders SILICON & HARDWARE HEALTH.
+    let table_out = run_fabric(
+        &data_dir,
+        &tmp_dir,
+        &[
+            "drift",
+            "--sovereign",
+            "--correlation-id",
+            "corr-w9-cli",
+            "--table",
+        ],
+    );
+    let table_str = String::from_utf8_lossy(&table_out.stdout);
+    assert!(
+        table_str.contains("SILICON & HARDWARE HEALTH"),
+        "{table_str}"
+    );
 }

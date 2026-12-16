@@ -8,7 +8,7 @@ use crate::parquet_guard::{
 use arrow::array::StringArray;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use chrono::{DateTime, NaiveDate, Utc};
+use fabric_core::CivilDate;
 use fabric_core::arrow_schemas::{
     fs_events_to_record_batch, graph_edges_to_record_batch, logs_to_record_batch,
     metrics_to_record_batch, traces_to_record_batch,
@@ -813,12 +813,12 @@ pub(crate) fn open_olap_domain_dir_nofollow(
 pub(crate) fn open_olap_partition_dir_nofollow(
     layout: &StorageLayout,
     domain: &str,
-    day: NaiveDate,
+    day: CivilDate,
 ) -> Result<Option<File>, String> {
     let Some(domain_fd) = open_olap_domain_dir_nofollow(layout, domain)? else {
         return Ok(None);
     };
-    let part_name = format!("dt={}", day.format("%Y-%m-%d"));
+    let part_name = format!("dt={}", day.format_ymd());
     open_child_dir_nofollow(&domain_fd, &part_name, "partition dir")
 }
 
@@ -1799,7 +1799,7 @@ pub(crate) fn acquire_maintenance_lock(
 /// A read-only maintenance snapshot. The shared lock is not a mutation token.
 pub(crate) struct RetentionSnapshot {
     _lock: File,
-    pub(crate) pending: BTreeSet<(String, NaiveDate)>,
+    pub(crate) pending: BTreeSet<(String, CivilDate)>,
 }
 
 pub(crate) fn read_retention_snapshot(layout: &StorageLayout) -> Result<RetentionSnapshot, String> {
@@ -1831,7 +1831,7 @@ pub(crate) fn retention_publication_pending(
     layout: &StorageLayout,
     _maintenance: &MaintenanceLockGuard,
     domain: &str,
-    day: NaiveDate,
+    day: CivilDate,
 ) -> Result<bool, String> {
     let data_fd = open_anchor_data_dir(layout)?;
     let state_fd = open_child_dir_nofollow(&data_fd, "state", "state dir")?
@@ -1840,7 +1840,7 @@ pub(crate) fn retention_publication_pending(
     Ok(pending.contains_key(&(domain.to_owned(), day)))
 }
 
-type UncommittedRefMap = BTreeMap<(String, NaiveDate), BTreeSet<PersistedUncommittedFile>>;
+type UncommittedRefMap = BTreeMap<(String, CivilDate), BTreeSet<PersistedUncommittedFile>>;
 
 fn open_state_dir_fd_for_write(layout: &StorageLayout) -> Result<(PathBuf, File), String> {
     let state_dir = ensure_durable_layout_subdir(layout, &layout.state_dir())?;
@@ -1869,8 +1869,13 @@ fn read_uncommitted_refs_on_fd(
     let mut out: UncommittedRefMap = BTreeMap::new();
     for entry in entries {
         let domain = validate_olap_domain(&entry.domain)?.to_owned();
-        let day = NaiveDate::parse_from_str(&entry.day, "%Y-%m-%d")
-            .map_err(|e| format!("invalid partition day in {}: {e}", display_path.display()))?;
+        let day = CivilDate::parse_ymd(&entry.day).ok_or_else(|| {
+            format!(
+                "invalid partition day in {}: {}",
+                display_path.display(),
+                entry.day
+            )
+        })?;
         let set = out.entry((domain, day)).or_default();
         for file in entry.files {
             validate_parquet_filename(&file.name, "uncommitted parquet")?;
@@ -1897,7 +1902,7 @@ fn write_uncommitted_refs_on_fd(state_fd: &File, refs: &UncommittedRefMap) -> Re
         .iter()
         .map(|((domain, day), files)| PersistedPartitionRef {
             domain: domain.clone(),
-            day: day.format("%Y-%m-%d").to_string(),
+            day: day.to_string(),
             files: files.iter().cloned().collect(),
         })
         .collect();
@@ -1939,7 +1944,7 @@ fn merge_uncommitted_plan_unlocked(
 /// under the maintenance lock while preserving any tracked uncommitted Parquet filenames.
 pub fn merge_uncommitted_partitions(
     layout: &StorageLayout,
-    partitions: &BTreeSet<(&str, NaiveDate)>,
+    partitions: &BTreeSet<(&str, CivilDate)>,
 ) -> Result<(), String> {
     if partitions.is_empty() {
         return Ok(());
@@ -1963,7 +1968,7 @@ pub fn merge_uncommitted_partitions(
 pub fn clear_committed_uncommitted(
     layout: &StorageLayout,
     committed_watermark: Option<u64>,
-    keep_partitions: &BTreeSet<(&str, NaiveDate)>,
+    keep_partitions: &BTreeSet<(&str, CivilDate)>,
 ) -> Result<(), String> {
     for &(domain, _) in keep_partitions {
         validate_olap_domain(domain)?;
@@ -1991,7 +1996,7 @@ pub fn clear_committed_uncommitted(
 /// under the maintenance lock.
 pub fn save_uncommitted_partitions(
     layout: &StorageLayout,
-    partitions: &BTreeSet<(&str, NaiveDate)>,
+    partitions: &BTreeSet<(&str, CivilDate)>,
 ) -> Result<(), String> {
     if partitions.is_empty() {
         clear_committed_uncommitted(layout, None, partitions)
@@ -2033,7 +2038,7 @@ fn reclaim_stale_uncommitted_unlocked(
                 Err(e) if e.starts_with("non-directory ") => continue,
                 Err(e) => return Err(e),
             };
-            let part_name = format!("dt={}", day.format("%Y-%m-%d"));
+            let part_name = format!("dt={}", day.format_ymd());
             let part_fd = match open_child_dir_nofollow(&domain_fd, &part_name, "partition dir") {
                 Ok(Some(fd)) => fd,
                 Ok(None) => continue,
@@ -2075,7 +2080,7 @@ fn reclaim_stale_uncommitted_unlocked(
 pub(crate) fn load_live_writer_uncommitted_partitions_unlocked(
     layout: &StorageLayout,
     maint: &MaintenanceLockGuard,
-) -> Result<BTreeSet<(String, NaiveDate)>, String> {
+) -> Result<BTreeSet<(String, CivilDate)>, String> {
     let Some(data_fd) = open_anchor_data_dir_if_exists(layout)? else {
         return Ok(BTreeSet::new());
     };
@@ -2856,7 +2861,7 @@ struct PublishedBatchState {
 #[derive(Debug, Clone)]
 struct PlannedPartitionWrite {
     domain: &'static str,
-    day: NaiveDate,
+    day: CivilDate,
     final_name: String,
     batch: RecordBatch,
     published: Option<PublishedBatchState>,
@@ -3018,9 +3023,9 @@ impl Drop for StagedParquetFile {
 #[derive(Debug, Default, Clone)]
 pub struct OlapFlushPlan {
     pending: VecDeque<PlannedPartitionWrite>,
-    uncommitted: BTreeSet<(&'static str, NaiveDate)>,
+    uncommitted: BTreeSet<(&'static str, CivilDate)>,
     spindle_watermark: Option<u64>,
-    planned_files: Vec<(&'static str, NaiveDate, String)>,
+    planned_files: Vec<(&'static str, CivilDate, String)>,
     uncommitted_lock: Option<Arc<File>>,
 }
 
@@ -3053,13 +3058,13 @@ impl OlapFlushPlan {
 
     /// Returns the set of `(domain, day)` partitions still pending in this plan.
     #[must_use]
-    pub fn pending_partitions(&self) -> BTreeSet<(&'static str, NaiveDate)> {
+    pub fn pending_partitions(&self) -> BTreeSet<(&'static str, CivilDate)> {
         self.pending.iter().map(|p| (p.domain, p.day)).collect()
     }
 
     /// Returns all `(domain, day)` partitions touched by this flush batch until its watermark commits.
     #[must_use]
-    pub fn uncommitted_partitions(&self) -> &BTreeSet<(&'static str, NaiveDate)> {
+    pub fn uncommitted_partitions(&self) -> &BTreeSet<(&'static str, CivilDate)> {
         &self.uncommitted
     }
 }
@@ -3080,7 +3085,7 @@ fn group_batches_by_day<T: Clone, F, B>(
     rows: &[T],
     timestamp_fn: F,
     to_batch: B,
-) -> Result<Vec<(NaiveDate, RecordBatch)>, String>
+) -> Result<Vec<(CivilDate, RecordBatch)>, String>
 where
     F: Fn(&T) -> i64,
     B: Fn(&[T]) -> Result<RecordBatch, String>,
@@ -3088,7 +3093,7 @@ where
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let mut by_day: std::collections::BTreeMap<NaiveDate, Vec<T>> =
+    let mut by_day: std::collections::BTreeMap<CivilDate, Vec<T>> =
         std::collections::BTreeMap::new();
     for row in rows {
         by_day
@@ -3690,7 +3695,7 @@ impl OlapParquetStore {
         let part_dir = self
             .layout
             .olap_domain_dir(item.domain)
-            .join(format!("dt={}", item.day.format("%Y-%m-%d")));
+            .join(format!("dt={}", item.day.format_ymd()));
         ensure_durable_layout_subdir(&self.layout, &part_dir)?;
         let part_fd_before = open_olap_partition_dir_nofollow(&self.layout, item.domain, item.day)?
             .ok_or_else(|| format!("missing partition dir {}", part_dir.display()))?;
@@ -3864,7 +3869,7 @@ impl OlapParquetStore {
     pub fn write_batch_to_partition(
         &self,
         domain: &str,
-        day: NaiveDate,
+        day: CivilDate,
         batch: &RecordBatch,
     ) -> Result<PathBuf, String> {
         let domain = validate_olap_domain(domain)?;
@@ -3883,7 +3888,7 @@ impl OlapParquetStore {
     pub fn compact_parquet_files(
         &self,
         domain: &str,
-        day: NaiveDate,
+        day: CivilDate,
         inputs: &[PathBuf],
     ) -> Result<Option<PathBuf>, String> {
         let domain = validate_olap_domain(domain)?;
@@ -4054,7 +4059,7 @@ impl OlapParquetStore {
     pub(crate) fn compact_parquet_files_unlocked(
         &self,
         domain: &str,
-        day: NaiveDate,
+        day: CivilDate,
         inputs: &[PathBuf],
         maint: &MaintenanceLockGuard,
     ) -> Result<Option<PathBuf>, String> {
@@ -4070,7 +4075,7 @@ impl OlapParquetStore {
     pub(crate) fn compact_parquet_files_unlocked_with_max_rows(
         &self,
         domain: &str,
-        day: NaiveDate,
+        day: CivilDate,
         inputs: &[PathBuf],
         max_file_rows: usize,
         maint: &MaintenanceLockGuard,
@@ -4091,7 +4096,7 @@ impl OlapParquetStore {
     pub(crate) fn compact_parquet_files_unlocked_with_limits(
         &self,
         domain: &str,
-        day: NaiveDate,
+        day: CivilDate,
         inputs: &[PathBuf],
         max_file_rows: usize,
         max_sealed_bytes: u64,
@@ -4118,7 +4123,7 @@ impl OlapParquetStore {
     pub(crate) fn compact_parquet_files_classified(
         &self,
         domain: &str,
-        day: NaiveDate,
+        day: CivilDate,
         inputs: &[PathBuf],
         max_file_rows: usize,
         max_sealed_bytes: u64,
@@ -4134,7 +4139,7 @@ impl OlapParquetStore {
         let part_dir = self
             .layout
             .olap_domain_dir(domain)
-            .join(format!("dt={}", day.format("%Y-%m-%d")));
+            .join(format!("dt={}", day.format_ymd()));
         let mut seen_names = BTreeSet::new();
         for input in inputs {
             let Some(name) = input.file_name().and_then(|s| s.to_str()) else {
@@ -4255,7 +4260,7 @@ impl OlapParquetStore {
     pub(crate) fn write_batches_to_partition<I>(
         &self,
         domain: &str,
-        day: NaiveDate,
+        day: CivilDate,
         final_file_name: Option<&str>,
         batches: I,
         write_if_empty: bool,
@@ -4290,7 +4295,7 @@ impl OlapParquetStore {
     pub(crate) fn replace_batches_in_pinned_partition<I>(
         &self,
         domain: &str,
-        day: NaiveDate,
+        day: CivilDate,
         part_fd: &Arc<File>,
         validated_inputs: &[PinnedParquetFile],
         final_file_name: Option<&str>,
@@ -4306,7 +4311,7 @@ impl OlapParquetStore {
         let pre_part_dir = self
             .layout
             .olap_domain_dir(domain)
-            .join(format!("dt={}", day.format("%Y-%m-%d")));
+            .join(format!("dt={}", day.format_ymd()));
         reconcile_partition_intent_on_fd(part_fd, &pre_part_dir, maint)?;
         self.replace_batches_in_partition_with_validated(
             domain,
@@ -4324,7 +4329,7 @@ impl OlapParquetStore {
     fn replace_batches_in_partition_with_validated<I>(
         &self,
         domain: &str,
-        day: NaiveDate,
+        day: CivilDate,
         pre_part_fd: Option<&Arc<File>>,
         validated_inputs: &[PinnedParquetFile],
         final_file_name: Option<&str>,
@@ -4356,7 +4361,7 @@ impl OlapParquetStore {
     fn replace_batches_in_partition_with_validated_capped<I>(
         &self,
         domain: &str,
-        day: NaiveDate,
+        day: CivilDate,
         pre_part_fd: Option<&Arc<File>>,
         validated_inputs: &[PinnedParquetFile],
         final_file_name: Option<&str>,
@@ -4569,7 +4574,7 @@ impl OlapParquetStore {
     fn write_batches_to_staging<I>(
         &self,
         domain: &str,
-        day: NaiveDate,
+        day: CivilDate,
         final_file_name: Option<&str>,
         batches: I,
         write_if_empty: bool,
@@ -4619,7 +4624,7 @@ impl OlapParquetStore {
     fn write_batches_to_staging_bounded<I>(
         &self,
         domain: &str,
-        day: NaiveDate,
+        day: CivilDate,
         final_file_name: Option<&str>,
         batches: I,
         write_if_empty: bool,
@@ -4650,7 +4655,7 @@ impl OlapParquetStore {
     fn write_batches_to_staging_with_allocator<I, F>(
         &self,
         domain: &str,
-        day: NaiveDate,
+        day: CivilDate,
         final_file_name: Option<&str>,
         batches: I,
         write_if_empty: bool,
@@ -4680,7 +4685,7 @@ impl OlapParquetStore {
         let part_dir = self
             .layout
             .olap_domain_dir(domain)
-            .join(format!("dt={}", day.format("%Y-%m-%d")));
+            .join(format!("dt={}", day.format_ymd()));
         ensure_durable_layout_subdir(&self.layout, &part_dir)?;
         let staging_dir = ensure_durable_layout_subdir(&self.layout, &self.layout.staging_dir())?;
         let data_fd = open_anchor_data_dir(&self.layout)?;
@@ -4927,7 +4932,7 @@ impl OlapParquetStore {
     pub fn snapshot_pinned_parquet_files_for_day(
         &self,
         domain: &str,
-        day: NaiveDate,
+        day: CivilDate,
         max_files: usize,
         max_bytes: usize,
     ) -> Result<Vec<PinnedParquetFile>, String> {
@@ -4937,8 +4942,8 @@ impl OlapParquetStore {
     fn snapshot_selected_parquet_files(
         &self,
         domain: &str,
-        min_day: Option<NaiveDate>,
-        exact_day: Option<NaiveDate>,
+        min_day: Option<CivilDate>,
+        exact_day: Option<CivilDate>,
         max_files: usize,
         max_bytes: usize,
     ) -> Result<Vec<PinnedParquetFile>, String> {
@@ -5007,7 +5012,7 @@ impl OlapParquetStore {
             Ok(())
         };
         if let Some(day) = exact_day {
-            append_partition(&format!("dt={}", day.format("%Y-%m-%d")))?;
+            append_partition(&format!("dt={}", day.format_ymd()))?;
         } else {
             for entry in fs::read_dir(proc_fd_dir_path(&domain_fd)).map_err(|e| e.to_string())? {
                 let name = entry.map_err(|e| e.to_string())?.file_name();
@@ -5015,7 +5020,7 @@ impl OlapParquetStore {
                 let Some(date) = name.strip_prefix("dt=") else {
                     continue;
                 };
-                let Ok(day) = NaiveDate::parse_from_str(date, "%Y-%m-%d") else {
+                let Some(day) = CivilDate::parse_ymd(date) else {
                     continue;
                 };
                 if min_day.is_none_or(|cutoff| day >= cutoff) {
@@ -5653,12 +5658,24 @@ impl Iterator for StreamingParquetBatches {
     }
 }
 
+/// Returns current Unix wall-clock timestamp in milliseconds.
+#[must_use]
+pub fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Returns today's UTC calendar date.
+#[must_use]
+pub fn today_utc() -> CivilDate {
+    CivilDate::from_timestamp_ms_opt(now_unix_ms()).unwrap_or(CivilDate::UNIX_EPOCH)
+}
+
 /// Converts Unix milliseconds into UTC calendar date.
 #[must_use]
-pub fn day_from_ms(ms: i64) -> NaiveDate {
-    DateTime::<Utc>::from_timestamp_millis(ms)
-        .unwrap_or_else(Utc::now)
-        .date_naive()
+pub fn day_from_ms(ms: i64) -> CivilDate {
+    CivilDate::from_timestamp_ms_opt(ms).unwrap_or_else(today_utc)
 }
 
 fn scan_dir_disk_bytes_level(
@@ -5729,7 +5746,7 @@ mod tests {
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let store = OlapParquetStore::new(catalog.layout().clone());
         let row = LogRecord {
-            timestamp_ms: Utc::now().timestamp_millis(),
+            timestamp_ms: now_unix_ms(),
             level: "info".into(),
             source: "receipt".into(),
             unit: "test".into(),
@@ -5835,12 +5852,8 @@ mod tests {
         let catalog = crate::CatalogStore::open(dir.path()).unwrap();
         let olap = OlapParquetStore::new(catalog.layout().clone());
 
-        let day = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
-        let ts = day
-            .and_hms_opt(12, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+        let day = CivilDate::from_ymd_opt(2026, 11, 15).unwrap();
+        let ts = day.and_hms_utc_ms(12, 0, 0).unwrap();
         let part_dir = catalog
             .layout()
             .olap_domain_dir("metrics")
@@ -6026,7 +6039,7 @@ mod tests {
             let day1_path = olap
                 .layout()
                 .olap_domain_dir(first_item.domain)
-                .join(format!("dt={}", first_item.day.format("%Y-%m-%d")))
+                .join(format!("dt={}", first_item.day.format_ymd()))
                 .join(&first_item.final_name);
             let sync_err = olap
                 .write_planned_partition_with_staging_sync(first_item, &maint, |_| {
@@ -6180,7 +6193,7 @@ mod tests {
         let part_dir = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", day.format("%Y-%m-%d")));
+            .join(format!("dt={}", day.format_ymd()));
         let stale_intent = ReplaceIntent {
             replacement: c_path.file_name().unwrap().to_string_lossy().into_owned(),
             replacement_id: None,
@@ -6279,7 +6292,7 @@ mod tests {
         let part_dir = catalog
             .layout()
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", day.format("%Y-%m-%d")));
+            .join(format!("dt={}", day.format_ymd()));
 
         let victim = outside.path().join("victim.parquet");
         fs::write(&victim, b"do-not-delete").unwrap();
@@ -6752,7 +6765,7 @@ mod tests {
         let fake_rep = olap.write_metrics(&[mk_pt("rep")]).unwrap().pop().unwrap();
         let part_dir = layout
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", day.format("%Y-%m-%d")));
+            .join(format!("dt={}", day.format_ymd()));
         let input1_meta = fs::symlink_metadata(&input1).unwrap();
         let input2_meta = fs::symlink_metadata(&input2).unwrap();
         let fake_meta = fs::symlink_metadata(&fake_rep).unwrap();
@@ -7228,7 +7241,7 @@ mod tests {
             .expect("rep staged");
         let part_dir = layout
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", day.format("%Y-%m-%d")));
+            .join(format!("dt={}", day.format_ymd()));
         let part_fd = open_olap_partition_dir_nofollow(&layout, "metrics", day)
             .unwrap()
             .unwrap();
@@ -7357,7 +7370,7 @@ mod tests {
         fs::remove_file(&day2_dir).unwrap();
         olap.execute_flush_plan(&mut plan).unwrap();
         assert!(plan.uncommitted_lock.is_none());
-        let day1_dir_name = format!("dt={}", day1.format("%Y-%m-%d"));
+        let day1_dir_name = format!("dt={}", day1.format_ymd());
         let day1_files: Vec<PathBuf> = olap
             .list_parquet_files("metrics", None)
             .unwrap()
@@ -7531,7 +7544,7 @@ mod tests {
         let p1_sha = sha256_regular_file(&File::open(&p1).unwrap()).unwrap().1;
         let part_dir = layout
             .olap_domain_dir("metrics")
-            .join(format!("dt={}", day.format("%Y-%m-%d")));
+            .join(format!("dt={}", day.format_ymd()));
 
         // 1. Poisoned intent persists and fails closed across reconcile & snapshot even when
         //    replacement is absent and input exists intact.

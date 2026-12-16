@@ -26,6 +26,22 @@ pub struct NomosStage {
     pub accelerator_clock_mhz: Option<f64>,
     pub verification_gate: Option<String>,
     pub verification_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silicon_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_joules_per_token: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_joules_per_warrant: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_component: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_symptom: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_smid_or_core: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_accommodation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_quarantined_pages: Option<u64>,
     pub observation_count: usize,
 }
 
@@ -41,6 +57,20 @@ pub struct AcumenStage {
     pub lora_sha256: Option<String>,
     pub d8_hash: Option<String>,
     pub step_latency_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_persist_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elastic_t0_fastpath_ratio_ppm: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_accept_len: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quest_kv_ratio_ppm: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_rtt_us: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_toploc_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_fallback_t2_count: Option<u64>,
     pub observation_count: usize,
 }
 

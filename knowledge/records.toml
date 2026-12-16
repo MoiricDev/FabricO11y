@@ -755,3 +755,14 @@ date = 2026-12-15
 added_by = "agent"
 human_ratified = false
 related = ["R-0001"]
+
+[[records]]
+id = "D-0413"
+source_path = "knowledge/decisions/D-0413-sans-io-columnar-debloat-and-wave9-conventions.md"
+title = "Sans-I/O Columnar Query Engine, DataFusion/Chrono Retirement, and Wave 9 Silicon Health Conventions"
+type = "decision"
+status = "proposed"
+date = 2026-12-15
+added_by = "agent"
+human_ratified = false
+related = ["D-0412", "R-0001"]

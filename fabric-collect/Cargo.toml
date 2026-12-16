@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 admission-kernel = { path = "../admission-kernel" }
-chrono.workspace = true
 fabric-core = { path = "../fabric-core" }
 fabric-graph = { path = "../fabric-graph" }
 fabric-store = { path = "../fabric-store" }

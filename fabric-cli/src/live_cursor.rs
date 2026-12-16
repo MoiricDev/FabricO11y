@@ -3,11 +3,11 @@ use fabric::query::{LiveCursorRequest, LivePage};
 use fabric_collect::{DaemonRequest, DaemonResponse, default_daemon_socket};
 use fabric_core::StorageLayout;
 use fabric_store::validate_non_tmp_path_on_disk;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 #[derive(Debug, clap::Args)]
 pub(super) struct Args {
@@ -31,11 +31,7 @@ pub(super) struct Args {
     max_bytes: usize,
 }
 
-pub(super) async fn run(
-    layout: &StorageLayout,
-    args: &Args,
-    format: OutputFormat,
-) -> Result<(), String> {
+pub(super) fn run(layout: &StorageLayout, args: &Args, format: OutputFormat) -> Result<(), String> {
     if format != OutputFormat::Json {
         return Err("live-metrics requires JSON output; pass --json".into());
     }
@@ -61,17 +57,17 @@ pub(super) async fn run(
         }
         None => default_daemon_socket(layout),
     };
-    let page = tokio::time::timeout(Duration::from_millis(750), exchange(&socket, &request))
-        .await
-        .map_err(|_| "daemon live cursor timed out".to_owned())??;
+    let page = exchange(&socket, &request)?;
     page.validate_for(&request).map_err(str::to_owned)?;
     emit_json("live-metrics", &page)
 }
 
-async fn exchange(socket: &Path, request: &LiveCursorRequest) -> Result<LivePage, String> {
-    let mut stream = UnixStream::connect(socket)
-        .await
-        .map_err(|e| format!("daemon socket connect: {}", e.kind()))?;
+fn exchange(socket: &Path, request: &LiveCursorRequest) -> Result<LivePage, String> {
+    let timeout = Duration::from_millis(750);
+    let mut stream =
+        UnixStream::connect(socket).map_err(|e| format!("daemon socket connect: {}", e.kind()))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
     let wire = DaemonRequest::LiveMetricsV1 {
         origin: request.origin.clone(),
         epoch: request.epoch.clone(),
@@ -81,16 +77,30 @@ async fn exchange(socket: &Path, request: &LiveCursorRequest) -> Result<LivePage
     };
     let mut encoded = serde_json::to_vec(&wire).map_err(|e| format!("daemon request: {e}"))?;
     encoded.push(b'\n');
-    stream
-        .write_all(&encoded)
-        .await
-        .map_err(|e| format!("daemon socket write: {}", e.kind()))?;
+    stream.write_all(&encoded).map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            "daemon live cursor timed out".to_owned()
+        } else {
+            format!("daemon socket write: {}", e.kind())
+        }
+    })?;
     let mut bytes = Vec::new();
     BufReader::new(stream)
         .take((request.max_bytes + 1) as u64)
         .read_until(b'\n', &mut bytes)
-        .await
-        .map_err(|e| format!("daemon socket read: {}", e.kind()))?;
+        .map_err(|e| {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                "daemon live cursor timed out".to_owned()
+            } else {
+                format!("daemon socket read: {}", e.kind())
+            }
+        })?;
     if bytes.len() > request.max_bytes || bytes.last() != Some(&b'\n') {
         return Err("invalid or oversized daemon cursor reply".into());
     }

@@ -233,8 +233,11 @@ fn hot_eviction_preserves_spindle_and_durable_projection() {
     let mut sdk = SdkConfig::local(spindle_sock.clone(), "pressure-fixture".into()).unwrap();
     sdk.delivery_timeout = Duration::from_secs(2);
     let client = Client::new(sdk).unwrap();
-    let now = chrono::Utc::now();
-    let timestamp = u64::try_from(now.timestamp_nanos_opt().unwrap()).unwrap();
+    let now_dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let timestamp = u64::try_from(now_dur.as_nanos()).unwrap();
+    let today = fabric_store::today_utc();
     let submit = |name: &str, id: u64| {
         assert!(matches!(
             client.try_record(
@@ -277,7 +280,7 @@ fn hot_eviction_preserves_spindle_and_durable_projection() {
     let socket = layout.state_dir().join("daemon.sock");
     let partition = layout
         .olap_domain_dir("metrics")
-        .join(format!("dt={}", now.format("%Y-%m-%d")));
+        .join(format!("dt={today}"));
     submit(BEFORE, 1);
     let first_raw = raw();
     assert_eq!(first_raw.len(), 1);

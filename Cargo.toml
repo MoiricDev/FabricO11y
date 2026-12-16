@@ -36,3 +36,10 @@ rusqlite = { version = "=0.41.1", features = ["bundled", "fallible_uint"] }
 
 [workspace.lints.cargo]
 unused_dependencies = "deny"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

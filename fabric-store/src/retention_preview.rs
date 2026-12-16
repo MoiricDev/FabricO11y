@@ -5,7 +5,7 @@ use crate::olap::{
     open_regular_file_in_dir_nofollow, proc_fd_dir_path, read_retention_snapshot,
     validate_olap_domain, validate_single_normal_filename,
 };
-use chrono::NaiveDate;
+use fabric_core::CivilDate;
 use fabric_core::StorageLayout;
 use fabric_core::retention::{self, Budget, Candidate, Decision, Fidelity};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,7 +38,7 @@ pub struct ExpectedFile<'a> {
 pub struct ExpectedPartition<'a> {
     pub id: u64,
     pub domain: &'a str,
-    pub day: NaiveDate,
+    pub day: CivilDate,
     pub priority: u16,
     pub files: &'a [ExpectedFile<'a>],
 }
@@ -316,7 +316,7 @@ mod tests {
         ExpectedPartition {
             id,
             domain: "logs",
-            day: NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap(),
+            day: CivilDate::parse_ymd(day).unwrap(),
             priority: 10,
             files,
         }

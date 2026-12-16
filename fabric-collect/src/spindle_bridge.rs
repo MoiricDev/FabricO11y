@@ -3,7 +3,6 @@
 //! bounded telemetry queues.
 
 use crate::channel::BoundedTelemetryQueue;
-use chrono::Utc;
 use fabric::observation::{
     Data, Level, MetricType, Outcome, StoredObservation, VERSION_V5, decode_versioned,
 };
@@ -11,6 +10,7 @@ use fabric::spindle::transport::{read_origin, read_raw_batch, read_raw_for_origi
 use fabric::spindle::wire::MAX_READ_PAGE;
 use fabric_core::{LogRecord, MetricPoint, SpindleProvenance, TraceSpanRecord};
 use fabric_store::CatalogStore;
+use fabric_store::now_unix_ms;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
@@ -601,7 +601,7 @@ where
             let envelope = match decode_versioned(&bytes) {
                 Ok(obs) => observation_to_telemetry(&obs, default_host),
                 Err(err) => IngestEnvelope::Log(LogRecord {
-                    timestamp_ms: Utc::now().timestamp_millis(),
+                    timestamp_ms: now_unix_ms(),
                     level: "error".to_owned(),
                     source: "spindle-bridge".to_owned(),
                     unit: "spindle.service".to_owned(),
@@ -702,19 +702,19 @@ pub async fn serve_ingest_socket_until_shutdown(
                     match env {
                         IngestEnvelope::Metric(mut pt) => {
                             if pt.timestamp_ms <= 0 {
-                                pt.timestamp_ms = Utc::now().timestamp_millis();
+                                pt.timestamp_ms = now_unix_ms();
                             }
                             let _ = mq.try_emit(pt);
                         }
                         IngestEnvelope::Log(mut log) => {
                             if log.timestamp_ms <= 0 {
-                                log.timestamp_ms = Utc::now().timestamp_millis();
+                                log.timestamp_ms = now_unix_ms();
                             }
                             let _ = lq.try_emit(log);
                         }
                         IngestEnvelope::Trace(mut span) => {
                             if span.timestamp_ms <= 0 {
-                                span.timestamp_ms = Utc::now().timestamp_millis();
+                                span.timestamp_ms = now_unix_ms();
                             }
                             let _ = tq.try_emit(span);
                         }

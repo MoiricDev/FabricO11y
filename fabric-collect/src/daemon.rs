@@ -14,13 +14,14 @@ use crate::spindle_bridge::{
 };
 use crate::spindle_range::SpindleProjectionRange;
 use crate::systemd::collect_unit_records;
-use chrono::Utc;
+use fabric_core::CivilDate;
 use fabric_core::{
     BlameReport, BlameResource, DEFAULT_TMP_DIR, DriftContext, DriftReport, EwmaMadDetector,
     FastDDSketch, FsEventRecord, HostSnapshot, LogRecord, MetricPoint, PillarKind, SCHEMA_VERSION,
     SpindleProvenance, StorageLayout, TraceSpanRecord, evaluate_five_pillars,
 };
 use fabric_graph::{CausalGraph, Direction, LineageSubgraph};
+use fabric_store::now_unix_ms;
 use fabric_store::{
     CatalogStore, HotMetricRing, JanitorConfig, OlapParquetStore, RetentionJanitor,
     validate_non_tmp_path_on_disk,
@@ -236,7 +237,7 @@ struct SpindleStaging {
     staged_bytes: usize,
     inflight_bytes: usize,
     deferred_range: Option<SpindleProjectionRange>,
-    uncommitted_partitions: std::collections::BTreeSet<(&'static str, chrono::NaiveDate)>,
+    uncommitted_partitions: std::collections::BTreeSet<(&'static str, CivilDate)>,
 }
 
 impl SpindleStaging {
@@ -335,7 +336,7 @@ fn enqueue_spindle_record(
     runtime: &DaemonRuntime,
     cache_hot: bool,
 ) -> bool {
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = now_unix_ms();
     let item_bytes = envelope_approx_bytes(&env) + spindle_provenance_bytes(Some(&key));
     let mut hot_metric: Option<MetricPoint> = None;
     {
@@ -547,7 +548,7 @@ fn run_collect_cycle(
     sketch: &mut FastDDSketch<512>,
 ) -> CollectedState {
     let start = std::time::Instant::now();
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = now_unix_ms();
     let hostname = read_hostname();
     let psi = read_psi_metrics();
     let memory = read_memory_snapshot();
@@ -784,9 +785,7 @@ fn restore_bounded_queue<T>(
 }
 
 impl DaemonRuntime {
-    fn protected_partition_set(
-        &self,
-    ) -> std::collections::BTreeSet<(&'static str, chrono::NaiveDate)> {
+    fn protected_partition_set(&self) -> std::collections::BTreeSet<(&'static str, CivilDate)> {
         let staging = self.spindle_staging.lock();
         let mut set = staging.uncommitted_partitions.clone();
         if let Some((plan, _, _, _)) = staging.pending_plan.as_ref() {
@@ -800,7 +799,7 @@ impl DaemonRuntime {
 
     fn merge_persisted_uncommitted(&self) {
         let owned = self.protected_partition_set();
-        let borrowed: std::collections::BTreeSet<(&str, chrono::NaiveDate)> = owned
+        let borrowed: std::collections::BTreeSet<(&str, CivilDate)> = owned
             .iter()
             .map(|&(domain, day)| (domain as &str, day))
             .collect();
@@ -809,7 +808,7 @@ impl DaemonRuntime {
 
     fn clear_persisted_uncommitted(&self, committed_wm: Option<u64>) {
         let owned = self.protected_partition_set();
-        let borrowed: std::collections::BTreeSet<(&str, chrono::NaiveDate)> = owned
+        let borrowed: std::collections::BTreeSet<(&str, CivilDate)> = owned
             .iter()
             .map(|&(domain, day)| (domain as &str, day))
             .collect();
@@ -835,7 +834,7 @@ impl DaemonRuntime {
         items: usize,
         bytes: usize,
         range: Option<SpindleProjectionRange>,
-        batch_partitions: &std::collections::BTreeSet<(&'static str, chrono::NaiveDate)>,
+        batch_partitions: &std::collections::BTreeSet<(&'static str, CivilDate)>,
     ) -> Result<(), String> {
         let published = {
             let mut staging = self.spindle_staging.lock();
@@ -871,7 +870,7 @@ impl DaemonRuntime {
             items: usize,
             bytes: usize,
             range: SpindleProjectionRange,
-            partitions: std::collections::BTreeSet<(&'static str, chrono::NaiveDate)>,
+            partitions: std::collections::BTreeSet<(&'static str, CivilDate)>,
         }
         let mut spindle_commits: Vec<SpindleCommitReceipt> = Vec::new();
 
@@ -1061,7 +1060,7 @@ impl DaemonRuntime {
         let _flush_guard = self.flush_lock.lock();
         self.merge_persisted_uncommitted();
         let protected_owned = self.protected_partition_set();
-        let protected: std::collections::BTreeSet<(&str, chrono::NaiveDate)> = protected_owned
+        let protected: std::collections::BTreeSet<(&str, CivilDate)> = protected_owned
             .iter()
             .map(|&(domain, day)| (domain as &str, day))
             .collect();

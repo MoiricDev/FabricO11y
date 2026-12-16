@@ -3,7 +3,6 @@
 use arrow::array::{BooleanArray, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use chrono::Utc;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use fabric::canonical::{self, Request as CanonicalRequest, Response as CanonicalResponse};
 use fabric::spindle::{Reply as SpindleReply, Request as SpindleRequest, transport};
@@ -17,13 +16,15 @@ use fabric_core::arrow_schemas::{
     encode_batches_to_ipc_stream, snapshot_to_record_batch,
 };
 use fabric_core::{
-    BlameReport, BlameResource, CliEnvelope, DEFAULT_TMP_DIR, DoctorReport, DriftReport,
-    HostSnapshot, PillarKind, StorageLayout,
+    BlameReport, BlameResource, CliEnvelope, DEFAULT_TMP_DIR, DoctorCheck, DoctorReport,
+    DriftReport, HostSnapshot, PillarKind, StorageLayout,
 };
 use fabric_graph::{Direction, LineageSubgraph, lineage_to_record_batch};
+use fabric_query::sovereign::inspect_silicon_hardware_health;
 use fabric_query::unified::{
-    QueryDomain, UnifiedQuerySpec, execute_unified_query, parse_duration_ms,
+    QueryDomain, UnifiedQuerySpec, execute_unified_query_sync, parse_duration_ms,
 };
+use fabric_store::now_unix_ms;
 use fabric_store::{CatalogStore, validate_non_tmp_path_on_disk, validated_storage_layout};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -276,9 +277,8 @@ struct QueryJsonPayload {
     rows: Vec<serde_json::Value>,
 }
 
-#[tokio::main(worker_threads = 4)]
-async fn main() {
-    if let Err(err) = run().await {
+fn main() {
+    if let Err(err) = run() {
         eprintln!("fabric: {}", fabric_core::sanitize_terminal_text(&err));
         std::process::exit(1);
     }
@@ -297,7 +297,7 @@ fn resolve_cli_tmp_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
     validate_non_tmp_path_on_disk(Path::new(DEFAULT_TMP_DIR)).map_err(|e| e.to_string())
 }
 
-async fn run() -> Result<(), String> {
+fn run() -> Result<(), String> {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     let format = if cli.json {
@@ -323,7 +323,11 @@ async fn run() -> Result<(), String> {
         return result;
     }
     if let Commands::ProductionReady(args) = &cli.command {
-        std::process::exit(production_ready::run(&cli, &matches, args, format).await);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed creating async runtime: {e}"))?;
+        std::process::exit(rt.block_on(production_ready::run(&cli, &matches, args, format)));
     }
     if let Commands::AlertInbox(args) = &cli.command {
         return alert_inbox::run(args, format != OutputFormat::Json);
@@ -359,7 +363,7 @@ async fn run() -> Result<(), String> {
         | Commands::Settings(_) => {
             unreachable!("commands dispatched before storage access")
         }
-        Commands::LiveMetrics(args) => live_cursor::run(&layout, args, format).await,
+        Commands::LiveMetrics(args) => live_cursor::run(&layout, args, format),
         Commands::Snapshot(args) => {
             let snap = fetch_snapshot(&layout, &tmp_dir)?;
             match format {
@@ -379,7 +383,7 @@ async fn run() -> Result<(), String> {
             }
         }
         Commands::Query(args) => {
-            let now_ms = Utc::now().timestamp_millis();
+            let now_ms = now_unix_ms();
             if args.domain.eq_ignore_ascii_case("sovereign") || args.sovereign_lineage {
                 let spec = sovereign::build_sovereign_query_spec(
                     now_ms,
@@ -394,8 +398,7 @@ async fn run() -> Result<(), String> {
                     args.canary_verdict.as_deref(),
                     &[],
                     None,
-                )
-                .await?;
+                )?;
                 match format {
                     OutputFormat::Json => emit_json("query", &report),
                     OutputFormat::Arrow => Err(
@@ -444,13 +447,12 @@ async fn run() -> Result<(), String> {
                     limit: args.limit,
                 };
                 let (live_metrics, live_snap) = fetch_query_live_context(&layout, &tmp_dir, &spec)?;
-                let res = execute_unified_query(
+                let res = execute_unified_query_sync(
                     layout.data_dir(),
                     &spec,
                     &live_metrics,
                     live_snap.as_ref(),
-                )
-                .await?;
+                )?;
                 match format {
                     OutputFormat::Json => {
                         let payload = QueryJsonPayload {
@@ -511,13 +513,12 @@ async fn run() -> Result<(), String> {
             let report = fetch_drift(&layout, &tmp_dir, pillar)?;
             if args.sovereign {
                 let spec = sovereign::build_sovereign_query_spec(
-                    Utc::now().timestamp_millis(),
+                    now_unix_ms(),
                     args.since.as_deref(),
                     args.correlation_id.as_deref(),
                     500,
                 )?;
-                let payload =
-                    sovereign::run_sovereign_drift(&layout, report, &spec, pillar, None).await?;
+                let payload = sovereign::run_sovereign_drift(&layout, report, &spec, pillar, None)?;
                 match format {
                     OutputFormat::Json => emit_json("drift", &payload),
                     OutputFormat::Arrow => {
@@ -561,13 +562,7 @@ async fn run() -> Result<(), String> {
             }
         }
         Commands::Custody(args) => {
-            let layout_for_task = layout.clone();
-            let args_cloned = args.clone();
-            let report = tokio::task::spawn_blocking(move || {
-                fetch_custody_status(&layout_for_task, &args_cloned)
-            })
-            .await
-            .map_err(|e| e.to_string())??;
+            let report = fetch_custody_status(&layout, args)?;
             match format {
                 OutputFormat::Json => emit_json("custody", &report),
                 OutputFormat::Arrow => {
@@ -600,21 +595,13 @@ async fn run() -> Result<(), String> {
                     validate_non_tmp_path_on_disk(sock).map_err(|e| e.to_string())?;
                     if sock.exists() {
                         let after_id = catalog.read_watermark("spindle_watermark_id")?.unwrap_or(0);
-                        let sock_owned = sock.clone();
-                        let host_owned = state.snapshot.hostname.clone();
-                        let catalog_owned = catalog.clone();
-                        let poll = tokio::task::spawn_blocking(move || {
-                            poll_spindle_projection_records(
-                                &sock_owned,
-                                &catalog_owned,
-                                after_id,
-                                64,
-                                &host_owned,
-                            )
-                        })
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|result| result);
+                        let poll = poll_spindle_projection_records(
+                            sock,
+                            &catalog,
+                            after_id,
+                            64,
+                            &state.snapshot.hostname,
+                        );
                         let records = match poll {
                             Ok(poll) => {
                                 spindle_error = poll.tail_error;
@@ -625,7 +612,7 @@ async fn run() -> Result<(), String> {
                                 Vec::new()
                             }
                         };
-                        let now_ms = Utc::now().timestamp_millis();
+                        let now_ms = now_unix_ms();
                         for (provenance, env) in records {
                             fabric_collect::SpindleProjectionRange::include(
                                 &mut spindle_range,
@@ -683,10 +670,15 @@ async fn run() -> Result<(), String> {
                 }
                 return emit_json("daemon_once", &state.snapshot.self_health);
             }
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed creating daemon runtime: {e}"))?;
             if args.spindle_only {
-                run_spindle_only_daemon(daemon_config).await
+                rt.block_on(run_spindle_only_daemon(daemon_config))
             } else {
-                run_daemon(daemon_config).await
+                rt.block_on(run_daemon(daemon_config))
             }
         }
     }
@@ -698,7 +690,7 @@ fn fetch_state_or_collect(
 ) -> Result<CollectedState, String> {
     if let Ok(catalog) = CatalogStore::open(layout.data_dir())
         && let Ok(Some(live)) = catalog.load_live_state()
-        && (Utc::now().timestamp_millis() - live.updated_at_unix_ms) <= 5_000
+        && (now_unix_ms() - live.updated_at_unix_ms) <= 5_000
     {
         return Ok(CollectedState {
             snapshot: live.snapshot,
@@ -802,17 +794,60 @@ fn fetch_drift(
 }
 
 fn fetch_doctor(layout: &StorageLayout, tmp_dir: &Path) -> DoctorReport {
-    if let Some(DaemonResponse::Doctor(report)) =
+    let mut report = if let Some(DaemonResponse::Doctor(report)) =
         query_running_daemon(layout, &DaemonRequest::Doctor)
     {
-        return report;
-    }
-    let guard = SelfPreservationGuard::new(
-        layout.data_dir().to_string_lossy().into_owned(),
-        tmp_dir.to_string_lossy().into_owned(),
-        Arc::new(AtomicU64::new(0)),
-    );
-    guard.doctor_report(false)
+        report
+    } else {
+        let guard = SelfPreservationGuard::new(
+            layout.data_dir().to_string_lossy().into_owned(),
+            tmp_dir.to_string_lossy().into_owned(),
+            Arc::new(AtomicU64::new(0)),
+        );
+        guard.doctor_report(false)
+    };
+    let (passed, actual) = match inspect_silicon_hardware_health(layout.data_dir(), 256) {
+        Ok(summary) if summary.is_healthy() => (
+            true,
+            format!(
+                "0 faults, 0 quarantined pages, 0 TOPLOC failures (phases={})",
+                if summary.silicon_phases.is_empty() {
+                    "-".to_owned()
+                } else {
+                    summary.silicon_phases.join(",")
+                }
+            ),
+        ),
+        Ok(summary) => {
+            report.healthy = false;
+            let symptoms = if summary.hardware_symptoms.is_empty() {
+                "none".to_owned()
+            } else {
+                summary.hardware_symptoms.join(",")
+            };
+            let accommodations = if summary.hardware_accommodations.is_empty() {
+                "none".to_owned()
+            } else {
+                summary.hardware_accommodations.join(",")
+            };
+            (
+                false,
+                format!(
+                    "symptoms={symptoms}, accommodations={accommodations}, quarantined_pages={}, toploc_failures={}",
+                    summary.max_quarantined_pages, summary.mesh_toploc_failures
+                ),
+            )
+        }
+        Err(err) => (true, format!("telemetry unavailable ({err})")),
+    };
+    report.checks.push(DoctorCheck {
+        name: "silicon_hardware_health".into(),
+        passed,
+        actual,
+        threshold: "0 hardware symptoms, 0 quarantined pages, 0 TOPLOC failures".into(),
+        detail: "Wave 9 silicon, energy, mesh TOPLOC, and software-ECC hardware health".into(),
+    });
+    report
 }
 
 fn fetch_query_live_context(
@@ -855,7 +890,7 @@ fn dispatch_device_memory(
 }
 
 fn emit_json<T: Serialize>(command: &str, payload: &T) -> Result<(), String> {
-    let envelope = CliEnvelope::new(Utc::now().timestamp_millis(), command, payload);
+    let envelope = CliEnvelope::new(now_unix_ms(), command, payload);
     let out = serde_json::to_string_pretty(&envelope).map_err(|e| e.to_string())?;
     println!("{out}");
     Ok(())

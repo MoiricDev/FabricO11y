@@ -263,20 +263,16 @@ fn inspect_local(
         if frontier.record_id >= receipt.id {
             report = report.finish(Status::Unavailable, "projection_evidence_unavailable");
             let _ = sender.send(Update::Progress(report.clone()));
-            let matched = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .map(|runtime| {
-                    runtime.block_on(fabric_query::probe_spindle_projection(
-                        &layout,
-                        domain,
-                        timestamp_ms,
-                        &key,
-                    ))
-                });
+            let matched = fabric_query::unified::probe_spindle_projection_sync(
+                &layout,
+                domain,
+                timestamp_ms,
+                &key,
+            );
             return match matched {
-                Ok(Ok(true)) => report.finish(Status::Visible, "committed_row"),
-                Ok(Ok(false)) => report.finish(Status::Unavailable, "projected_row_unavailable"),
-                _ => report,
+                Ok(true) => report.finish(Status::Visible, "committed_row"),
+                Ok(false) => report.finish(Status::Unavailable, "projected_row_unavailable"),
+                Err(_) => report,
             };
         }
         report = report.finish(Status::Pending, "awaiting_projection");

@@ -1,6 +1,11 @@
-//! Bounded DataFusion-backed sovereign lineage, changepoint, and bivariate attribution query.
+//! Bounded Sans-I/O columnar sovereign lineage, changepoint, silicon health, and bivariate attribution query.
 
-use crate::unified::{QueryDomain, UnifiedQuerySpec, execute_unified_query};
+use crate::unified::{QueryDomain, UnifiedQuerySpec, execute_unified_query_sync};
+use fabric_core::conventions::{
+    ENERGY_JOULES_PER_TOKEN, ENERGY_JOULES_PER_WARRANT, HARDWARE_ACCOMMODATION, HARDWARE_COMPONENT,
+    HARDWARE_QUARANTINED_PAGES, HARDWARE_SMID_OR_CORE, HARDWARE_SYMPTOM, MESH_FALLBACK_T2_COUNT,
+    MESH_RTT_US, MESH_TOPLOC_VERDICT, SILICON_PHASE,
+};
 use fabric_core::{
     AttributionFinding, AttributionPair, FastDDSketch, HostSnapshot, MetricPoint, NamedRegimeShift,
     PageHinkleyCusum, StreamingBivariateAttribution,
@@ -10,7 +15,32 @@ use fabric_graph::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::Path;
+
+/// Wave 9 silicon phase, energy efficiency, mesh integrity, and hardware self-healing summary.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SiliconHealthSummary {
+    pub silicon_phases: Vec<String>,
+    pub hardware_symptoms: Vec<String>,
+    pub hardware_accommodations: Vec<String>,
+    pub max_quarantined_pages: u64,
+    pub mesh_toploc_failures: u64,
+    pub mesh_fallback_t2_total: u64,
+    pub energy_joules_per_token_p50: Option<f64>,
+    pub energy_joules_per_warrant_p50: Option<f64>,
+    pub mesh_rtt_us_p95: Option<f64>,
+}
+
+impl SiliconHealthSummary {
+    /// Returns `true` if no hardware symptoms, quarantined pages, or TOPLOC failures were observed.
+    #[must_use]
+    pub fn is_healthy(&self) -> bool {
+        self.hardware_symptoms.is_empty()
+            && self.max_quarantined_pages == 0
+            && self.mesh_toploc_failures == 0
+    }
+}
 
 /// Query specification for `execute_sovereign_lineage_query`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -20,7 +50,7 @@ pub struct SovereignQuerySpec {
     pub limit: usize,
 }
 
-/// Joined sovereign lineage, regime-shift, attribution, and tail-latency report.
+/// Joined sovereign lineage, regime-shift, attribution, silicon health, and tail-latency report.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SovereignAnalysisReport {
     pub domain: String,
@@ -31,10 +61,45 @@ pub struct SovereignAnalysisReport {
     pub latency_p95_ms: Option<f64>,
     pub latency_p99_ms: Option<f64>,
     pub latency_samples: u64,
+    #[serde(default)]
+    pub silicon_health: SiliconHealthSummary,
+}
+
+/// Read-only silicon, mesh, and hardware health summary over persisted OLAP telemetry.
+///
+/// Returns a clean empty summary without touching disk if the OLAP directory does not exist.
+pub fn inspect_silicon_hardware_health(
+    data_dir: &Path,
+    limit: usize,
+) -> Result<SiliconHealthSummary, String> {
+    if !data_dir.join("olap").exists() {
+        return Ok(SiliconHealthSummary::default());
+    }
+    let spec = SovereignQuerySpec {
+        correlation_id: None,
+        since_ms: None,
+        limit: if limit == 0 {
+            256
+        } else {
+            limit.clamp(1, 2000)
+        },
+    };
+    let report = execute_sovereign_lineage_query_sync(data_dir, &spec, &[], None)?;
+    Ok(report.silicon_health)
 }
 
 /// Executes bounded `logs`, `traces`, and `metrics` queries and joins sovereign lineage in `O(E log E)`.
 pub async fn execute_sovereign_lineage_query(
+    data_dir: &Path,
+    spec: &SovereignQuerySpec,
+    live_metrics: &[MetricPoint],
+    host_snapshot: Option<&HostSnapshot>,
+) -> Result<SovereignAnalysisReport, String> {
+    execute_sovereign_lineage_query_sync(data_dir, spec, live_metrics, host_snapshot)
+}
+
+/// Synchronous entry point for `execute_sovereign_lineage_query` (zero async runtime dependency).
+pub fn execute_sovereign_lineage_query_sync(
     data_dir: &Path,
     spec: &SovereignQuerySpec,
     live_metrics: &[MetricPoint],
@@ -78,10 +143,10 @@ pub async fn execute_sovereign_lineage_query(
         limit,
     };
 
-    let logs_res = execute_unified_query(data_dir, &logs_spec, &[], None).await?;
-    let traces_res = execute_unified_query(data_dir, &traces_spec, &[], None).await?;
+    let logs_res = execute_unified_query_sync(data_dir, &logs_spec, &[], None)?;
+    let traces_res = execute_unified_query_sync(data_dir, &traces_spec, &[], None)?;
     let metrics_res =
-        execute_unified_query(data_dir, &metrics_spec, live_metrics, host_snapshot).await?;
+        execute_unified_query_sync(data_dir, &metrics_spec, live_metrics, host_snapshot)?;
 
     let mut observations =
         Vec::with_capacity(logs_res.rows.len() + traces_res.rows.len() + metrics_res.rows.len());
@@ -104,6 +169,17 @@ pub async fn execute_sovereign_lineage_query(
     let mut ph_clock = PageHinkleyCusum::new(10.0, 100.0, 5);
     let mut ph_nll = PageHinkleyCusum::new(500.0, 5_000.0, 5);
     let mut ph_entropy = PageHinkleyCusum::new(10_000.0, 100_000.0, 5);
+    let mut ph_joules = PageHinkleyCusum::new(0.05, 0.5, 5);
+    let mut ph_mesh_rtt = PageHinkleyCusum::new(50.0, 500.0, 5);
+    let mut jpt_sketch = FastDDSketch::<512>::default();
+    let mut jpw_sketch = FastDDSketch::<512>::default();
+    let mut mesh_rtt_sketch = FastDDSketch::<512>::default();
+    let mut silicon_phases: BTreeSet<String> = BTreeSet::new();
+    let mut hardware_symptoms: BTreeSet<String> = BTreeSet::new();
+    let mut hardware_accommodations: BTreeSet<String> = BTreeSet::new();
+    let mut max_quarantined_pages = 0u64;
+    let mut mesh_toploc_failures = 0u64;
+    let mut mesh_fallback_t2_total = 0u64;
     let mut regime_shifts = Vec::new();
     let mut attribution = StreamingBivariateAttribution::new();
     let snap_psi = host_snapshot.map(|s| s.psi.memory_some.avg10);
@@ -166,6 +242,75 @@ pub async fn execute_sovereign_lineage_query(
         ) {
             attribution.observe(AttributionPair::TurnTokensVsVsaCycleQ16, toks, vsa);
         }
+        if let Some(phase) = obs.attributes.get(SILICON_PHASE)
+            && !phase.is_empty()
+        {
+            silicon_phases.insert(phase.clone());
+        }
+        if let Some(jpt) = extract_f64(obs, ENERGY_JOULES_PER_TOKEN) {
+            jpt_sketch.insert(jpt);
+            if let Some(f) = ph_joules.observe(jpt) {
+                regime_shifts.push(NamedRegimeShift {
+                    metric: ENERGY_JOULES_PER_TOKEN.into(),
+                    finding: f,
+                });
+            }
+        }
+        if let Some(jpw) = extract_f64(obs, ENERGY_JOULES_PER_WARRANT) {
+            jpw_sketch.insert(jpw);
+        }
+        if let Some(rtt) = extract_f64(obs, MESH_RTT_US) {
+            mesh_rtt_sketch.insert(rtt);
+            if let Some(f) = ph_mesh_rtt.observe(rtt) {
+                regime_shifts.push(NamedRegimeShift {
+                    metric: MESH_RTT_US.into(),
+                    finding: f,
+                });
+            }
+        }
+        if let Some(verdict) = obs.attributes.get(MESH_TOPLOC_VERDICT)
+            && !verdict.is_empty()
+            && !verdict.eq_ignore_ascii_case("pass")
+            && !verdict.eq_ignore_ascii_case("ok")
+        {
+            mesh_toploc_failures = mesh_toploc_failures.saturating_add(1);
+        }
+        if let Some(fb) = obs
+            .attributes
+            .get(MESH_FALLBACK_T2_COUNT)
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            mesh_fallback_t2_total = mesh_fallback_t2_total.saturating_add(fb);
+        }
+        if let Some(symptom) = obs.attributes.get(HARDWARE_SYMPTOM)
+            && !symptom.is_empty()
+        {
+            let comp = obs
+                .attributes
+                .get(HARDWARE_COMPONENT)
+                .map_or("unknown", String::as_str);
+            let loc = obs
+                .attributes
+                .get(HARDWARE_SMID_OR_CORE)
+                .map(String::as_str);
+            let label = match loc {
+                Some(l) if !l.is_empty() => format!("{comp}:{symptom}@{l}"),
+                _ => format!("{comp}:{symptom}"),
+            };
+            hardware_symptoms.insert(label);
+        }
+        if let Some(acc) = obs.attributes.get(HARDWARE_ACCOMMODATION)
+            && !acc.is_empty()
+        {
+            hardware_accommodations.insert(acc.clone());
+        }
+        if let Some(qpages) = obs
+            .attributes
+            .get(HARDWARE_QUARANTINED_PAGES)
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            max_quarantined_pages = max_quarantined_pages.max(qpages);
+        }
     }
 
     Ok(SovereignAnalysisReport {
@@ -177,6 +322,17 @@ pub async fn execute_sovereign_lineage_query(
         latency_p95_ms: sketch.quantile(0.95),
         latency_p99_ms: sketch.quantile(0.99),
         latency_samples: sketch.count(),
+        silicon_health: SiliconHealthSummary {
+            silicon_phases: silicon_phases.into_iter().collect(),
+            hardware_symptoms: hardware_symptoms.into_iter().collect(),
+            hardware_accommodations: hardware_accommodations.into_iter().collect(),
+            max_quarantined_pages,
+            mesh_toploc_failures,
+            mesh_fallback_t2_total,
+            energy_joules_per_token_p50: jpt_sketch.quantile(0.50),
+            energy_joules_per_warrant_p50: jpw_sketch.quantile(0.50),
+            mesh_rtt_us_p95: mesh_rtt_sketch.quantile(0.95),
+        },
     })
 }
 

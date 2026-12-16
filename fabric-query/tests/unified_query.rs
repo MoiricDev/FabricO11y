@@ -1,4 +1,4 @@
-use chrono::Utc;
+use fabric_core::CivilDate;
 use fabric_core::{
     AgentSessionRecord, FsEventRecord, HostSnapshot, LogRecord, MetricPoint, UnitRecord,
 };
@@ -16,12 +16,28 @@ fn non_tmp_dir() -> TempDir {
     tempfile::tempdir_in(base).unwrap()
 }
 
-#[tokio::test]
-async fn unified_query_supports_metrics_logs_units_and_aggregations() {
+fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        match Pin::as_mut(&mut fut).poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => std::thread::yield_now(),
+        }
+    }
+}
+
+#[test]
+fn unified_query_supports_metrics_logs_units_and_aggregations() {
+    block_on(unified_query_supports_metrics_logs_units_and_aggregations_inner());
+}
+async fn unified_query_supports_metrics_logs_units_and_aggregations_inner() {
     let dir = non_tmp_dir();
     let catalog = CatalogStore::open(dir.path()).unwrap();
     let olap = OlapParquetStore::new(catalog.layout().clone());
-    let now = Utc::now().timestamp_millis();
+    let now = fabric_store::now_unix_ms();
 
     olap.write_metrics(&[
         MetricPoint {
@@ -126,12 +142,15 @@ async fn unified_query_supports_metrics_logs_units_and_aggregations() {
     );
 }
 
-#[tokio::test]
-async fn unified_predicates_use_the_selected_domains_field_types() {
+#[test]
+fn unified_predicates_use_the_selected_domains_field_types() {
+    block_on(unified_predicates_use_the_selected_domains_field_types_inner());
+}
+async fn unified_predicates_use_the_selected_domains_field_types_inner() {
     let dir = non_tmp_dir();
     let catalog = CatalogStore::open(dir.path()).unwrap();
     let olap = OlapParquetStore::new(catalog.layout().clone());
-    let now = Utc::now().timestamp_millis();
+    let now = fabric_store::now_unix_ms();
     olap.write_metrics(&[MetricPoint {
         timestamp_ms: now,
         name: "large".into(),
@@ -399,14 +418,18 @@ async fn unified_predicates_use_the_selected_domains_field_types() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn rejects_symlinked_spill_dir_into_tmp_and_preserves_distinct_spindle_sequences() {
+#[test]
+fn rejects_symlinked_spill_dir_into_tmp_and_preserves_distinct_spindle_sequences() {
+    block_on(rejects_symlinked_spill_dir_into_tmp_and_preserves_distinct_spindle_sequences_inner());
+}
+#[cfg(unix)]
+async fn rejects_symlinked_spill_dir_into_tmp_and_preserves_distinct_spindle_sequences_inner() {
     use std::os::unix::fs::symlink;
 
     let dir = non_tmp_dir();
     let catalog = CatalogStore::open(dir.path()).unwrap();
     let olap = OlapParquetStore::new(catalog.layout().clone());
-    let now = Utc::now().timestamp_millis();
+    let now = fabric_store::now_unix_ms();
 
     // Two Spindle observations in the same millisecond with identical value but distinct sequences.
     olap.write_metrics(&[MetricPoint {
@@ -482,8 +505,11 @@ fn partition_metric(timestamp_ms: i64) -> MetricPoint {
     }
 }
 
-#[tokio::test]
-async fn out_of_range_metric_is_queryable_from_fallback_partition() {
+#[test]
+fn out_of_range_metric_is_queryable_from_fallback_partition() {
+    block_on(out_of_range_metric_is_queryable_from_fallback_partition_inner());
+}
+async fn out_of_range_metric_is_queryable_from_fallback_partition_inner() {
     let dir = non_tmp_dir();
     let catalog = CatalogStore::open(dir.path()).unwrap();
     let olap = OlapParquetStore::new(catalog.layout().clone());
@@ -496,12 +522,8 @@ async fn out_of_range_metric_is_queryable_from_fallback_partition() {
         .unwrap()
         .to_str()
         .unwrap();
-    let partition_day =
-        chrono::NaiveDate::parse_from_str(partition.strip_prefix("dt=").unwrap(), "%Y-%m-%d")
-            .unwrap();
-    let cutoff = chrono::DateTime::<Utc>::from_timestamp_millis(0)
-        .unwrap()
-        .date_naive();
+    let partition_day = CivilDate::parse_ymd(partition.strip_prefix("dt=").unwrap()).unwrap();
+    let cutoff = CivilDate::from_timestamp_ms_opt(0).unwrap();
     assert!(
         partition_day > cutoff,
         "fixture requires fallback partition after cutoff"
@@ -524,8 +546,11 @@ async fn out_of_range_metric_is_queryable_from_fallback_partition() {
     assert_eq!(array.value(0), i64::MIN);
 }
 
-#[tokio::test]
-async fn metric_since_hint_preserves_typed_rows_across_midnight() {
+#[test]
+fn metric_since_hint_preserves_typed_rows_across_midnight() {
+    block_on(metric_since_hint_preserves_typed_rows_across_midnight_inner());
+}
+async fn metric_since_hint_preserves_typed_rows_across_midnight_inner() {
     let dir = non_tmp_dir();
     let catalog = CatalogStore::open(dir.path()).unwrap();
     let olap = OlapParquetStore::new(catalog.layout().clone());
