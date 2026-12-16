@@ -397,7 +397,50 @@ fn domain_bounds_and_hostile_arithmetic_overflow_are_rejected_without_panic() {
     };
     assert!(matches!(
         FabricApp::ingest_ablation(&neg_energy),
-        Err(AblationError::DomainBound { .. })
+        Err(AblationError::DomainBound {
+            code: "negative_metric",
+            ..
+        })
+    ));
+
+    // IEEE-754 negative zero (-0.0) must be rejected; +0.0 remains valid
+    let neg_zero = AblationRecord {
+        raw_tok_s: -0.0,
+        effective_tok_s: 0.0,
+        mj_per_verified_task: 0.0,
+        ..base_record(0, vec![])
+    };
+    assert!(matches!(
+        FabricApp::ingest_ablation(&neg_zero),
+        Err(AblationError::DomainBound {
+            code: "negative_metric",
+            ..
+        })
+    ));
+    let pos_zero = AblationRecord {
+        raw_tok_s: 0.0,
+        effective_tok_s: 0.0,
+        mj_per_verified_task: 0.0,
+        ..base_record(0, vec![])
+    };
+    assert!(FabricApp::ingest_ablation(&pos_zero).is_ok());
+
+    // Inverted 4-rung baseline/pattern invariants: rung 0 requires [], rungs 1..=3 require non-empty
+    let baseline_with_pattern = base_record(0, vec![Sdd]);
+    assert!(matches!(
+        FabricApp::ingest_ablation(&baseline_with_pattern),
+        Err(AblationError::DomainBound {
+            code: "rung_pattern_mismatch",
+            ..
+        })
+    ));
+    let nonzero_rung_without_pattern = base_record(3, vec![]);
+    assert!(matches!(
+        FabricApp::ingest_ablation(&nonzero_rung_without_pattern),
+        Err(AblationError::DomainBound {
+            code: "rung_pattern_mismatch",
+            ..
+        })
     ));
 
     let hostile_overflow = AblationRecord {
