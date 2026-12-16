@@ -335,6 +335,30 @@ pub fn observation_to_telemetry(obs: &StoredObservation, default_host: &str) -> 
     }
 }
 
+/// Ingests a slice of versioned Spindle [`StoredObservation`] frames through
+/// [`observation_to_telemetry`] and aggregates Wave 10 multi-slot Colab fleet
+/// saturation, `Engram` direct-I/O overlap, and exact microjoule verified-task
+/// energy telemetry (`O(N)` time, `O(1)` auxiliary space).
+#[must_use]
+pub fn ingest_spindle_fleet_engram(
+    observations: &[StoredObservation],
+    default_host: &str,
+) -> fabric_core::FleetEngramSummary {
+    let mut agg = fabric_core::FleetEngramAggregator::new();
+    for obs in observations {
+        match observation_to_telemetry(obs, default_host) {
+            IngestEnvelope::Metric(point) => {
+                let _ = agg.observe_metric(&point);
+            }
+            IngestEnvelope::Log(record) => {
+                let _ = agg.observe_log(&record);
+            }
+            IngestEnvelope::Trace(_) => {}
+        }
+    }
+    agg.finish()
+}
+
 // Inspect every decoded top-level version field. A duplicate cannot hide a
 // custody claim by overwriting it in a JSON value map.
 fn claims_v5_spindle_projection(labels: &str) -> bool {

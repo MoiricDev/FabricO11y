@@ -35,6 +35,18 @@ pub const HARDWARE_SMID_OR_CORE: &str = "hardware.smid_or_core";
 pub const HARDWARE_ACCOMMODATION: &str = "hardware.accommodation";
 pub const HARDWARE_QUARANTINED_PAGES: &str = "hardware.quarantined_pages";
 
+// Wave 10 Multi-Slot Colab Fleet Saturation, Engram Overlap, and Joules/Task conventions.
+pub const FOUNDRY_ACHIEVED_TFLOPS: &str = "foundry.achieved_tflops";
+pub const FOUNDRY_HBM_BW_GBPS: &str = "foundry.hbm_bw_gbps";
+pub const FOUNDRY_VRAM_ACTIVE_BYTES: &str = "foundry.vram_active_bytes";
+pub const FLEET_ACTIVE_SLOTS: &str = "fleet.active_slots";
+pub const FLEET_CU_BURNED: &str = "fleet.cu_burned";
+pub const ENGRAM_OVERLAP_HIDDEN_PCT: &str = "engram.overlap_hidden_pct";
+pub const ENGRAM_NVME_PREFETCH_US: &str = "engram.nvme_prefetch_us";
+pub const ENGRAM_PAGE_CACHE_DELTA_BYTES: &str = "engram.page_cache_delta_bytes";
+pub const ENERGY_JOULES_PER_VERIFIED_TASK: &str = "energy.joules_per_verified_task";
+pub const ENERGY_JOULES_PER_VERIFIED_TASK_UJ: &str = "energy.joules_per_verified_task_uj";
+
 pub const NUMERIC: &[&str] = &[
     "accelerator.clock_mhz",
     "acumen.t0_hits",
@@ -51,6 +63,16 @@ pub const NUMERIC: &[&str] = &[
     "energy.joules_per_warrant",
     "energy.joules_per_token_uj",
     "energy.joules_per_warrant_uj",
+    "energy.joules_per_verified_task",
+    "energy.joules_per_verified_task_uj",
+    "foundry.achieved_tflops",
+    "foundry.hbm_bw_gbps",
+    "foundry.vram_active_bytes",
+    "fleet.active_slots",
+    "fleet.cu_burned",
+    "engram.overlap_hidden_pct",
+    "engram.nvme_prefetch_us",
+    "engram.page_cache_delta_bytes",
     "mesh.rtt_us",
     "mesh.fallback_t2_count",
     "hardware.quarantined_pages",
