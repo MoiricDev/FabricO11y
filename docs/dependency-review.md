@@ -13,7 +13,7 @@ and lockfile.
 
 The Fabric SDK crate (`fabric`) has no normal Arrow dependency. The
 observability CLI, projection, and storage use Arrow and Parquet directly
-through the Sans-I/O columnar query engine (`D-0413`, retiring DataFusion and
+through the Sans-I/O columnar query engine (`D-0414`, retiring DataFusion and
 retiring `chrono` across `fabric-core`, `fabric-store`, `fabric-collect`,
 `fabric-query`, and `fabric-cli`). The evaluator (`xtask`) disables default
 features for its direct `arrow-ipc` dependency.
