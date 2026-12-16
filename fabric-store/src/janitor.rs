@@ -2,9 +2,9 @@
 
 use crate::olap::today_utc;
 use arrow::array::{Array, Float64Array, Int64Array, StringArray, UInt32Array};
+use fabric_arrow::{METRICS_SCHEMA, metrics_to_record_batch};
 use fabric_core::CivilDate;
 use fabric_core::MetricPoint;
-use fabric_core::arrow_schemas::{METRICS_SCHEMA, metrics_to_record_batch};
 use parquet::file::reader::ChunkReader;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};

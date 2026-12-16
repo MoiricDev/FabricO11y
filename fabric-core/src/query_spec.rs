@@ -1,12 +1,103 @@
-//! Sans-I/O query domain parsing and safe DataFusion SQL compilation.
+//! Sans-I/O query domain parsing and safe SQL compilation (Arrow-free).
 
-use crate::arrow_schemas::{
-    AGENTS_SCHEMA, FS_EVENTS_SCHEMA, LOGS_SCHEMA, METRICS_SCHEMA, TRACES_SCHEMA, UNITS_SCHEMA,
-};
-use arrow::datatypes::{DataType, Schema};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
+
+/// Pure domain column data type for schema-validated query compilation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColumnType {
+    Utf8,
+    Boolean,
+    Int64,
+    UInt32,
+    UInt64,
+    Float64,
+}
+
+impl fmt::Display for ColumnType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Utf8 => "Utf8",
+            Self::Boolean => "Boolean",
+            Self::Int64 => "Int64",
+            Self::UInt32 => "UInt32",
+            Self::UInt64 => "UInt64",
+            Self::Float64 => "Float64",
+        };
+        f.write_str(name)
+    }
+}
+
+const METRICS_FIELDS: &[(&str, ColumnType)] = &[
+    ("timestamp_ms", ColumnType::Int64),
+    ("name", ColumnType::Utf8),
+    ("value", ColumnType::Float64),
+    ("host", ColumnType::Utf8),
+    ("slice", ColumnType::Utf8),
+    ("unit", ColumnType::Utf8),
+    ("pid", ColumnType::UInt32),
+    ("labels_json", ColumnType::Utf8),
+];
+
+const LOGS_FIELDS: &[(&str, ColumnType)] = &[
+    ("timestamp_ms", ColumnType::Int64),
+    ("level", ColumnType::Utf8),
+    ("source", ColumnType::Utf8),
+    ("unit", ColumnType::Utf8),
+    ("message", ColumnType::Utf8),
+    ("attributes_json", ColumnType::Utf8),
+];
+
+const TRACES_FIELDS: &[(&str, ColumnType)] = &[
+    ("timestamp_ms", ColumnType::Int64),
+    ("trace_id", ColumnType::Utf8),
+    ("span_id", ColumnType::Utf8),
+    ("parent_span_id", ColumnType::Utf8),
+    ("name", ColumnType::Utf8),
+    ("service", ColumnType::Utf8),
+    ("duration_ms", ColumnType::Float64),
+    ("status", ColumnType::Utf8),
+    ("attributes_json", ColumnType::Utf8),
+];
+
+const UNITS_FIELDS: &[(&str, ColumnType)] = &[
+    ("name", ColumnType::Utf8),
+    ("manager", ColumnType::Utf8),
+    ("slice", ColumnType::Utf8),
+    ("active_state", ColumnType::Utf8),
+    ("sub_state", ColumnType::Utf8),
+    ("transient", ColumnType::Boolean),
+    ("collect_mode_enabled", ColumnType::Boolean),
+    ("orphaned_reason", ColumnType::Utf8),
+    ("main_pid", ColumnType::UInt32),
+    ("memory_current_bytes", ColumnType::UInt64),
+    ("cpu_usage_usec", ColumnType::UInt64),
+    ("populated", ColumnType::Boolean),
+];
+
+const FS_EVENTS_FIELDS: &[(&str, ColumnType)] = &[
+    ("timestamp_ms", ColumnType::Int64),
+    ("path", ColumnType::Utf8),
+    ("mount_point", ColumnType::Utf8),
+    ("event_kind", ColumnType::Utf8),
+    ("size_bytes", ColumnType::UInt64),
+    ("delta_bytes", ColumnType::Int64),
+    ("owner_pid", ColumnType::UInt32),
+    ("owner_unit", ColumnType::Utf8),
+    ("owner_slice", ColumnType::Utf8),
+];
+
+const AGENTS_FIELDS: &[(&str, ColumnType)] = &[
+    ("session_id", ColumnType::Utf8),
+    ("agent_name", ColumnType::Utf8),
+    ("slice", ColumnType::Utf8),
+    ("unit", ColumnType::Utf8),
+    ("pid_count", ColumnType::UInt64),
+    ("rss_bytes", ColumnType::UInt64),
+    ("write_bytes", ColumnType::UInt64),
+    ("touched_paths", ColumnType::Utf8),
+];
 
 /// Telemetry domain selectable via `fabric query <domain>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,15 +112,25 @@ pub enum QueryDomain {
 }
 
 impl QueryDomain {
-    fn schema(self) -> &'static Schema {
+    /// Returns the ordered `(column_name, ColumnType)` table for this domain (`O(1)`).
+    #[must_use]
+    pub const fn fields(self) -> &'static [(&'static str, ColumnType)] {
         match self {
-            Self::Metrics => METRICS_SCHEMA.as_ref(),
-            Self::Logs => LOGS_SCHEMA.as_ref(),
-            Self::Traces => TRACES_SCHEMA.as_ref(),
-            Self::Units => UNITS_SCHEMA.as_ref(),
-            Self::Fs => FS_EVENTS_SCHEMA.as_ref(),
-            Self::Agents => AGENTS_SCHEMA.as_ref(),
+            Self::Metrics => METRICS_FIELDS,
+            Self::Logs => LOGS_FIELDS,
+            Self::Traces => TRACES_FIELDS,
+            Self::Units => UNITS_FIELDS,
+            Self::Fs => FS_EVENTS_FIELDS,
+            Self::Agents => AGENTS_FIELDS,
         }
+    }
+
+    /// Looks up a column's pure [`ColumnType`] by lowercase column name (`O(C)` where `C <= 12`).
+    #[must_use]
+    pub fn field_type(self, name: &str) -> Option<ColumnType> {
+        self.fields()
+            .iter()
+            .find_map(|&(col, ty)| (col == name).then_some(ty))
     }
 }
 
@@ -158,12 +259,11 @@ pub fn build_unified_sql(
                 operator,
                 value,
             };
-            let field = spec
+            let data_type = spec
                 .domain
-                .schema()
-                .field_with_name(&predicate.column.to_ascii_lowercase())
-                .map_err(|_| format!("unknown {} field '{}'", spec.domain, predicate.column))?;
-            predicates.push(predicate.to_sql(field.data_type())?);
+                .field_type(&predicate.column.to_ascii_lowercase())
+                .ok_or_else(|| format!("unknown {} field '{}'", spec.domain, predicate.column))?;
+            predicates.push(predicate.to_sql(data_type)?);
         }
     }
 
@@ -399,7 +499,7 @@ impl<'a> Predicate<'a> {
         })
     }
 
-    fn to_sql(&self, data_type: &DataType) -> Result<String, String> {
+    fn to_sql(&self, data_type: ColumnType) -> Result<String, String> {
         let Self {
             column,
             operator,
@@ -410,21 +510,21 @@ impl<'a> Predicate<'a> {
             return Ok(format!("CAST({column} AS VARCHAR) LIKE {pattern}"));
         }
         let literal = match data_type {
-            DataType::Utf8 => Some(quote_sql_str(value)),
-            DataType::Boolean if matches!(operator, "=" | "!=") => value
+            ColumnType::Utf8 => Some(quote_sql_str(value)),
+            ColumnType::Boolean if matches!(operator, "=" | "!=") => value
                 .to_ascii_lowercase()
                 .parse::<bool>()
                 .ok()
                 .map(|parsed| parsed.to_string()),
-            DataType::Boolean => {
+            ColumnType::Boolean => {
                 return Err(format!(
                     "operator '{operator}' is invalid for Boolean field '{column}'"
                 ));
             }
-            DataType::Int64 => value.parse::<i64>().ok().map(|parsed| parsed.to_string()),
-            DataType::UInt32 => value.parse::<u32>().ok().map(|parsed| parsed.to_string()),
-            DataType::UInt64 => value.parse::<u64>().ok().map(|parsed| parsed.to_string()),
-            DataType::Float64 => value
+            ColumnType::Int64 => value.parse::<i64>().ok().map(|parsed| parsed.to_string()),
+            ColumnType::UInt32 => value.parse::<u32>().ok().map(|parsed| parsed.to_string()),
+            ColumnType::UInt64 => value.parse::<u64>().ok().map(|parsed| parsed.to_string()),
+            ColumnType::Float64 => value
                 .parse::<f64>()
                 .ok()
                 .filter(|parsed| parsed.is_finite())
@@ -435,7 +535,6 @@ impl<'a> Predicate<'a> {
                         parsed.to_string()
                     }
                 }),
-            _ => return Err(format!("field '{column}' has unsupported type {data_type}")),
         };
         literal
             .map(|literal| format!("{column} {operator} {literal}"))
@@ -487,7 +586,7 @@ pub fn parse_where_predicate(raw: &str) -> Result<String, String> {
         operator,
         value,
     }
-    .to_sql(&DataType::Utf8)
+    .to_sql(ColumnType::Utf8)
 }
 
 /// Compiles an isolated `--agg` expression. Use `build_unified_sql` to validate
@@ -547,12 +646,11 @@ fn parse_agg_expr_inner(raw: &str, domain: Option<QueryDomain>) -> Result<String
 
     let alias = format!("{func}_{col}");
     if let Some(domain) = domain {
-        let field = domain
-            .schema()
-            .field_with_name(&col.to_ascii_lowercase())
-            .map_err(|_| format!("unknown {domain} field '{col}'"))?;
-        match field.data_type() {
-            DataType::Float64 => {
+        let data_type = domain
+            .field_type(&col.to_ascii_lowercase())
+            .ok_or_else(|| format!("unknown {domain} field '{col}'"))?;
+        match data_type {
+            ColumnType::Float64 => {
                 // The digest sums centroid means times weights and interpolates
                 // between means. Even 2^78 samples at this magnitude leave
                 // more than 5x headroom in f64. That count covers the local
@@ -568,7 +666,7 @@ fn parse_agg_expr_inner(raw: &str, domain: Option<QueryDomain>) -> Result<String
                      (ORDER BY CASE WHEN {col} {range} THEN {col} END) END AS {alias}"
                 ));
             }
-            DataType::Int64 | DataType::UInt32 | DataType::UInt64 => {}
+            ColumnType::Int64 | ColumnType::UInt32 | ColumnType::UInt64 => {}
             data_type => {
                 return Err(format!(
                     "percentile requires a numeric {domain} field, but '{col}' has type {data_type}"

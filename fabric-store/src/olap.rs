@@ -8,14 +8,15 @@ use crate::parquet_guard::{
 use arrow::array::StringArray;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use fabric_core::CivilDate;
-use fabric_core::arrow_schemas::{
-    fs_events_to_record_batch, graph_edges_to_record_batch, logs_to_record_batch,
-    metrics_to_record_batch, traces_to_record_batch,
+use fabric_arrow::{
+    LOGS_SCHEMA, METRICS_SCHEMA, TRACES_SCHEMA, fs_events_to_record_batch,
+    graph_edges_to_record_batch, logs_to_record_batch, metrics_to_record_batch,
+    traces_to_record_batch,
 };
+use fabric_core::CivilDate;
 use fabric_core::{
-    FsEventRecord, GraphEdgeRecord, LOGS_SCHEMA, LogRecord, METRICS_SCHEMA, MetricPoint,
-    SPINDLE_PROVENANCE_COLUMN, SpindleProvenance, StorageLayout, TRACES_SCHEMA, TraceSpanRecord,
+    FsEventRecord, GraphEdgeRecord, LogRecord, MetricPoint, SPINDLE_PROVENANCE_COLUMN,
+    SpindleProvenance, StorageLayout, TraceSpanRecord,
 };
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};

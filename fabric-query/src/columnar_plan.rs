@@ -5,7 +5,7 @@ use arrow::array::{
     StringViewArray, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use fabric_core::arrow_schemas::{
+use fabric_arrow::{
     AGENTS_SCHEMA, FS_EVENTS_SCHEMA, LOGS_SCHEMA, METRICS_SCHEMA, TRACES_SCHEMA, UNITS_SCHEMA,
 };
 use fabric_core::query_spec::{

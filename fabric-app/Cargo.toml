@@ -1,0 +1,13 @@
+[package]
+name = "fabric-app"
+version = "0.2.0-rc.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+admission-kernel = { path = "../admission-kernel" }
+fabric-core = { path = "../fabric-core" }
+fabric-ports = { path = "../fabric-ports" }
+
+[lints]
+workspace = true
