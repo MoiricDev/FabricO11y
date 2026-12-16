@@ -3,7 +3,7 @@
 //! `#![no_std]` + `alloc` hexagonal driven ports for FabricO11y.
 //!
 //! Each port trait performs a single domain operation with pure domain DTOs:
-//! zero `arrow`, zero `serde`, zero `std::io`, and zero ambient runtime dependencies.
+//! zero `arrow`, zero `serde`, zero standard-library I/O, and zero ambient runtime dependencies.
 
 extern crate alloc;
 
