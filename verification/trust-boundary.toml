@@ -32,6 +32,9 @@ paths = [
 paths = [
     "admission-kernel/src/",
     "fabric-core/src/",
+    "fabric-ports/src/",
+    "fabric-app/src/",
+    "fabric-arrow/src/",
     "fabric-evidence/src/",
     "fabric-ops/src/",
     "fabric-colloquium/src/",

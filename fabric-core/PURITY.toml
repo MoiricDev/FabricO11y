@@ -1,13 +1,8 @@
 # Inner core purity policy for FabricO11y (Sovereign Hexagonal Standardization Blueprint).
 #
-# `admission-kernel` and `fabric-core` are strictly Sans-I/O and model-agnostic:
-# zero filesystem, socket, environment, clock, or async runtime dependencies.
-#
-# Iterative purification roadmap:
-# `fabric-core` currently allowlists `arrow`, `serde`, and `serde_json` to keep
-# existing Arrow IPC batch schemas and JSON contracts unbroken while extracting
-# wire/IPC serialization outward into `fabric-store` and `fabric-collect` over
-# subsequent slices.
+# `admission-kernel`, `fabric-core`, `fabric-ports`, and `fabric-app` are strictly
+# Sans-I/O and model-agnostic: zero filesystem, socket, environment, clock, Arrow,
+# or async runtime dependencies.
 
 [policy]
 sans_io = true
@@ -20,10 +15,18 @@ allowed_external_deps = ["vstd"]
 
 [crates.fabric-core]
 allowed_workspace_deps = ["admission-kernel", "fabric-evidence"]
-allowed_external_deps = ["arrow", "serde", "serde_json"]
+allowed_external_deps = ["serde", "serde_json"]
+
+[crates.fabric-ports]
+allowed_workspace_deps = []
+allowed_external_deps = []
+
+[crates.fabric-app]
+allowed_workspace_deps = ["admission-kernel", "fabric-core", "fabric-ports"]
+allowed_external_deps = []
 
 [deprecation_roadmap]
-arrow = { target_crate = "fabric-store", status = "planned-extraction", reason = "Move Arrow IPC schema and RecordBatch builders from fabric-core::arrow_schemas to fabric-store/fabric-collect adapters." }
+arrow = { target_crate = "fabric-arrow", status = "completed", reason = "Extracted Arrow IPC schemas and RecordBatch builders from fabric-core::arrow_schemas into fabric-arrow wire adapter crate." }
 serde = { target_crate = "fabric-collect", status = "planned-extraction", reason = "Isolate wire serialization codecs at outer adapter boundaries once domain DTOs split from wire envelopes." }
 serde_json = { target_crate = "fabric-collect", status = "planned-extraction", reason = "Isolate JSON attribute parsing/formatting at outer adapter boundaries." }
 
@@ -34,3 +37,4 @@ filesystem = ["tempfile", "walkdir", "notify", "fs_extra", "camino"]
 clock = ["chrono", "time", "instant", "coarsetime"]
 process = ["nix", "libc", "windows-sys", "rustix", "sysinfo", "procfs"]
 storage-engines = ["redb", "rusqlite", "parquet"]
+columnar-wire = ["arrow", "arrow-array", "arrow-schema", "arrow-ipc", "arrow-buffer", "arrow-data"]
