@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Sans-I/O core domain models, path policy enforcement, statistical sketches,
 //! Five Data Observability Pillar evaluators, and Signet receipt verification (Arrow-free).
 
@@ -29,13 +30,16 @@ pub mod sketch;
 pub mod terminal;
 
 pub use ablation::{
-    AblationError, AblationRecord, InterferenceAnalysisRequest, InterferenceClass,
-    InterferenceMatrix, InterferenceMetric, MAX_ABLATION_BATCH_RECORDS, MAX_ABLATION_INPUT_BYTES,
+    AblationError, AblationRecord, DEFAULT_ADDITIVE_BAND_BPS, InterferenceAnalysisOptions,
+    InterferenceAnalysisRequest, InterferenceClass, InterferenceCoordinate, InterferenceMatrix,
+    InterferenceMetric, MAX_ABLATION_BATCH_RECORDS, MAX_ABLATION_INPUT_BYTES,
     MAX_ABLATION_METRIC_MAGNITUDE, MAX_ABLATION_RUNG_ID, MAX_ADDITIVE_BAND_BPS, MAX_OVERLAP_BPS,
-    MICRO_UNITS_SCALE, MetricInterference, MetricPolarity, NormalizedAblationRecord,
-    PairwiseInterferenceEntry, PostVonNeumannPattern, analyze_pairwise_interference,
-    decode_ablation_batch_json, decode_ablation_record_json, decode_and_analyze_interference_json,
-    validate_ablation_record,
+    MICRO_UNITS_SCALE, MetricInterference, MetricPolarity, NS_PER_TOK_RECIPROCAL_NUMERATOR,
+    NormalizedAblationRecord, PairwiseInterferenceEntry, PostVonNeumannPattern,
+    analyze_pairwise_interference, analyze_pairwise_interference_with_options,
+    compute_delta_log_bps, decode_ablation_batch_json, decode_ablation_record_json,
+    decode_and_analyze_interference_json, decode_and_analyze_interference_json_with_options,
+    throughput_micro_to_ns_per_tok, validate_ablation_record,
 };
 pub use anomaly::{
     AnomalyScore, DriftContext, DriftReport, EwmaMadDetector, PillarFinding, PillarKind, Severity,
