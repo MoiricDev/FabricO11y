@@ -15,6 +15,8 @@ fn base_record(rung_id: u8, active_patterns: Vec<PostVonNeumannPattern>) -> Abla
         raw_tok_s: 120.0,
         effective_tok_s: 100.0,
         mj_per_verified_task: 50.0,
+        gpu_nvml_uj_per_task: None,
+        cpu_rapl_uj_per_task: None,
     }
 }
 
