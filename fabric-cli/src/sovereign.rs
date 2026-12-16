@@ -170,6 +170,16 @@ pub fn run_sovereign_drift(
                 threshold_value: 0.0,
             });
         }
+        for alert in &analysis.fleet_engram.alerts {
+            drift.findings.push(PillarFinding {
+                pillar: PillarKind::Distribution.to_string(),
+                severity: alert.severity.to_string(),
+                target: alert.target.clone(),
+                summary: alert.summary.clone(),
+                metric_value: alert.metric_value,
+                threshold_value: alert.threshold_value,
+            });
+        }
     }
 
     recompute_drift_counts(&mut drift);

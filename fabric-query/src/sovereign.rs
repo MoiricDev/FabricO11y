@@ -8,8 +8,8 @@ use fabric_core::conventions::{
     MESH_RTT_US, MESH_TOPLOC_VERDICT, SILICON_PHASE,
 };
 use fabric_core::{
-    AttributionFinding, AttributionPair, FastDDSketch, HostSnapshot, MetricPoint, NamedRegimeShift,
-    PageHinkleyCusum, StreamingBivariateAttribution,
+    AttributionFinding, AttributionPair, FastDDSketch, FleetEngramAggregator, FleetEngramSummary,
+    HostSnapshot, MetricPoint, NamedRegimeShift, PageHinkleyCusum, StreamingBivariateAttribution,
 };
 use fabric_graph::{
     SovereignLineageReport, SovereignObservation, build_sovereign_lineage, parse_json_attributes,
@@ -30,16 +30,25 @@ pub struct SiliconHealthSummary {
     pub mesh_fallback_t2_total: u64,
     pub energy_joules_per_token_p50: Option<f64>,
     pub energy_joules_per_warrant_p50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_joules_per_verified_task_p50: Option<f64>,
     pub mesh_rtt_us_p95: Option<f64>,
+    #[serde(default)]
+    pub fleet_cu_ceiling_breached: bool,
+    #[serde(default)]
+    pub engram_page_cache_bounce_events: u64,
 }
 
 impl SiliconHealthSummary {
-    /// Returns `true` if no hardware symptoms, quarantined pages, or TOPLOC failures were observed.
+    /// Returns `true` if no hardware symptoms, quarantined pages, TOPLOC failures,
+    /// fleet CU ceiling breaches, or Engram page-cache bounces were observed.
     #[must_use]
     pub fn is_healthy(&self) -> bool {
         self.hardware_symptoms.is_empty()
             && self.max_quarantined_pages == 0
             && self.mesh_toploc_failures == 0
+            && !self.fleet_cu_ceiling_breached
+            && self.engram_page_cache_bounce_events == 0
     }
 }
 
@@ -64,6 +73,8 @@ pub struct SovereignAnalysisReport {
     pub latency_samples: u64,
     #[serde(default)]
     pub silicon_health: SiliconHealthSummary,
+    #[serde(default)]
+    pub fleet_engram: FleetEngramSummary,
 }
 
 /// Read-only silicon, mesh, and hardware health summary over persisted OLAP telemetry.
@@ -183,9 +194,11 @@ pub fn execute_sovereign_lineage_query_sync(
     let mut mesh_fallback_t2_total = 0u64;
     let mut regime_shifts = Vec::new();
     let mut attribution = StreamingBivariateAttribution::new();
+    let mut fleet_engram_agg = FleetEngramAggregator::new();
     let snap_psi = host_snapshot.map(|s| s.psi.memory_some.avg10);
 
     for obs in &observations {
+        let _ = fleet_engram_agg.observe_attributes(obs.timestamp_ms, &obs.attributes);
         let lat = extract_f64(obs, "execution.duration_ms");
         if let Some(l) = lat {
             sketch.insert(l);
@@ -318,6 +331,8 @@ pub fn execute_sovereign_lineage_query_sync(
         }
     }
 
+    let fleet_engram = fleet_engram_agg.finish();
+
     Ok(SovereignAnalysisReport {
         domain: "sovereign".into(),
         lineage,
@@ -336,8 +351,12 @@ pub fn execute_sovereign_lineage_query_sync(
             mesh_fallback_t2_total,
             energy_joules_per_token_p50: jpt_sketch.quantile(0.50),
             energy_joules_per_warrant_p50: jpw_sketch.quantile(0.50),
+            energy_joules_per_verified_task_p50: fleet_engram.energy_joules_per_verified_task_p50,
             mesh_rtt_us_p95: mesh_rtt_sketch.quantile(0.95),
+            fleet_cu_ceiling_breached: fleet_engram.cu_ceiling_breached,
+            engram_page_cache_bounce_events: fleet_engram.engram_page_cache_bounce_events,
         },
+        fleet_engram,
     })
 }
 

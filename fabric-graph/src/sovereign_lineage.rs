@@ -197,8 +197,12 @@ fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut Soverei
         || a.contains_key("nomos.gate")
         || a.contains_key("nomos.slice")
         || a.contains_key("silicon.phase")
-        || a.keys()
-            .any(|k| k.starts_with("energy.") || k.starts_with("hardware."))
+        || a.keys().any(|k| {
+            k.starts_with("energy.")
+                || k.starts_with("hardware.")
+                || k.starts_with("foundry.")
+                || k.starts_with("fleet.")
+        })
     {
         chain.nomos.observation_count += 1;
         if let Some(h) = &obs.host {
@@ -259,10 +263,33 @@ fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut Soverei
             "hardware.quarantined_pages",
             &mut chain.nomos.hardware_quarantined_pages,
         );
+        attr_f64(
+            a,
+            "foundry.achieved_tflops",
+            &mut chain.nomos.foundry_achieved_tflops,
+        );
+        attr_f64(
+            a,
+            "foundry.hbm_bw_gbps",
+            &mut chain.nomos.foundry_hbm_bw_gbps,
+        );
+        attr_num(
+            a,
+            "foundry.vram_active_bytes",
+            &mut chain.nomos.foundry_vram_active_bytes,
+        );
+        attr_num(a, "fleet.active_slots", &mut chain.nomos.fleet_active_slots);
+        attr_f64(a, "fleet.cu_burned", &mut chain.nomos.fleet_cu_burned);
+        attr_energy_joules(
+            a,
+            "energy.joules_per_verified_task",
+            "energy.joules_per_verified_task_uj",
+            &mut chain.nomos.energy_joules_per_verified_task,
+        );
     }
 
     if a.keys()
-        .any(|k| k.starts_with("acumen.") || k.starts_with("mesh."))
+        .any(|k| k.starts_with("acumen.") || k.starts_with("mesh.") || k.starts_with("engram."))
         || a.contains_key("execution.duration_ms")
     {
         chain.acumen.observation_count += 1;
@@ -317,6 +344,21 @@ fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut Soverei
             a,
             "mesh.fallback_t2_count",
             &mut chain.acumen.mesh_fallback_t2_count,
+        );
+        attr_f64(
+            a,
+            "engram.overlap_hidden_pct",
+            &mut chain.acumen.engram_overlap_hidden_pct,
+        );
+        attr_f64(
+            a,
+            "engram.nvme_prefetch_us",
+            &mut chain.acumen.engram_nvme_prefetch_us,
+        );
+        attr_num(
+            a,
+            "engram.page_cache_delta_bytes",
+            &mut chain.acumen.engram_page_cache_delta_bytes,
         );
     }
 

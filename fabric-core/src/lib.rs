@@ -17,6 +17,7 @@ pub mod worker_segment {
     pub use fabric_evidence::worker_segment::*;
 }
 pub mod fast_sketch;
+pub mod fleet_engram;
 pub mod guide;
 pub mod model;
 pub mod paths;
@@ -55,6 +56,10 @@ pub use evidence_manifest::{
     ProvenancedTime, RunManifest, RunManifestDigest,
 };
 pub use fast_sketch::FastDDSketch;
+pub use fleet_engram::{
+    EnergyMicroJoules, FLEET_CU_CEILING, FleetEngramAggregator, FleetEngramAlert,
+    FleetEngramAlertKind, FleetEngramSample, FleetEngramSummary, MICROJOULES_PER_JOULE,
+};
 pub use model::{
     AgentSessionRecord, BlameEntry, BlameReport, BlameResource, CgroupSample, CliEnvelope,
     DoctorCheck, DoctorReport, FsChurnEntry, FsEventRecord, GpuDeviceStats, GraphEdgeRecord,

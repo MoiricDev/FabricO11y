@@ -42,6 +42,18 @@ pub struct NomosStage {
     pub hardware_accommodation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware_quarantined_pages: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foundry_achieved_tflops: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foundry_hbm_bw_gbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foundry_vram_active_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_active_slots: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_cu_burned: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_joules_per_verified_task: Option<f64>,
     pub observation_count: usize,
 }
 
@@ -71,6 +83,12 @@ pub struct AcumenStage {
     pub mesh_toploc_verdict: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_fallback_t2_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engram_overlap_hidden_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engram_nvme_prefetch_us: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engram_page_cache_delta_bytes: Option<u64>,
     pub observation_count: usize,
 }
 
