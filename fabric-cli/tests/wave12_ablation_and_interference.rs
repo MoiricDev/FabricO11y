@@ -303,6 +303,11 @@ fn analyze_interference_stdin_computes_exact_pairwise_matrix_with_zero_stderr() 
 #[test]
 fn strict_flag_parsing_rejects_typos_unknown_and_dangling_flags_with_exit_2() {
     let cases: &[&[&str]] = &[
+        &["capabilities", "--json", "--format", "text"],
+        &["capabilities", "--table", "--format", "json"],
+        &["capabilities", "--json", "--format", "ndjson"],
+        &["capabilities", "--format", "bogus"],
+        &["capabilities", "--arrow"],
         &["ingest-ablation", "--bogus-flag"],
         &["ingest-ablation", "--inpt", "-"],
         &["ingest-ablation", "--input"],
@@ -340,6 +345,11 @@ fn strict_flag_parsing_rejects_typos_unknown_and_dangling_flags_with_exit_2() {
             out.status.code(),
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "expected 0 B stdout on exit 2 for args {args:?}, got: {}",
+            String::from_utf8_lossy(&out.stdout)
         );
     }
 }
@@ -445,6 +455,21 @@ fn invalid_domain_bounds_and_hostile_overflow_return_exit_3_structured_json_zero
             "negative_energy",
             br#"{"rung_id":0,"active_patterns":[],"llc_load_misses":1,"l1_icache_load_misses":1,"cu_launch_count":1,"io_uring_overlap_bps":100,"treewy_zero_copy_rollbacks":0,"raw_tok_s":10.0,"effective_tok_s":10.0,"mj_per_verified_task":-0.1}"#,
             "negative_metric",
+        ),
+        (
+            "negative_zero_rates",
+            br#"{"rung_id":0,"active_patterns":[],"llc_load_misses":1,"l1_icache_load_misses":1,"cu_launch_count":1,"io_uring_overlap_bps":100,"treewy_zero_copy_rollbacks":0,"raw_tok_s":-0.0,"effective_tok_s":-0.0,"mj_per_verified_task":-0.0}"#,
+            "negative_metric",
+        ),
+        (
+            "rung_0_with_active_pattern",
+            br#"{"rung_id":0,"active_patterns":["SDD"],"llc_load_misses":1,"l1_icache_load_misses":1,"cu_launch_count":1,"io_uring_overlap_bps":100,"treewy_zero_copy_rollbacks":0,"raw_tok_s":10.0,"effective_tok_s":10.0,"mj_per_verified_task":1.0}"#,
+            "rung_pattern_mismatch",
+        ),
+        (
+            "rung_3_with_empty_patterns",
+            br#"{"rung_id":3,"active_patterns":[],"llc_load_misses":1,"l1_icache_load_misses":1,"cu_launch_count":1,"io_uring_overlap_bps":100,"treewy_zero_copy_rollbacks":0,"raw_tok_s":10.0,"effective_tok_s":10.0,"mj_per_verified_task":1.0}"#,
+            "rung_pattern_mismatch",
         ),
         (
             "duplicate_pattern",
@@ -553,4 +578,64 @@ fn invalid_domain_bounds_and_hostile_overflow_return_exit_3_structured_json_zero
         parsed_bypass["data"]["error_code"],
         "additive_band_out_of_bounds"
     );
+
+    // Inverted rung/pattern invariants in analyze-interference must fail closed with exit 3
+    let inverted_suite = br#"[
+        {"rung_id":3,"active_patterns":[],"llc_load_misses":10,"l1_icache_load_misses":10,"cu_launch_count":10,"io_uring_overlap_bps":100,"treewy_zero_copy_rollbacks":0,"raw_tok_s":10.0,"effective_tok_s":10.0,"mj_per_verified_task":1.0},
+        {"rung_id":0,"active_patterns":["SDD"],"llc_load_misses":10,"l1_icache_load_misses":10,"cu_launch_count":10,"io_uring_overlap_bps":100,"treewy_zero_copy_rollbacks":0,"raw_tok_s":10.0,"effective_tok_s":10.0,"mj_per_verified_task":1.0},
+        {"rung_id":0,"active_patterns":["LSF"],"llc_load_misses":10,"l1_icache_load_misses":10,"cu_launch_count":10,"io_uring_overlap_bps":100,"treewy_zero_copy_rollbacks":0,"raw_tok_s":10.0,"effective_tok_s":10.0,"mj_per_verified_task":1.0},
+        {"rung_id":0,"active_patterns":["SDD","LSF"],"llc_load_misses":10,"l1_icache_load_misses":10,"cu_launch_count":10,"io_uring_overlap_bps":100,"treewy_zero_copy_rollbacks":0,"raw_tok_s":10.0,"effective_tok_s":10.0,"mj_per_verified_task":1.0}
+    ]"#;
+    let out_inv = run_with_stdin_epipe_safe(
+        &["analyze-interference", "--input", "-", "--format", "json"],
+        inverted_suite,
+    );
+    assert_eq!(out_inv.status.code(), Some(3));
+    assert!(out_inv.stderr.is_empty());
+    let parsed_inv: serde_json::Value = serde_json::from_slice(&out_inv.stdout).unwrap();
+    assert_eq!(parsed_inv["data"]["ok"], false);
+    assert_eq!(parsed_inv["data"]["error_code"], "rung_pattern_mismatch");
+}
+
+#[test]
+fn output_flag_refuses_final_component_symlink_without_touching_target() {
+    let base = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .filter(|p| !p.starts_with("/tmp") && !p.starts_with("/dev/shm"))
+        .unwrap_or_else(|| PathBuf::from("/data/tmp"));
+    let dir = base.join(format!("fabric-w12-symlink-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test dir under /data/tmp");
+
+    let target = dir.join("sentinel.txt");
+    let link = dir.join("out-link.json");
+    std::fs::write(&target, b"DO_NOT_OVERWRITE").expect("write sentinel");
+    std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+    let link_str = link.to_str().unwrap();
+
+    for (subcmd, payload) in [
+        ("ingest-ablation", valid_ablation_record_json()),
+        ("analyze-interference", four_rung_interference_json()),
+    ] {
+        let out = run_with_stdin_epipe_safe(
+            &[
+                subcmd, "--input", "-", "--output", link_str, "--format", "json",
+            ],
+            payload,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{subcmd} must refuse symlink --output with exit 1, stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("read sentinel"),
+            b"DO_NOT_OVERWRITE",
+            "{subcmd} must not overwrite symlink target"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
