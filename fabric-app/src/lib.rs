@@ -8,16 +8,20 @@
 pub use admission_kernel::{Phase, Slot, reserve};
 pub use fabric_core::{
     AblationError, AblationRecord, AttributionFinding, AttributionPair, CivilDate, ColumnType,
-    EnergyMicroJoules, FastDDSketch, FleetEngramAggregator, FleetEngramSample, FleetEngramSummary,
-    InterferenceAnalysisRequest, InterferenceClass, InterferenceMatrix, InterferenceMetric,
-    MAX_ABLATION_BATCH_RECORDS, MAX_ABLATION_INPUT_BYTES, MAX_ABLATION_METRIC_MAGNITUDE,
-    MAX_ABLATION_RUNG_ID, MAX_ADDITIVE_BAND_BPS, MAX_OVERLAP_BPS, MICRO_UNITS_SCALE,
-    MetricInterference, MetricPolarity, NormalizedAblationRecord, PageHinkleyCusum,
-    PairwiseInterferenceEntry, PostVonNeumannPattern, QueryDomain, RegimeShiftFinding,
-    SignetReceiptError, SignetReceiptSummary, StorageLayout, StreamingBivariateAttribution,
-    UnifiedQuerySpec, analyze_pairwise_interference, build_unified_sql, conventions,
-    decode_ablation_batch_json, decode_ablation_record_json, decode_and_analyze_interference_json,
-    decode_signet_receipt, format_rfc3339_ns, validate_ablation_record,
+    DEFAULT_ADDITIVE_BAND_BPS, EnergyMicroJoules, FastDDSketch, FleetEngramAggregator,
+    FleetEngramSample, FleetEngramSummary, InterferenceAnalysisOptions,
+    InterferenceAnalysisRequest, InterferenceClass, InterferenceCoordinate, InterferenceMatrix,
+    InterferenceMetric, MAX_ABLATION_BATCH_RECORDS, MAX_ABLATION_INPUT_BYTES,
+    MAX_ABLATION_METRIC_MAGNITUDE, MAX_ABLATION_RUNG_ID, MAX_ADDITIVE_BAND_BPS, MAX_OVERLAP_BPS,
+    MICRO_UNITS_SCALE, MetricInterference, MetricPolarity, NS_PER_TOK_RECIPROCAL_NUMERATOR,
+    NormalizedAblationRecord, PageHinkleyCusum, PairwiseInterferenceEntry, PostVonNeumannPattern,
+    QueryDomain, RegimeShiftFinding, SignetReceiptError, SignetReceiptSummary, StorageLayout,
+    StreamingBivariateAttribution, UnifiedQuerySpec, analyze_pairwise_interference,
+    analyze_pairwise_interference_with_options, build_unified_sql, compute_delta_log_bps,
+    conventions, decode_ablation_batch_json, decode_ablation_record_json,
+    decode_and_analyze_interference_json, decode_and_analyze_interference_json_with_options,
+    decode_signet_receipt, format_rfc3339_ns, throughput_micro_to_ns_per_tok,
+    validate_ablation_record,
 };
 pub use fabric_ports::{
     ColumnarQueryRequest, ColumnarQuerySummary, DriftEvaluationOutcome, DriftEvaluationPort,
@@ -408,6 +412,17 @@ impl FabricApp {
         analyze_pairwise_interference(records, additive_band_bps)
     }
 
+    /// Computes the deterministic pairwise constructive/destructive hardware interference matrix
+    /// under explicit [`InterferenceAnalysisOptions`] (default: `AdditiveEffectiveNsPerTok`,
+    /// `DEFAULT_ADDITIVE_BAND_BPS = 50`, zero-float `delta_log_bps`, optional live dual-rail
+    /// NVML + RAPL power verification; `O(R log R + P * M)` time/space).
+    pub fn analyze_interference_with_options(
+        records: &[AblationRecord],
+        options: InterferenceAnalysisOptions,
+    ) -> Result<InterferenceMatrix, AblationError> {
+        analyze_pairwise_interference_with_options(records, options)
+    }
+
     /// Strictly decodes a JSON ablation batch or request object and computes the pairwise
     /// hardware interference matrix (`O(N + R log R + P * M)` time/space).
     pub fn analyze_interference_json(
@@ -415,5 +430,22 @@ impl FabricApp {
         additive_band_bps_override: Option<u32>,
     ) -> Result<InterferenceMatrix, AblationError> {
         decode_and_analyze_interference_json(raw, additive_band_bps_override)
+    }
+
+    /// Strictly decodes a JSON ablation batch or request object and computes the pairwise
+    /// hardware interference matrix with explicit coordinate, deadband, and live-joules
+    /// verification overrides (`O(N + R log R + P * M)` time/space).
+    pub fn analyze_interference_json_with_options(
+        raw: &[u8],
+        coordinate_override: Option<InterferenceCoordinate>,
+        additive_band_bps_override: Option<u32>,
+        require_live_joules_override: bool,
+    ) -> Result<InterferenceMatrix, AblationError> {
+        decode_and_analyze_interference_json_with_options(
+            raw,
+            coordinate_override,
+            additive_band_bps_override,
+            require_live_joules_override,
+        )
     }
 }

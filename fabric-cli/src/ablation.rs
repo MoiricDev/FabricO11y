@@ -4,7 +4,7 @@
 
 use super::OutputFormat;
 use fabric_app::{
-    AblationError, FabricApp, InterferenceMatrix, MAX_ABLATION_INPUT_BYTES,
+    AblationError, FabricApp, InterferenceCoordinate, InterferenceMatrix, MAX_ABLATION_INPUT_BYTES,
     NormalizedAblationRecord,
 };
 use fabric_core::{CliEnvelope, sanitize_terminal_text};
@@ -44,9 +44,17 @@ pub struct AnalyzeArgs {
     #[arg(long)]
     pub format: Option<String>,
 
-    /// Optional additive deadband override in basis points (0..=10000).
+    /// Optional additive deadband override in basis points (0..=10000; default 50).
     #[arg(long)]
     pub additive_band_bps: Option<u32>,
+
+    /// Analysis coordinate override: additive-ns (default), additive-raw-ns, throughput-tok-s, dual-rail-uj, or llc-load-misses.
+    #[arg(long)]
+    pub coordinate: Option<String>,
+
+    /// Require live unpinned dual-rail NVML + RAPL silicon microjoules on all records.
+    #[arg(long)]
+    pub require_live_joules: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,6 +399,20 @@ pub fn run_analyze(
             return 2;
         }
     };
+    let coordinate_override = match args.coordinate.as_deref() {
+        Some(raw) => match raw.parse::<InterferenceCoordinate>() {
+            Ok(coord) => Some(coord),
+            Err(err) => {
+                eprintln!(
+                    "fabric: invalid --coordinate '{}': {}",
+                    sanitize_terminal_text(raw),
+                    err
+                );
+                return 2;
+            }
+        },
+        None => None,
+    };
     let raw = match read_bounded_bytes(&args.input) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -399,7 +421,12 @@ pub fn run_analyze(
         }
     };
 
-    match FabricApp::analyze_interference_json(&raw, args.additive_band_bps) {
+    match FabricApp::analyze_interference_json_with_options(
+        &raw,
+        coordinate_override,
+        args.additive_band_bps,
+        args.require_live_joules,
+    ) {
         Ok(matrix) => {
             let rendered = match mode {
                 RenderMode::Json => {
@@ -420,7 +447,10 @@ pub fn run_analyze(
                 }
                 RenderMode::Text => {
                     let mut out = format!(
-                        "pairs={} constructive={} destructive={} additive={} sha256={}\n",
+                        "coordinate={} band_bps={} unpinned_power_verified={} pairs={} constructive={} destructive={} additive={} sha256={}\n",
+                        matrix.coordinate.cli_name(),
+                        matrix.additive_band_bps,
+                        matrix.unpinned_power_verified,
                         matrix.pairs.len(),
                         matrix.constructive_pairs,
                         matrix.destructive_pairs,
@@ -429,10 +459,13 @@ pub fn run_analyze(
                     );
                     for pair in &matrix.pairs {
                         out.push_str(&format!(
-                            "  ({}, {}) overall={:?} constructive={} destructive={} additive={}\n",
+                            "  ({}, {}) overall={:?} delta_ab={} sigma_bps={:?} delta_log_bps={:?} constructive={} destructive={} additive={}\n",
                             pair.pattern_a.code(),
                             pair.pattern_b.code(),
                             pair.overall_classification,
+                            pair.delta_ab,
+                            pair.sigma_bps,
+                            pair.delta_log_bps,
                             pair.constructive_metrics,
                             pair.destructive_metrics,
                             pair.additive_metrics
