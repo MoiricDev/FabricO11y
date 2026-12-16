@@ -2,7 +2,8 @@
 
 use crate::unified::{QueryDomain, UnifiedQuerySpec, execute_unified_query_sync};
 use fabric_core::conventions::{
-    ENERGY_JOULES_PER_TOKEN, ENERGY_JOULES_PER_WARRANT, HARDWARE_ACCOMMODATION, HARDWARE_COMPONENT,
+    ENERGY_JOULES_PER_TOKEN, ENERGY_JOULES_PER_TOKEN_UJ, ENERGY_JOULES_PER_WARRANT,
+    ENERGY_JOULES_PER_WARRANT_UJ, HARDWARE_ACCOMMODATION, HARDWARE_COMPONENT,
     HARDWARE_QUARANTINED_PAGES, HARDWARE_SMID_OR_CORE, HARDWARE_SYMPTOM, MESH_FALLBACK_T2_COUNT,
     MESH_RTT_US, MESH_TOPLOC_VERDICT, SILICON_PHASE,
 };
@@ -247,7 +248,9 @@ pub fn execute_sovereign_lineage_query_sync(
         {
             silicon_phases.insert(phase.clone());
         }
-        if let Some(jpt) = extract_f64(obs, ENERGY_JOULES_PER_TOKEN) {
+        if let Some(jpt) =
+            extract_energy_joules(obs, ENERGY_JOULES_PER_TOKEN, ENERGY_JOULES_PER_TOKEN_UJ)
+        {
             jpt_sketch.insert(jpt);
             if let Some(f) = ph_joules.observe(jpt) {
                 regime_shifts.push(NamedRegimeShift {
@@ -256,7 +259,9 @@ pub fn execute_sovereign_lineage_query_sync(
                 });
             }
         }
-        if let Some(jpw) = extract_f64(obs, ENERGY_JOULES_PER_WARRANT) {
+        if let Some(jpw) =
+            extract_energy_joules(obs, ENERGY_JOULES_PER_WARRANT, ENERGY_JOULES_PER_WARRANT_UJ)
+        {
             jpw_sketch.insert(jpw);
         }
         if let Some(rtt) = extract_f64(obs, MESH_RTT_US) {
@@ -414,4 +419,12 @@ fn extract_f64(obs: &SovereignObservation, key: &str) -> Option<f64> {
         .parse::<f64>()
         .ok()
         .filter(|v| v.is_finite())
+}
+
+fn extract_energy_joules(
+    obs: &SovereignObservation,
+    joules_key: &str,
+    uj_key: &str,
+) -> Option<f64> {
+    extract_f64(obs, joules_key).or_else(|| extract_f64(obs, uj_key).map(|uj| uj * 1e-6))
 }

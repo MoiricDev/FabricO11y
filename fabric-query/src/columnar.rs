@@ -57,6 +57,9 @@ impl QuantileAcc {
 
     /// Inserts a numeric sample and returns incremental heap bytes allocated (`O(1)` amortized).
     pub fn push(&mut self, raw: f64) -> usize {
+        if self.poisoned {
+            return 0;
+        }
         if self.is_float_col && (!raw.is_finite() || raw.abs() > SAFE_F64_BOUND) {
             self.poisoned = true;
             return 0;
@@ -514,6 +517,7 @@ impl ColumnarExecutor {
             .ok_or("group state missing after insert")?;
 
         let mut extra_bytes = 0usize;
+        let mut freed_bytes = 0usize;
         for (slot_idx, (col_idx, dt)) in self.plan.quantile_columns.iter().enumerate() {
             let pos = col_map[*col_idx].ok_or("missing quantile column in batch")?;
             if let Some(num) = read_numeric_as_f64(batch.column(pos), dt, row)? {
@@ -580,6 +584,9 @@ impl ColumnarExecutor {
                             Some(existing) => val < *existing,
                         };
                         if replace {
+                            if let Some(prev) = cur.as_ref() {
+                                freed_bytes = freed_bytes.saturating_add(prev.heap_bytes());
+                            }
                             extra_bytes = extra_bytes.saturating_add(val.heap_bytes());
                             *cur = Some(val);
                         }
@@ -593,6 +600,9 @@ impl ColumnarExecutor {
                             Some(existing) => val > *existing,
                         };
                         if replace {
+                            if let Some(prev) = cur.as_ref() {
+                                freed_bytes = freed_bytes.saturating_add(prev.heap_bytes());
+                            }
                             extra_bytes = extra_bytes.saturating_add(val.heap_bytes());
                             *cur = Some(val);
                         }
@@ -603,8 +613,10 @@ impl ColumnarExecutor {
             }
         }
 
-        if extra_bytes > 0 {
-            self.group_res.try_grow(extra_bytes)?;
+        if extra_bytes > freed_bytes {
+            self.group_res.try_grow(extra_bytes - freed_bytes)?;
+        } else if freed_bytes > extra_bytes {
+            self.group_res.shrink(freed_bytes - extra_bytes);
         }
         Ok(())
     }
@@ -1020,5 +1032,134 @@ fn compare_f64(lhs: f64, rhs: f64, op: CompOp) -> bool {
         CompOp::Lt => lhs < rhs,
         CompOp::Le => lhs <= rhs,
         CompOp::Contains => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabric_core::MetricPoint;
+    use fabric_core::arrow_schemas::metrics_to_record_batch;
+    use fabric_core::query_spec::{QueryDomain, UnifiedQuerySpec};
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn hash_cell(c: &ScalarCell) -> u64 {
+        let mut h = DefaultHasher::new();
+        c.hash(&mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn scalar_cell_nan_eq_ord_hash_consistency_and_min_max_avoid_neg_nan() {
+        let neg_nan = ScalarCell::Float64(-f64::NAN);
+        let pos_nan = ScalarCell::Float64(f64::NAN);
+        let neg_zero = ScalarCell::Float64(-0.0);
+        let pos_zero = ScalarCell::Float64(0.0);
+        let finite = ScalarCell::Float64(1.0);
+
+        assert_eq!(neg_nan, pos_nan);
+        assert_eq!(hash_cell(&neg_nan), hash_cell(&pos_nan));
+        assert_eq!(neg_nan.cmp(&pos_nan), Ordering::Equal);
+        assert_eq!(neg_zero, pos_zero);
+        assert_eq!(hash_cell(&neg_zero), hash_cell(&pos_zero));
+        assert_eq!(neg_zero.cmp(&pos_zero), Ordering::Equal);
+        // Canonical NaN sorts above finite values (never chosen as MIN over finite numbers).
+        assert_eq!(finite.cmp(&neg_nan), Ordering::Less);
+        assert_eq!(finite.cmp(&pos_nan), Ordering::Less);
+
+        // End-to-end MIN/MAX aggregation over a batch containing -NaN and finite values.
+        let points = vec![
+            MetricPoint {
+                timestamp_ms: 1,
+                name: "m".into(),
+                value: 10.0,
+                ..Default::default()
+            },
+            MetricPoint {
+                timestamp_ms: 2,
+                name: "m".into(),
+                value: -f64::NAN,
+                ..Default::default()
+            },
+            MetricPoint {
+                timestamp_ms: 3,
+                name: "m".into(),
+                value: 2.5,
+                ..Default::default()
+            },
+        ];
+        let batch = metrics_to_record_batch(&points).unwrap();
+        let spec = UnifiedQuerySpec {
+            domain: QueryDomain::Metrics,
+            agg_specs: vec!["min:value".into(), "max:value".into()],
+            ..Default::default()
+        };
+        let plan = CompiledPlan::compile(&spec, None, false).unwrap();
+        let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let mut exec = ColumnarExecutor::new(plan, false, &pool, 1024 * 1024);
+        exec.ingest_batch(&batch, None).unwrap();
+        let (_schema, out) = exec.finish().unwrap();
+        let min_arr = out[0]
+            .column_by_name("min_value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let max_arr = out[0]
+            .column_by_name("max_value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(min_arr.value(0), 2.5);
+        assert!(max_arr.value(0).is_nan());
+    }
+
+    #[test]
+    fn poisoned_quantile_acc_stops_allocating_after_poison() {
+        let mut acc = QuantileAcc::new(true);
+        assert_eq!(acc.push(f64::NAN), 0);
+        for i in 0..500 {
+            assert_eq!(acc.push(i as f64), 0);
+        }
+        assert_eq!(acc.quantile(0.5), None);
+        assert_eq!(acc.quantile(0.99), None);
+    }
+
+    #[test]
+    fn monotonic_string_max_replacement_releases_evicted_bytes_from_pool() {
+        let points: Vec<MetricPoint> = (0..64)
+            .map(|i| MetricPoint {
+                timestamp_ms: i,
+                name: format!("k{i:03}_{}", "x".repeat(4096)),
+                value: 1.0,
+                ..Default::default()
+            })
+            .collect();
+        let batch = metrics_to_record_batch(&points).unwrap();
+        let spec = UnifiedQuerySpec {
+            domain: QueryDomain::Metrics,
+            agg_specs: vec!["max:name".into()],
+            ..Default::default()
+        };
+        let plan = CompiledPlan::compile(&spec, None, false).unwrap();
+        // Tight 32 KiB pool: 64 * 4 KiB = 256 KiB cumulative would OOM without net-delta shrinking!
+        let pool = Arc::new(GreedyMemoryPool::new(32 * 1024));
+        let mut exec = ColumnarExecutor::new(plan, false, &pool, 32 * 1024);
+        exec.ingest_batch(&batch, None).unwrap();
+        assert!(
+            pool.reserved() <= 16 * 1024,
+            "pool must reflect only retained max string, got {}",
+            pool.reserved()
+        );
+        let (_schema, out) = exec.finish().unwrap();
+        let max_arr = out[0]
+            .column_by_name("max_name")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .unwrap();
+        assert!(max_arr.value(0).starts_with("k063_"));
     }
 }

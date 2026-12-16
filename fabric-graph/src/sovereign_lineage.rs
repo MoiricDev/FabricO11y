@@ -230,14 +230,16 @@ fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut Soverei
             &mut chain.nomos.accelerator_clock_mhz,
         );
         attr_str(a, "silicon.phase", &mut chain.nomos.silicon_phase);
-        attr_f64(
+        attr_energy_joules(
             a,
             "energy.joules_per_token",
+            "energy.joules_per_token_uj",
             &mut chain.nomos.energy_joules_per_token,
         );
-        attr_f64(
+        attr_energy_joules(
             a,
             "energy.joules_per_warrant",
+            "energy.joules_per_warrant_uj",
             &mut chain.nomos.energy_joules_per_warrant,
         );
         attr_str(a, "hardware.component", &mut chain.nomos.hardware_component);
@@ -392,6 +394,26 @@ fn attr_f64(a: &BTreeMap<String, String>, k: &str, dst: &mut Option<f64>) {
         .filter(|v| v.is_finite())
     {
         *dst = Some(v);
+    }
+}
+fn attr_energy_joules(
+    a: &BTreeMap<String, String>,
+    joules_key: &str,
+    uj_key: &str,
+    dst: &mut Option<f64>,
+) {
+    if let Some(v) = a
+        .get(joules_key)
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+    {
+        *dst = Some(v);
+    } else if let Some(uj) = a
+        .get(uj_key)
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+    {
+        *dst = Some(uj * 1e-6);
     }
 }
 fn attr_num<T: std::str::FromStr>(a: &BTreeMap<String, String>, k: &str, dst: &mut Option<T>) {

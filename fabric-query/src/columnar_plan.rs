@@ -192,8 +192,20 @@ impl Ord for ScalarCell {
             (Self::UInt32(a), Self::UInt32(b)) => a.cmp(b),
             (Self::UInt64(a), Self::UInt64(b)) => a.cmp(b),
             (Self::Float64(a), Self::Float64(b)) => {
-                let na = if *a == 0.0 { 0.0 } else { *a };
-                let nb = if *b == 0.0 { 0.0 } else { *b };
+                let na = if a.is_nan() {
+                    f64::NAN
+                } else if *a == 0.0 {
+                    0.0
+                } else {
+                    *a
+                };
+                let nb = if b.is_nan() {
+                    f64::NAN
+                } else if *b == 0.0 {
+                    0.0
+                } else {
+                    *b
+                };
                 na.total_cmp(&nb)
             }
             (Self::Utf8(a), Self::Utf8(b)) => a.cmp(b),
