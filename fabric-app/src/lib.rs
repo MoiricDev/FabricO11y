@@ -9,22 +9,28 @@ pub use admission_kernel::{Phase, Slot, reserve};
 pub use fabric_core::{
     AblationError, AblationRecord, ApplianceState, AttributionFinding, AttributionPair, CivilDate,
     ColumnType, DEFAULT_ADDITIVE_BAND_BPS, EdgeHudError, EdgeHudProjection,
-    EdgeHudSessionTelemetry, EnergyMicroJoules, FastDDSketch, FleetEngramAggregator,
+    EdgeHudSessionTelemetry, EnergyMicroJoules, EscalationParetoReport, EscalationPostureKind,
+    EscalationPostureRank, EscalationPostureSample, FastDDSketch, FleetEngramAggregator,
     FleetEngramSample, FleetEngramSummary, InterferenceAnalysisOptions,
     InterferenceAnalysisRequest, InterferenceClass, InterferenceCoordinate, InterferenceMatrix,
     InterferenceMetric, MAX_ABLATION_BATCH_RECORDS, MAX_ABLATION_INPUT_BYTES,
     MAX_ABLATION_METRIC_MAGNITUDE, MAX_ABLATION_RUNG_ID, MAX_ADDITIVE_BAND_BPS,
-    MAX_EDGE_HUD_INPUT_BYTES, MAX_OVERLAP_BPS, MICRO_UNITS_SCALE, MIN_SERVING_DRAFT_TAU_MICRO,
-    MIN_SERVING_VRAM_RESERVE_MIB, MeshBindScope, MetricInterference, MetricPolarity,
-    NS_PER_TOK_RECIPROCAL_NUMERATOR, NormalizedAblationRecord, PageHinkleyCusum,
-    PairwiseInterferenceEntry, PostVonNeumannPattern, QueryDomain, RegimeShiftFinding,
-    SignetReceiptError, SignetReceiptSummary, StorageLayout, StreamingBivariateAttribution,
-    UnifiedQuerySpec, analyze_pairwise_interference, analyze_pairwise_interference_with_options,
-    build_unified_sql, compute_delta_log_bps, conventions, decode_ablation_batch_json,
-    decode_ablation_record_json, decode_and_analyze_interference_json,
-    decode_and_analyze_interference_json_with_options, decode_and_project_edge_hud_json,
-    decode_edge_hud_session_json, decode_signet_receipt, format_rfc3339_ns,
-    project_edge_hud_session, throughput_micro_to_ns_per_tok, validate_ablation_record,
+    MAX_EDGE_HUD_INPUT_BYTES, MAX_ESCALATION_POSTURES, MAX_EVAL_NLL_REGRESSION_MICRO_NATS,
+    MAX_MOIRIC_RATCHET_INPUT_BYTES, MAX_OVERLAP_BPS, MAX_SSE_P95_OVER_P50_BPS, MAX_UI_FRAME_P99_US,
+    MICRO_UNITS_SCALE, MIN_SERVING_DRAFT_TAU_MICRO, MIN_SERVING_VRAM_FREE_MIB,
+    MIN_SERVING_VRAM_RESERVE_MIB, MIN_SSE_P95_OVER_P50_BPS, MeshBindScope, MetricInterference,
+    MetricPolarity, MetricRatchetDelta, MetricRatchetTier, MoiricRatchetError, MoiricRatchetReport,
+    MoiricRatchetRequest, NS_PER_TOK_RECIPROCAL_NUMERATOR, NormalizedAblationRecord,
+    PageHinkleyCusum, PairwiseInterferenceEntry, PostVonNeumannPattern, QueryDomain,
+    RATCHET_DEADBAND_BPS, RatchetSnapshot, RatchetVerdict, RegimeShiftFinding, SignetReceiptError,
+    SignetReceiptSummary, StorageLayout, StreamingBivariateAttribution, UnifiedQuerySpec,
+    analyze_pairwise_interference, analyze_pairwise_interference_with_options, build_unified_sql,
+    compute_delta_log_bps, conventions, decode_ablation_batch_json, decode_ablation_record_json,
+    decode_and_analyze_interference_json, decode_and_analyze_interference_json_with_options,
+    decode_and_evaluate_moiric_ratchet_json, decode_and_project_edge_hud_json,
+    decode_edge_hud_session_json, decode_moiric_ratchet_request_json, decode_signet_receipt,
+    evaluate_moiric_ratchet, format_rfc3339_ns, project_edge_hud_session,
+    throughput_micro_to_ns_per_tok, validate_ablation_record,
 };
 pub use fabric_ports::{
     ColumnarQueryRequest, ColumnarQuerySummary, DriftEvaluationOutcome, DriftEvaluationPort,
@@ -204,6 +210,17 @@ pub const CAPABILITY_CATALOG: &[CapabilityDescriptor] = &[
         input_formats: &["json"],
         output_formats: &["json", "ndjson", "hud", "text"],
         complexity: "O(N) time and space in input bytes (<= 64 KiB); O(1) projection arithmetic",
+    },
+    CapabilityDescriptor {
+        id: "moiric-ratchet-and-ui-projector",
+        owner: "fabric-core::moiric_ratchet::evaluate_moiric_ratchet",
+        layer: "core",
+        status: "active",
+        api_surface: "fabric_app::FabricApp::evaluate_moiric_ratchet",
+        cli_command: "fabric evaluate-ratchet",
+        input_formats: &["json"],
+        output_formats: &["json", "ndjson", "text"],
+        complexity: "O(N + P^2) time and O(N + P) space in input bytes (<= 16 MiB) and postures",
     },
 ];
 
@@ -475,5 +492,21 @@ impl FabricApp {
     /// edge HUD output with SHA-256 digests (`O(N)` time and space in `raw.len() <= 64 KiB`).
     pub fn project_edge_hud_json(raw: &[u8]) -> Result<EdgeHudProjection, EdgeHudError> {
         decode_and_project_edge_hud_json(raw)
+    }
+
+    /// Evaluates candidate vs. incumbent promotion under the two-tier `50 bps` additive deadband
+    /// and ranks empirical `MoE E_ext` escalation postures by Pareto dominance (`O(P^2)` time, `O(P)` space).
+    pub fn evaluate_moiric_ratchet(
+        req: &MoiricRatchetRequest,
+    ) -> Result<MoiricRatchetReport, MoiricRatchetError> {
+        evaluate_moiric_ratchet(req)
+    }
+
+    /// Strictly decodes lossless JSON (`<= 16 MiB`) and evaluates the Moiric promotion ratchet
+    /// and escalation posture Pareto frontier (`O(N + P^2)` time, `O(N + P)` space).
+    pub fn evaluate_moiric_ratchet_json(
+        raw: &[u8],
+    ) -> Result<MoiricRatchetReport, MoiricRatchetError> {
+        decode_and_evaluate_moiric_ratchet_json(raw)
     }
 }

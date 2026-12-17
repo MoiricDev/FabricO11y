@@ -22,6 +22,7 @@ pub mod fast_sketch;
 pub mod fleet_engram;
 pub mod guide;
 pub mod model;
+pub mod moiric_ratchet;
 pub mod paths;
 pub mod query_spec;
 pub mod retention;
@@ -79,6 +80,15 @@ pub use model::{
     HostSnapshot, LogRecord, MemorySnapshot, MetricPoint, MountUsage, ProcessSample, PsiMetrics,
     PsiResource, SCHEMA_VERSION, SPINDLE_PROVENANCE_COLUMN, SelfHealthSummary, SliceSummary,
     SpindleProvenance, TraceSpanRecord, UnitRecord, ZramStats,
+};
+pub use moiric_ratchet::{
+    EscalationParetoReport, EscalationPostureKind, EscalationPostureRank, EscalationPostureSample,
+    MAX_ESCALATION_POSTURES, MAX_EVAL_NLL_REGRESSION_MICRO_NATS, MAX_MOIRIC_RATCHET_INPUT_BYTES,
+    MAX_SSE_P95_OVER_P50_BPS, MAX_UI_FRAME_P99_US, MIN_SERVING_VRAM_FREE_MIB,
+    MIN_SSE_P95_OVER_P50_BPS, MetricRatchetDelta, MetricRatchetTier, MoiricRatchetError,
+    MoiricRatchetReport, MoiricRatchetRequest, RATCHET_DEADBAND_BPS, RatchetSnapshot,
+    RatchetVerdict, decode_and_evaluate_moiric_ratchet_json, decode_moiric_ratchet_request_json,
+    evaluate_moiric_ratchet,
 };
 pub use paths::{
     DEFAULT_DATA_DIR, DEFAULT_TMP_DIR, PathPolicyError, StorageLayout, normalize_lexical_path,
