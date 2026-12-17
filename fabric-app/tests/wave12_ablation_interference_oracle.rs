@@ -122,9 +122,9 @@ fn canonical_four_rung_suite() -> Vec<AblationRecord> {
 }
 
 #[test]
-fn fabric_app_registers_ablation_interference_capability_with_14_entries() {
+fn fabric_app_registers_ablation_interference_capability_with_15_entries() {
     let caps = FabricApp::capabilities();
-    assert_eq!(caps.len(), 14, "expected 14 active FabricO11y capabilities");
+    assert_eq!(caps.len(), 15, "expected 15 active FabricO11y capabilities");
     let entry = caps
         .iter()
         .find(|c| c.id == "ablation-interference-analyzer")
