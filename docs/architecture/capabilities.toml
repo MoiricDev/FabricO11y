@@ -130,3 +130,12 @@ consumers = ["fabric-app", "fabric-cli"]
 forbid_redefinition = ["pub struct EdgeHudSessionTelemetry", "pub struct EdgeHudProjection", "pub enum ApplianceState", "pub enum MeshBindScope", "pub fn project_edge_hud_session"]
 api_surface = "fabric_app::FabricApp::project_edge_hud"
 cli_command = "fabric project-edge-hud"
+
+[capabilities.moiric-ratchet-and-ui-projector]
+owner = "fabric-core::moiric_ratchet::evaluate_moiric_ratchet"
+layer = "core"
+status = "active"
+consumers = ["fabric-app", "fabric-cli"]
+forbid_redefinition = ["pub struct MoiricRatchetRequest", "pub struct MoiricRatchetReport", "pub enum RatchetVerdict", "pub enum EscalationPostureKind", "pub fn evaluate_moiric_ratchet"]
+api_surface = "fabric_app::FabricApp::evaluate_moiric_ratchet"
+cli_command = "fabric evaluate-ratchet"
