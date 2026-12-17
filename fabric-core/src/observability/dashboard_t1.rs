@@ -1,0 +1,236 @@
+#![forbid(unsafe_code)]
+//! Canonical Tier 1 perspective dashboards (`t1-reliability`..`t1-o11y`).
+
+use super::dashboard_catalog::build_panels;
+use super::{Aggregation, DashboardSpec, Perspective, SignalKind, Tier};
+
+/// Canonical Tier 1 perspective dashboards (`t1-reliability`..`t1-o11y`).
+#[must_use]
+pub fn canonical_tier1_dashboards() -> Vec<DashboardSpec> {
+    use Aggregation as A;
+    use Perspective as P;
+    use SignalKind as K;
+    let ex = Some("trace_id");
+    vec![
+        DashboardSpec {
+            id: "t1-reliability".into(),
+            tier: Tier::Tier1,
+            refresh_interval_s: 10,
+            annotations_enabled: true,
+            panels: build_panels(&[
+                (
+                    "t1-rel-1",
+                    "Multi-Window SLO Burn",
+                    P::Reliability,
+                    "slo.burn_rate",
+                    K::BurnRate,
+                    A::Max,
+                    None,
+                ),
+                (
+                    "t1-rel-2",
+                    "5xx Ratio by Service",
+                    P::Reliability,
+                    "service.error_ratio",
+                    K::ErrorRate,
+                    A::P99,
+                    ex,
+                ),
+                (
+                    "t1-rel-3",
+                    "Latency p50/p95/p99 + Exemplar",
+                    P::Reliability,
+                    "service.latency_p99_us",
+                    K::LatencyHistogram,
+                    A::P99,
+                    ex,
+                ),
+                (
+                    "t1-rel-4",
+                    "Request Rate (RPS)",
+                    P::Reliability,
+                    "service.request_rate_rps",
+                    K::Throughput,
+                    A::Sum,
+                    None,
+                ),
+            ]),
+        },
+        DashboardSpec {
+            id: "t1-ai-ml".into(),
+            tier: Tier::Tier1,
+            refresh_interval_s: 10,
+            annotations_enabled: true,
+            panels: build_panels(&[
+                (
+                    "t1-ai-1",
+                    "TTFT p99 by Model/Prompt",
+                    P::AiMl,
+                    "ai.ttft_p99_us",
+                    K::LatencyHistogram,
+                    A::P99,
+                    ex,
+                ),
+                (
+                    "t1-ai-2",
+                    "TPOT p99 by Model/Prompt",
+                    P::AiMl,
+                    "ai.tpot_p99_us",
+                    K::LatencyHistogram,
+                    A::P99,
+                    ex,
+                ),
+                (
+                    "t1-ai-3",
+                    "Tool Schema Failures (5m)",
+                    P::AiMl,
+                    "ai.tool_schema_error_bps",
+                    K::ErrorRate,
+                    A::Max,
+                    ex,
+                ),
+                (
+                    "t1-ai-4",
+                    "Async Semantic Eval Lag (6h)",
+                    P::AiMl,
+                    "ai.semantic_eval_lag_s",
+                    K::Gauge,
+                    A::Max,
+                    None,
+                ),
+            ]),
+        },
+        DashboardSpec {
+            id: "t1-platform".into(),
+            tier: Tier::Tier1,
+            refresh_interval_s: 15,
+            annotations_enabled: true,
+            panels: build_panels(&[
+                (
+                    "t1-plt-1",
+                    "Queue Depth (Max)",
+                    P::Platform,
+                    "platform.queue_depth_max",
+                    K::Saturation,
+                    A::Max,
+                    None,
+                ),
+                (
+                    "t1-plt-2",
+                    "Quota Utilization (Max)",
+                    P::Platform,
+                    "platform.quota_utilization_max_bps",
+                    K::Saturation,
+                    A::Max,
+                    None,
+                ),
+                (
+                    "t1-plt-3",
+                    "Scheduler Wait p99",
+                    P::Platform,
+                    "platform.scheduler_wait_p99_us",
+                    K::LatencyHistogram,
+                    A::P99,
+                    ex,
+                ),
+                (
+                    "t1-plt-4",
+                    "Consumer Lag (Max)",
+                    P::Platform,
+                    "platform.consumer_lag_max",
+                    K::Saturation,
+                    A::Max,
+                    None,
+                ),
+            ]),
+        },
+        DashboardSpec {
+            id: "t1-infra".into(),
+            tier: Tier::Tier1,
+            refresh_interval_s: 10,
+            annotations_enabled: true,
+            panels: build_panels(&[
+                (
+                    "t1-inf-1",
+                    "Node CPU PSI Heatmap",
+                    P::Infra,
+                    "infra.cpu_psi_max_bps",
+                    K::Saturation,
+                    A::Heatmap,
+                    None,
+                ),
+                (
+                    "t1-inf-2",
+                    "Node Mem PSI (Max)",
+                    P::Infra,
+                    "infra.mem_psi_max_bps",
+                    K::Saturation,
+                    A::Max,
+                    None,
+                ),
+                (
+                    "t1-inf-3",
+                    "GPU Util 2D Heatmap",
+                    P::Infra,
+                    "infra.gpu_util_heatmap",
+                    K::Saturation,
+                    A::Heatmap,
+                    None,
+                ),
+                (
+                    "t1-inf-4",
+                    "VRAM Headroom (Min MiB)",
+                    P::Infra,
+                    "infra.vram_free_min_mib",
+                    K::Gauge,
+                    A::Min,
+                    None,
+                ),
+            ]),
+        },
+        DashboardSpec {
+            id: "t1-o11y".into(),
+            tier: Tier::Tier1,
+            refresh_interval_s: 10,
+            annotations_enabled: true,
+            panels: build_panels(&[
+                (
+                    "t1-o11y-1",
+                    "Collector Ingest Drop",
+                    P::Observability,
+                    "o11y.ingest_drop_bps",
+                    K::PipelineHealth,
+                    A::Max,
+                    None,
+                ),
+                (
+                    "t1-o11y-2",
+                    "Pipeline Lag p99",
+                    P::Observability,
+                    "o11y.pipeline_lag_p99_us",
+                    K::LatencyHistogram,
+                    A::P99,
+                    ex,
+                ),
+                (
+                    "t1-o11y-3",
+                    "Watchdog Heartbeat Age",
+                    P::Observability,
+                    "o11y.watchdog_heartbeat_age_s",
+                    K::PipelineHealth,
+                    A::Max,
+                    None,
+                ),
+                (
+                    "t1-o11y-4",
+                    "Cardinality Rejections",
+                    P::Observability,
+                    "o11y.cardinality_reject_count",
+                    K::Counter,
+                    A::Sum,
+                    None,
+                ),
+            ]),
+        },
+    ]
+}

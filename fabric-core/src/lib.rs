@@ -11,7 +11,7 @@ pub mod attribution;
 pub mod calendar;
 pub mod changepoint;
 pub mod conventions;
-pub mod edge_hud;
+pub mod observability;
 pub mod evidence_manifest {
     pub use fabric_evidence::evidence_manifest::*;
 }
@@ -55,12 +55,6 @@ pub use attribution::{
 };
 pub use calendar::{CivilDate, format_rfc3339_ns};
 pub use changepoint::{NamedRegimeShift, PageHinkleyCusum, RegimeShiftFinding, ShiftDirection};
-pub use edge_hud::{
-    ApplianceState, EdgeHudError, EdgeHudProjection, EdgeHudSessionTelemetry,
-    MAX_EDGE_HUD_INPUT_BYTES, MIN_SERVING_DRAFT_TAU_MICRO, MIN_SERVING_VRAM_RESERVE_MIB,
-    MeshBindScope, decode_and_project_edge_hud_json, decode_edge_hud_session_json,
-    project_edge_hud_session,
-};
 pub use evidence_manifest::{
     ArtifactContentDigest, ArtifactKind, ArtifactReference, AttemptManifest, AttemptManifestDigest,
     AttemptOverride, CanonicalRecordDigest, ClockProvenance, DigestAlgorithm, DigestClaim,
@@ -89,6 +83,20 @@ pub use moiric_ratchet::{
     MoiricRatchetReport, MoiricRatchetRequest, RATCHET_DEADBAND_BPS, RatchetSnapshot,
     RatchetVerdict, decode_and_evaluate_moiric_ratchet_json, decode_moiric_ratchet_request_json,
     evaluate_moiric_ratchet,
+};
+pub use observability::{
+    ALLOWED_TSDB_LABELS, Aggregation, AiAlertEvaluation, AiTrajectoryRow, AlertSeverity,
+    CANONICAL_SIGNALS, CardinalityGuard, ChangeAnnotation, ChangeAnnotationBus, ChangeCategory,
+    DashboardSpec, ExemplarRoute, FORBIDDEN_TSDB_ATTRIBUTES, FaultMatrixReport, FaultTestOutcome,
+    HostGpuRow, LatencyHistogramQuantiles, MAX_ACTIVE_PROMPT_VERSIONS,
+    MAX_OBSERVABILITY_INPUT_BYTES, MAX_PANEL_TITLE_LEN, MAX_TENANT_ID_CARDINALITY,
+    MAX_TIER0_PANELS, MAX_TIME_REFRESH_S, MIN_TIME_REFRESH_S, ObservabilityError,
+    ObservabilitySnapshot, PanelSpec, PanelTelemetry, Perspective, ReleaseDiffRecord,
+    SignalDescriptor, SignalKind, Tier, TraceSpanRow, WATCHDOG_HEARTBEAT_INTERVAL_S,
+    WATCHDOG_PAGE_TIMEOUT_S, WatchdogEvaluator, WatchdogState, WatchdogStatus,
+    canonical_tier0_dashboard, canonical_tier1_dashboards, decode_and_validate_dashboard_spec_json,
+    demo_observability_snapshot, evaluate_ai_alerts, evaluate_slo_burn, lookup_signal,
+    run_fault_injection_matrix, validate_dashboard_spec,
 };
 pub use paths::{
     DEFAULT_DATA_DIR, DEFAULT_TMP_DIR, PathPolicyError, StorageLayout, normalize_lexical_path,

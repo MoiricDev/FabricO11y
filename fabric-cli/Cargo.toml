@@ -8,6 +8,10 @@ license.workspace = true
 name = "fabric"
 path = "src/main.rs"
 
+[[bin]]
+name = "fabric-watchdog"
+path = "src/watchdog_main.rs"
+
 [dependencies]
 admission-kernel = { path = "../admission-kernel" }
 arrow.workspace = true

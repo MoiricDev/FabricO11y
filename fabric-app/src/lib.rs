@@ -7,30 +7,38 @@
 
 pub use admission_kernel::{Phase, Slot, reserve};
 pub use fabric_core::{
-    AblationError, AblationRecord, ApplianceState, AttributionFinding, AttributionPair, CivilDate,
-    ColumnType, DEFAULT_ADDITIVE_BAND_BPS, EdgeHudError, EdgeHudProjection,
-    EdgeHudSessionTelemetry, EnergyMicroJoules, EscalationParetoReport, EscalationPostureKind,
-    EscalationPostureRank, EscalationPostureSample, FastDDSketch, FleetEngramAggregator,
-    FleetEngramSample, FleetEngramSummary, InterferenceAnalysisOptions,
-    InterferenceAnalysisRequest, InterferenceClass, InterferenceCoordinate, InterferenceMatrix,
-    InterferenceMetric, MAX_ABLATION_BATCH_RECORDS, MAX_ABLATION_INPUT_BYTES,
-    MAX_ABLATION_METRIC_MAGNITUDE, MAX_ABLATION_RUNG_ID, MAX_ADDITIVE_BAND_BPS,
-    MAX_EDGE_HUD_INPUT_BYTES, MAX_ESCALATION_POSTURES, MAX_EVAL_NLL_REGRESSION_MICRO_NATS,
-    MAX_MOIRIC_RATCHET_INPUT_BYTES, MAX_OVERLAP_BPS, MAX_SSE_P95_OVER_P50_BPS, MAX_UI_FRAME_P99_US,
-    MICRO_UNITS_SCALE, MIN_SERVING_DRAFT_TAU_MICRO, MIN_SERVING_VRAM_FREE_MIB,
-    MIN_SERVING_VRAM_RESERVE_MIB, MIN_SSE_P95_OVER_P50_BPS, MeshBindScope, MetricInterference,
-    MetricPolarity, MetricRatchetDelta, MetricRatchetTier, MoiricRatchetError, MoiricRatchetReport,
-    MoiricRatchetRequest, NS_PER_TOK_RECIPROCAL_NUMERATOR, NormalizedAblationRecord,
-    PageHinkleyCusum, PairwiseInterferenceEntry, PostVonNeumannPattern, QueryDomain,
-    RATCHET_DEADBAND_BPS, RatchetSnapshot, RatchetVerdict, RegimeShiftFinding, SignetReceiptError,
-    SignetReceiptSummary, StorageLayout, StreamingBivariateAttribution, UnifiedQuerySpec,
-    analyze_pairwise_interference, analyze_pairwise_interference_with_options, build_unified_sql,
+    ALLOWED_TSDB_LABELS, AblationError, AblationRecord, Aggregation, AiAlertEvaluation,
+    AiTrajectoryRow, AlertSeverity, AttributionFinding, AttributionPair, CANONICAL_SIGNALS,
+    CardinalityGuard, ChangeAnnotation, ChangeAnnotationBus, ChangeCategory, CivilDate, ColumnType,
+    DEFAULT_ADDITIVE_BAND_BPS, DashboardSpec, EnergyMicroJoules, EscalationParetoReport,
+    EscalationPostureKind, EscalationPostureRank, EscalationPostureSample, ExemplarRoute,
+    FORBIDDEN_TSDB_ATTRIBUTES, FastDDSketch, FaultMatrixReport, FaultTestOutcome,
+    FleetEngramAggregator, FleetEngramSample, FleetEngramSummary, HostGpuRow,
+    InterferenceAnalysisOptions, InterferenceAnalysisRequest, InterferenceClass,
+    InterferenceCoordinate, InterferenceMatrix, InterferenceMetric, LatencyHistogramQuantiles,
+    MAX_ABLATION_BATCH_RECORDS, MAX_ABLATION_INPUT_BYTES, MAX_ABLATION_METRIC_MAGNITUDE,
+    MAX_ABLATION_RUNG_ID, MAX_ACTIVE_PROMPT_VERSIONS, MAX_ADDITIVE_BAND_BPS,
+    MAX_ESCALATION_POSTURES, MAX_EVAL_NLL_REGRESSION_MICRO_NATS, MAX_MOIRIC_RATCHET_INPUT_BYTES,
+    MAX_OBSERVABILITY_INPUT_BYTES, MAX_OVERLAP_BPS, MAX_PANEL_TITLE_LEN, MAX_SSE_P95_OVER_P50_BPS,
+    MAX_TENANT_ID_CARDINALITY, MAX_TIER0_PANELS, MAX_TIME_REFRESH_S, MAX_UI_FRAME_P99_US,
+    MICRO_UNITS_SCALE, MIN_SERVING_VRAM_FREE_MIB, MIN_SSE_P95_OVER_P50_BPS, MIN_TIME_REFRESH_S,
+    MetricInterference, MetricPolarity, MetricRatchetDelta, MetricRatchetTier, MoiricRatchetError,
+    MoiricRatchetReport, MoiricRatchetRequest, NS_PER_TOK_RECIPROCAL_NUMERATOR,
+    NormalizedAblationRecord, ObservabilityError, ObservabilitySnapshot, PageHinkleyCusum,
+    PairwiseInterferenceEntry, PanelSpec, PanelTelemetry, Perspective, PostVonNeumannPattern,
+    QueryDomain, RATCHET_DEADBAND_BPS, RatchetSnapshot, RatchetVerdict, RegimeShiftFinding,
+    ReleaseDiffRecord, SignalDescriptor, SignalKind, SignetReceiptError, SignetReceiptSummary,
+    StorageLayout, StreamingBivariateAttribution, Tier, TraceSpanRow, UnifiedQuerySpec,
+    WATCHDOG_HEARTBEAT_INTERVAL_S, WATCHDOG_PAGE_TIMEOUT_S, WatchdogEvaluator, WatchdogState,
+    WatchdogStatus, analyze_pairwise_interference, analyze_pairwise_interference_with_options,
+    build_unified_sql, canonical_tier0_dashboard, canonical_tier1_dashboards,
     compute_delta_log_bps, conventions, decode_ablation_batch_json, decode_ablation_record_json,
     decode_and_analyze_interference_json, decode_and_analyze_interference_json_with_options,
-    decode_and_evaluate_moiric_ratchet_json, decode_and_project_edge_hud_json,
-    decode_edge_hud_session_json, decode_moiric_ratchet_request_json, decode_signet_receipt,
-    evaluate_moiric_ratchet, format_rfc3339_ns, project_edge_hud_session,
-    throughput_micro_to_ns_per_tok, validate_ablation_record,
+    decode_and_evaluate_moiric_ratchet_json, decode_and_validate_dashboard_spec_json,
+    decode_moiric_ratchet_request_json, decode_signet_receipt, demo_observability_snapshot,
+    evaluate_ai_alerts, evaluate_moiric_ratchet, evaluate_slo_burn, format_rfc3339_ns,
+    lookup_signal, run_fault_injection_matrix, throughput_micro_to_ns_per_tok,
+    validate_ablation_record, validate_dashboard_spec,
 };
 pub use fabric_ports::{
     ColumnarQueryRequest, ColumnarQuerySummary, DriftEvaluationOutcome, DriftEvaluationPort,
@@ -201,15 +209,15 @@ pub const CAPABILITY_CATALOG: &[CapabilityDescriptor] = &[
         complexity: "O(R log R + P * M) time, O(R + P * M) space",
     },
     CapabilityDescriptor {
-        id: "edge-hud-session-projector",
-        owner: "fabric-core::edge_hud::project_edge_hud_session",
+        id: "unified-observability-tui",
+        owner: "fabric-core::observability::validate_dashboard_spec",
         layer: "core",
         status: "active",
-        api_surface: "fabric_app::FabricApp::project_edge_hud",
-        cli_command: "fabric project-edge-hud",
+        api_surface: "fabric_app::FabricApp::validate_dashboard_spec",
+        cli_command: "fabric tui",
         input_formats: &["json"],
-        output_formats: &["json", "ndjson", "hud", "text"],
-        complexity: "O(N) time and space in input bytes (<= 64 KiB); O(1) projection arithmetic",
+        output_formats: &["ansi", "json", "png"],
+        complexity: "O(N + P) time and space in input bytes (<= 4 MiB) and panels (<= 15)",
     },
     CapabilityDescriptor {
         id: "moiric-ratchet-and-ui-projector",
@@ -480,18 +488,53 @@ impl FabricApp {
         )
     }
 
-    /// Validates live power, VRAM reserve, idle park, and speculative draft acceptance invariants
-    /// and projects deterministic HUD output with SHA-256 digests (`O(1)` time and space).
-    pub fn project_edge_hud(
-        telemetry: &EdgeHudSessionTelemetry,
-    ) -> Result<EdgeHudProjection, EdgeHudError> {
-        project_edge_hud_session(telemetry)
+    /// Validates a Dashboard-as-Code specification against Invariants 1–4 (`O(P)` time, `O(1)` space).
+    pub fn validate_dashboard_spec(spec: &DashboardSpec) -> Result<(), ObservabilityError> {
+        validate_dashboard_spec(spec)
     }
 
-    /// Strictly decodes lossless `u64`/`u32` JSON session telemetry and projects deterministic
-    /// edge HUD output with SHA-256 digests (`O(N)` time and space in `raw.len() <= 64 KiB`).
-    pub fn project_edge_hud_json(raw: &[u8]) -> Result<EdgeHudProjection, EdgeHudError> {
-        decode_and_project_edge_hud_json(raw)
+    /// Strictly decodes and validates a Dashboard-as-Code JSON payload (`O(N)` time/space).
+    pub fn validate_dashboard_spec_json(raw: &[u8]) -> Result<DashboardSpec, ObservabilityError> {
+        decode_and_validate_dashboard_spec_json(raw)
+    }
+
+    /// Evaluates multi-window SLO error-budget burn (`1h > 14.4 && 5m > 14.4` Page; `24h > 3.0 && 2h > 3.0` Ticket).
+    #[must_use]
+    pub const fn evaluate_slo_burn(
+        burn_1h_milli: u64,
+        burn_5m_milli: u64,
+        burn_24h_milli: u64,
+        burn_2h_milli: u64,
+    ) -> AlertSeverity {
+        evaluate_slo_burn(burn_1h_milli, burn_5m_milli, burn_24h_milli, burn_2h_milli)
+    }
+
+    /// Evaluates fast AI proxies (`5m–15m` Page) vs. async semantic evals (`1h–6h` Ticket).
+    #[must_use]
+    pub const fn evaluate_ai_alerts(
+        fast_proxy_window_s: u32,
+        fast_proxy_error_bps: u32,
+        fast_proxy_latency_ratio_bps: u32,
+        async_eval_window_s: u32,
+        async_eval_drift_bps: u32,
+    ) -> AiAlertEvaluation {
+        evaluate_ai_alerts(
+            fast_proxy_window_s,
+            fast_proxy_error_bps,
+            fast_proxy_latency_ratio_bps,
+            async_eval_window_s,
+            async_eval_drift_bps,
+        )
+    }
+
+    /// Evaluates out-of-band watchdog liveness (`60s` heartbeat / `180s` out-of-band page).
+    #[must_use]
+    pub fn evaluate_watchdog_liveness(
+        last_heartbeat_s: Option<i64>,
+        now_s: i64,
+        ingest_drop_bps: u32,
+    ) -> WatchdogStatus {
+        WatchdogEvaluator::evaluate(last_heartbeat_s, now_s, ingest_drop_bps)
     }
 
     /// Evaluates candidate vs. incumbent promotion under the two-tier `50 bps` additive deadband
