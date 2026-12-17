@@ -122,14 +122,14 @@ forbid_redefinition = ["pub struct AblationRecord", "pub enum PostVonNeumannPatt
 api_surface = "fabric_app::FabricApp::analyze_interference"
 cli_command = "fabric analyze-interference / fabric ingest-ablation"
 
-[capabilities.edge-hud-session-projector]
-owner = "fabric-core::edge_hud::project_edge_hud_session"
+[capabilities.unified-observability-tui]
+owner = "fabric-core::observability::validate_dashboard_spec"
 layer = "core"
 status = "active"
-consumers = ["fabric-app", "fabric-cli"]
-forbid_redefinition = ["pub struct EdgeHudSessionTelemetry", "pub struct EdgeHudProjection", "pub enum ApplianceState", "pub enum MeshBindScope", "pub fn project_edge_hud_session"]
-api_surface = "fabric_app::FabricApp::project_edge_hud"
-cli_command = "fabric project-edge-hud"
+consumers = ["fabric-app", "fabric-store", "fabric-cli"]
+forbid_redefinition = ["pub struct DashboardSpec", "pub struct ChangeAnnotation", "pub struct CardinalityGuard", "pub struct WatchdogEvaluator", "pub fn validate_dashboard_spec"]
+api_surface = "fabric_app::FabricApp::validate_dashboard_spec"
+cli_command = "fabric tui"
 
 [capabilities.moiric-ratchet-and-ui-projector]
 owner = "fabric-core::moiric_ratchet::evaluate_moiric_ratchet"
