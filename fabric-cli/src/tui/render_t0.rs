@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Tier 0 (`System Vital Signs`, `5 rows x 3 panels = 15 panels`, `160x45`, 0 scroll).
+//! Tier 0 (`System Vital Signs`, `5 rows x 3 panels = 15 panels`, full-viewport 0-scroll layout).
 
 use super::framebuffer::FrameBuffer;
 use super::theme;
@@ -22,15 +22,39 @@ pub fn annotation_marker_cols(snap: &ObservabilitySnapshot, chart_w: usize) -> V
     cols
 }
 
-/// Renders Tier 0 (`System Vital Signs`) into `fb` (`160x45` default, zero vertical scrolling).
-pub fn render_tier0(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, selected_row: usize) {
-    let cols = fb.cols;
-    let rows = fb.rows;
+fn severity_badge(sev: AlertSeverity) -> (&'static str, theme::Rgb, theme::Rgb) {
+    match sev {
+        AlertSeverity::Ok => (" OK ", theme::ACCENT_OK, theme::BG_HERO),
+        AlertSeverity::Ticket => (" WARN ", theme::INK_DARK, theme::ACCENT_TICKET),
+        AlertSeverity::Page => (" CRIT ", theme::INK_PRIMARY, theme::ACCENT_PAGE),
+    }
+}
 
-    // Header Bar (Rows 0..2)
+/// Extracts a headline's primary measured value (drops scope words such as `min`/`p99`
+/// and parenthetical node notes) so ribbon KPIs are complete yet compact.
+fn kpi_measure(headline: &str) -> String {
+    const SKIP: [&str; 7] = ["min", "max", "lag", "drift", "p50", "p95", "p99"];
+    let core = headline.split(" (").next().unwrap_or(headline);
+    let toks: Vec<&str> = core.split_whitespace().collect();
+    let Some(pos) = toks
+        .iter()
+        .position(|t| !SKIP.contains(t) && t.chars().any(|c| c.is_ascii_digit()))
+    else {
+        return core.trim().to_string();
+    };
+    match toks.get(pos + 1).copied() {
+        Some("MiB") => format!("{}M", toks[pos]),
+        Some("GiB") => format!("{}G", toks[pos]),
+        Some("KiB") => format!("{}K", toks[pos]),
+        _ => toks[pos].to_string(),
+    }
+}
+
+fn draw_global_vital_ribbon(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot) {
+    let cols = fb.cols;
     fb.fill_rect(0, 0, cols, 2, theme::BG_HEADER);
     let header_left = format!(
-        " FABRIC O11Y | T0 SYSTEM VITAL SIGNS | UTC {} [15m] | env={} region={} svc={}",
+        " FABRIC O11Y │ T0 SYSTEM VITAL SIGNS │ UTC {} [15m] │ env={} region={} svc={}",
         snap.now_utc, snap.env, snap.region, snap.service
     );
     fb.put_str(
@@ -43,36 +67,100 @@ pub fn render_tier0(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, selected
         true,
     );
 
-    let page_count = snap
+    let page_n = snap
         .panels
         .iter()
         .filter(|p| p.severity == AlertSeverity::Page)
         .count();
-    let ticket_count = snap
+    let warn_n = snap
         .panels
         .iter()
         .filter(|p| p.severity == AlertSeverity::Ticket)
         .count();
-    let ticker = format!(
-        " ALERTS: PAGE={page_count} TICKET={ticket_count} | ANNOTATIONS: {} synchronized | INVARIANTS: 6/6 ACTIVE (NO MEAN LATENCY, NO SAT AVG)",
-        snap.annotations.len()
-    );
-    let ticker_fg = if page_count > 0 {
-        theme::ACCENT_PAGE
-    } else if ticket_count > 0 {
-        theme::ACCENT_TICKET
-    } else {
-        theme::ACCENT_OK
-    };
-    fb.put_str(0, 1, cols, &ticker, ticker_fg, theme::BG_HEADER, false);
 
-    // 5 Rows x 3 Panels = 15 Panels (Rows 2..42 -> 8 rows per perspective row)
-    let grid_top = 2;
-    let footer_h = 3;
+    let mut x = 1usize;
+    let inv_pill = " INVARIANTS 6/6 ";
+    fb.put_str(
+        x,
+        1,
+        inv_pill.len(),
+        inv_pill,
+        theme::INK_DARK,
+        theme::ACCENT_OK,
+        true,
+    );
+    x += inv_pill.len() + 2;
+
+    let alert_pill = format!(" PAGE {page_n} · WARN {warn_n} ");
+    let (a_fg, a_bg) = if page_n > 0 {
+        (theme::INK_PRIMARY, theme::ACCENT_PAGE)
+    } else if warn_n > 0 {
+        (theme::INK_DARK, theme::ACCENT_TICKET)
+    } else {
+        (theme::ACCENT_OK, theme::BG_HERO)
+    };
+    fb.put_str(x, 1, alert_pill.len(), &alert_pill, a_fg, a_bg, true);
+    x += alert_pill.len() + 2;
+
+    // Clean, complete global hero KPIs; an over-long KPI is dropped whole, never clipped mid-word.
+    let avail = cols.saturating_sub(x + 1);
+    let mut summary = String::new();
+    for (label, idx) in [
+        ("SLO", 0usize),
+        ("5XX", 1),
+        ("P99", 2),
+        ("AI", 3),
+        ("GPU", 10),
+        ("VRAM", 11),
+        ("WD", 14),
+    ] {
+        let Some(p) = snap.panels.get(idx) else {
+            continue;
+        };
+        let value = if label == "WD" && p.headline.starts_with("HEALTHY") {
+            format!("OK {}", p.headline.rsplit(' ').next().unwrap_or_default())
+        } else {
+            kpi_measure(&p.headline)
+        };
+        let kpi = format!("{label} {value}");
+        let sep = if summary.is_empty() { 0 } else { 3 };
+        if summary.chars().count() + sep + kpi.chars().count() > avail {
+            break;
+        }
+        if sep > 0 {
+            summary.push_str(" │ ");
+        }
+        summary.push_str(&kpi);
+    }
+    if !summary.is_empty() {
+        fb.put_str(
+            x,
+            1,
+            avail,
+            &summary,
+            theme::INK_PRIMARY,
+            theme::BG_HEADER,
+            true,
+        );
+    }
+}
+
+/// Renders Tier 0 (`System Vital Signs`) filling 100% of `fb` (`cols x rows`, zero scroll).
+pub fn render_tier0(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, selected_row: usize) {
+    let cols = fb.cols;
+    let rows = fb.rows;
+    draw_global_vital_ribbon(fb, snap);
+
+    let grid_top = 2usize;
+    let footer_h = 2usize;
     let grid_h = rows.saturating_sub(grid_top + footer_h);
-    let row_h = (grid_h / 5).max(5);
-    let label_w = 1; // left accent stripe
-    let panel_w = cols.saturating_sub(label_w) / 3;
+    let base_row_h = (grid_h / 5).max(5);
+    let extra_rows = grid_h.saturating_sub(base_row_h * 5);
+
+    let label_w = 1usize;
+    let usable_w = cols.saturating_sub(label_w);
+    let base_col_w = usable_w / 3;
+    let extra_cols = usable_w.saturating_sub(base_col_w * 3);
 
     let perspectives = [
         (Perspective::Reliability, "RELIABILITY"),
@@ -82,8 +170,9 @@ pub fn render_tier0(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, selected
         (Perspective::Observability, "OBSERVABILITY"),
     ];
 
+    let mut y = grid_top;
     for (r_idx, &(persp, tag)) in perspectives.iter().enumerate() {
-        let y = grid_top + r_idx * row_h;
+        let row_h = base_row_h + usize::from(r_idx < extra_rows);
         let is_selected = r_idx == selected_row;
         let stripe_fg = if is_selected {
             theme::BORDER_FOCUS
@@ -101,27 +190,28 @@ pub fn render_tier0(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, selected
             .take(3)
             .collect();
 
+        let mut x = label_w;
         for (c_idx, panel) in row_panels.iter().enumerate() {
-            let x = label_w + c_idx * panel_w;
+            let panel_w = base_col_w + usize::from(c_idx < extra_cols);
             let border = if panel.severity == AlertSeverity::Page {
                 theme::ACCENT_PAGE
-            } else if is_selected {
-                theme::BORDER_FOCUS
             } else if panel.severity == AlertSeverity::Ticket {
                 theme::ACCENT_TICKET
+            } else if is_selected {
+                theme::BORDER_FOCUS
             } else {
                 theme::BORDER_SUBTLE
             };
 
             let title = if c_idx == 0 {
-                format!("[{}] {tag} | {}", r_idx + 1, panel.title)
+                format!("[{}] {tag} · {}", r_idx + 1, panel.title)
             } else {
                 panel.title.clone()
             };
             let title_fg = if c_idx == 0 {
                 theme::ACCENT_CYAN
             } else {
-                theme::INK_PRIMARY
+                theme::INK_SECONDARY
             };
             fb.draw_box(
                 x,
@@ -134,108 +224,123 @@ pub fn render_tier0(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, selected
                 theme::BG_PANEL,
             );
 
+            // Right-aligned crisp status badge on top border
+            let (badge, b_fg, b_bg) = severity_badge(panel.severity);
+            if panel_w > badge.len() + 6 {
+                fb.put_str(
+                    x + panel_w - badge.len() - 2,
+                    y,
+                    badge.len(),
+                    badge,
+                    b_fg,
+                    b_bg,
+                    true,
+                );
+            }
+
             let inner_w = panel_w.saturating_sub(4);
             let sev_fg = theme::severity_color(panel.severity);
-            fb.put_str(
-                x + 2,
-                y + 1,
-                inner_w,
-                &panel.headline,
-                sev_fg,
-                theme::BG_PANEL,
-                true,
-            );
-            fb.put_str(
-                x + 2,
-                y + 2,
-                inner_w,
-                &panel.subtitle,
-                theme::INK_MUTED,
-                theme::BG_PANEL,
-                false,
-            );
 
-            let chart_h = row_h.saturating_sub(4);
-            if chart_h > 0 && inner_w > 4 {
-                let markers = annotation_marker_cols(snap, inner_w);
+            // Tier 1 of panel: Elevated bold Hero KPI bar with status left accent
+            if row_h >= 4 && inner_w > 4 {
+                fb.fill_rect(x + 2, y + 1, inner_w, 1, theme::BG_HERO);
+                fb.set(x + 1, y + 1, '┃', sev_fg, theme::BG_PANEL, true);
+                let hero_fg = if panel.severity == AlertSeverity::Ok {
+                    theme::INK_PRIMARY
+                } else {
+                    sev_fg
+                };
+                let hero = format!(" {} ", panel.headline);
+                fb.put_str(x + 2, y + 1, inner_w, &hero, hero_fg, theme::BG_HERO, true);
+            }
+
+            // Tier 2 of panel: Single concise dim metadata line
+            if row_h >= 5 && inner_w > 4 {
+                fb.put_str(
+                    x + 2,
+                    y + 2,
+                    inner_w,
+                    &panel.subtitle,
+                    theme::INK_MUTED,
+                    theme::BG_PANEL,
+                    false,
+                );
+            }
+
+            // Tier 3 of panel: Breathing room + capped 4-row muted sparkline or 4-stop heatmap
+            let pad_row = usize::from(row_h >= 10);
+            let chart_y = y + 3 + pad_row;
+            let avail_chart_h = (y + row_h - 1).saturating_sub(chart_y);
+            let chart_h = avail_chart_h.min(5);
+            if chart_h > 0 && inner_w > 6 {
                 if !panel.heatmap_rows.is_empty() {
                     let labels = ["bld ", "sp2 ", "g15 ", "sp3 "];
-                    for (ri, lbl) in labels.iter().enumerate().take(chart_h) {
+                    let hm_h = chart_h.min(labels.len());
+                    let hm_w = inner_w.saturating_sub(8);
+                    for (ri, lbl) in labels.iter().enumerate().take(hm_h) {
+                        let row_pct = panel.heatmap_rows.get(ri);
+                        let latest = row_pct.and_then(|r| r.last()).copied().unwrap_or(0);
                         let fg = if ri == 2 {
                             theme::ACCENT_TICKET
                         } else {
                             theme::INK_MUTED
                         };
-                        fb.put_str(x + 2, y + 3 + ri, 4, lbl, fg, theme::BG_PANEL, ri == 2);
+                        let tag = format!("{lbl}{latest}% ");
+                        fb.put_str(x + 2, chart_y + ri, 8, &tag, fg, theme::BG_PANEL, ri == 2);
                     }
+                    let markers = annotation_marker_cols(snap, hm_w);
                     fb.draw_heatmap(
-                        x + 6,
-                        y + 3,
-                        inner_w.saturating_sub(4),
-                        chart_h,
+                        x + 10,
+                        chart_y,
+                        hm_w,
+                        hm_h,
                         &panel.heatmap_rows,
                         &markers,
                         theme::BG_PANEL,
                     );
                 } else {
+                    let sp_fg = theme::sparkline_color(panel.severity);
+                    let markers = annotation_marker_cols(snap, inner_w);
                     fb.draw_braille_sparkline(
                         x + 2,
-                        y + 3,
+                        chart_y,
                         inner_w,
                         chart_h,
                         &panel.series,
                         &markers,
-                        sev_fg,
+                        sp_fg,
                         theme::BG_PANEL,
                     );
                 }
             }
+            x += panel_w;
         }
+        y += row_h;
     }
 
-    // Footer (last 3 rows): Synchronized Change Annotation Legend + Keybindings
-    let footer_y = rows.saturating_sub(footer_h);
-    fb.fill_rect(0, footer_y, cols, footer_h, theme::BG_HEADER);
-    let mut ann_line = String::from(" │ CHANGES: ");
+    // Compact footer on row rows - 2 plus a BG_CANVAS bottom bezel safe margin on rows - 1.
+    let footer_y = rows.saturating_sub(2);
+    fb.fill_rect(0, footer_y, cols, 1, theme::BG_HEADER);
+    fb.fill_rect(0, rows.saturating_sub(1), cols, 1, theme::BG_CANVAS);
+    let mut ann_short = String::new();
     for (idx, ann) in snap.annotations.iter().enumerate() {
         if idx > 0 {
-            ann_line.push_str("  │  ");
+            ann_short.push_str(" · ");
         }
-        ann_line.push_str(&format!(
-            "{} [{}] {} ({})",
+        ann_short.push_str(&format!(
+            "{} {}",
             &ann.timestamp_utc[11..19],
-            ann.category.as_str(),
-            ann.artifact_ref,
-            ann.service
+            ann.artifact_ref
         ));
     }
+    let footer = format!(
+        " CHANGES: {ann_short}  │  [1-5] Tier 1  [j/k] Row  [Enter] Drilldown  [t] Trace  [a] AI  [h] Host  [d] Diff  [q] Quit  │  SPEC v1.0.0 15/15"
+    );
     fb.put_str(
         0,
         footer_y,
         cols,
-        &ann_line,
-        theme::ACCENT_MARKER,
-        theme::BG_HEADER,
-        true,
-    );
-
-    let keys = " [1-5] Open Tier 1 Perspective   [j/k] Select Row   [Enter] Drilldown   [t] Trace   [a] AI Eval   [h] Host/GPU   [d] Release Diff   [q] Quit";
-    fb.put_str(
-        0,
-        footer_y + 1,
-        cols,
-        keys,
-        theme::INK_SECONDARY,
-        theme::BG_HEADER,
-        false,
-    );
-
-    let status = " SPEC v1.0.0 | T0 15/15 Panels (0 Scroll) | TSDB Cardinality Guard: ACTIVE | Watchdog: Out-of-Band 60s/180s";
-    fb.put_str(
-        0,
-        footer_y + 2,
-        cols,
-        status,
+        &footer,
         theme::INK_MUTED,
         theme::BG_HEADER,
         false,
