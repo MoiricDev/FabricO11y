@@ -43,6 +43,7 @@ mod edge_hud;
 mod guide;
 mod ingest_receipt;
 mod live_cursor;
+mod moiric_ratchet;
 mod production_ready;
 mod projection_ready;
 mod receipt_batch;
@@ -105,6 +106,8 @@ enum Commands {
     AnalyzeInterference(ablation::AnalyzeArgs),
     /// Project verified 3-pipe edge appliance session telemetry into canonical JSON or compact HUD text.
     ProjectEdgeHud(edge_hud::Args),
+    /// Evaluate candidate vs. incumbent promotion ratchet, UI responsiveness, and escalation Pareto ranking.
+    EvaluateRatchet(moiric_ratchet::Args),
     /// Compare caller-selected dependencies in two portable research views.
     Corpus(corpus::Args),
     /// Inspect a selected semantic mapping of one retained Spindle record (JSON only).
@@ -344,6 +347,9 @@ fn run() -> Result<(), String> {
     if let Commands::ProjectEdgeHud(args) = &cli.command {
         std::process::exit(edge_hud::run(args, format, format_flags));
     }
+    if let Commands::EvaluateRatchet(args) = &cli.command {
+        std::process::exit(moiric_ratchet::run(args, format, format_flags));
+    }
     if let Commands::SpindleOtelMapping(args) = &cli.command {
         return spindle_otel_mapping::run(args, format);
     }
@@ -391,6 +397,7 @@ fn run() -> Result<(), String> {
         | Commands::IngestAblation(_)
         | Commands::AnalyzeInterference(_)
         | Commands::ProjectEdgeHud(_)
+        | Commands::EvaluateRatchet(_)
         | Commands::Guide(_)
         | Commands::AlertInbox(_)
         | Commands::Corpus(_)
