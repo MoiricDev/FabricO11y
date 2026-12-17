@@ -2,6 +2,7 @@
 //! `fabric tui` — 3-Tier Progressive Disclosure Unified Observability TUI (`v1.0.0`).
 
 pub mod framebuffer;
+pub mod interactive;
 pub mod png_export;
 pub mod render_t0;
 pub mod render_t1;
@@ -31,31 +32,24 @@ pub struct Args {
     /// Progressive disclosure tier: 0 (System Vital Signs), 1 (Perspective), or 2 (Diagnostic).
     #[arg(long, default_value_t = 0)]
     pub tier: u8,
-
     /// Tier 1 perspective: reliability, ai-ml, platform, infra, or o11y.
     #[arg(long, default_value = "reliability")]
     pub perspective: String,
-
     /// Tier 2 drilldown: trace, ai-trajectory, host-gpu, or release-diff.
     #[arg(long, default_value = "trace")]
     pub drilldown: String,
-
     /// Output format: ansi, json, or png.
     #[arg(long, default_value = "ansi")]
     pub format: String,
-
     /// Viewport width in terminal columns (default 160).
     #[arg(long, default_value_t = 160)]
     pub cols: usize,
-
     /// Viewport height in terminal rows (default 45; zero scroll for Tier 0).
     #[arg(long, default_value_t = 45)]
     pub rows: usize,
-
     /// Selected perspective row index (0..=4) in Tier 0.
     #[arg(long, default_value_t = 0)]
     pub selected_row: usize,
-
     /// Output path for ansi/json/png (`-` or omitted writes to stdout).
     #[arg(long)]
     pub output: Option<PathBuf>,
@@ -67,6 +61,10 @@ pub struct Args {
     /// Execute all 6 fault-injection acceptance tests (T-01..T-06) and write JSON receipt to path.
     #[arg(long)]
     pub run_fault_matrix: Option<PathBuf>,
+
+    /// Run live interactive raw-mode keyboard TUI loop (auto-detects terminal dimensions).
+    #[arg(long, default_value_t = false)]
+    pub interactive: bool,
 }
 
 /// Entrypoint for `fabric tui` returning deterministic process exit codes (`0`, `1`, `2`, `3`).
@@ -99,19 +97,22 @@ pub fn run(args: &Args, data_dir: Option<&Path>) -> i32 {
         return emit_json_error("obs-invalid-drilldown", "unknown drilldown", 2);
     };
 
-    let mut snap = demo_observability_snapshot();
-    if let Some(dir) = data_dir
-        && let Ok(bus) = ObservabilityBusStore::new(dir).load_bus()
-    {
-        for ann in bus.all() {
-            if !snap.annotations.iter().any(|e| e.event_id == ann.event_id) {
-                snap.annotations.push(ann.clone());
-            }
-        }
-    }
-
     let cols = args.cols.clamp(80, 240);
     let rows = args.rows.clamp(30, 120);
+
+    if args.interactive {
+        return interactive::run_interactive(
+            args.tier,
+            perspective,
+            drilldown,
+            args.selected_row.min(4),
+            cols,
+            rows,
+            data_dir,
+        );
+    }
+
+    let snap = interactive::load_snapshot(data_dir);
 
     match args.format.as_str() {
         "json" => {
