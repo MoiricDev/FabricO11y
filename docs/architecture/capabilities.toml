@@ -121,3 +121,12 @@ consumers = ["fabric-app", "fabric-cli"]
 forbid_redefinition = ["pub struct AblationRecord", "pub enum PostVonNeumannPattern", "pub enum InterferenceCoordinate", "pub fn analyze_pairwise_interference"]
 api_surface = "fabric_app::FabricApp::analyze_interference"
 cli_command = "fabric analyze-interference / fabric ingest-ablation"
+
+[capabilities.edge-hud-session-projector]
+owner = "fabric-core::edge_hud::project_edge_hud_session"
+layer = "core"
+status = "active"
+consumers = ["fabric-app", "fabric-cli"]
+forbid_redefinition = ["pub struct EdgeHudSessionTelemetry", "pub struct EdgeHudProjection", "pub enum ApplianceState", "pub enum MeshBindScope", "pub fn project_edge_hud_session"]
+api_surface = "fabric_app::FabricApp::project_edge_hud"
+cli_command = "fabric project-edge-hud"
