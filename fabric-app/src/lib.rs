@@ -7,21 +7,24 @@
 
 pub use admission_kernel::{Phase, Slot, reserve};
 pub use fabric_core::{
-    AblationError, AblationRecord, AttributionFinding, AttributionPair, CivilDate, ColumnType,
-    DEFAULT_ADDITIVE_BAND_BPS, EnergyMicroJoules, FastDDSketch, FleetEngramAggregator,
+    AblationError, AblationRecord, ApplianceState, AttributionFinding, AttributionPair, CivilDate,
+    ColumnType, DEFAULT_ADDITIVE_BAND_BPS, EdgeHudError, EdgeHudProjection,
+    EdgeHudSessionTelemetry, EnergyMicroJoules, FastDDSketch, FleetEngramAggregator,
     FleetEngramSample, FleetEngramSummary, InterferenceAnalysisOptions,
     InterferenceAnalysisRequest, InterferenceClass, InterferenceCoordinate, InterferenceMatrix,
     InterferenceMetric, MAX_ABLATION_BATCH_RECORDS, MAX_ABLATION_INPUT_BYTES,
-    MAX_ABLATION_METRIC_MAGNITUDE, MAX_ABLATION_RUNG_ID, MAX_ADDITIVE_BAND_BPS, MAX_OVERLAP_BPS,
-    MICRO_UNITS_SCALE, MetricInterference, MetricPolarity, NS_PER_TOK_RECIPROCAL_NUMERATOR,
-    NormalizedAblationRecord, PageHinkleyCusum, PairwiseInterferenceEntry, PostVonNeumannPattern,
-    QueryDomain, RegimeShiftFinding, SignetReceiptError, SignetReceiptSummary, StorageLayout,
-    StreamingBivariateAttribution, UnifiedQuerySpec, analyze_pairwise_interference,
-    analyze_pairwise_interference_with_options, build_unified_sql, compute_delta_log_bps,
-    conventions, decode_ablation_batch_json, decode_ablation_record_json,
-    decode_and_analyze_interference_json, decode_and_analyze_interference_json_with_options,
-    decode_signet_receipt, format_rfc3339_ns, throughput_micro_to_ns_per_tok,
-    validate_ablation_record,
+    MAX_ABLATION_METRIC_MAGNITUDE, MAX_ABLATION_RUNG_ID, MAX_ADDITIVE_BAND_BPS,
+    MAX_EDGE_HUD_INPUT_BYTES, MAX_OVERLAP_BPS, MICRO_UNITS_SCALE, MIN_SERVING_DRAFT_TAU_MICRO,
+    MIN_SERVING_VRAM_RESERVE_MIB, MeshBindScope, MetricInterference, MetricPolarity,
+    NS_PER_TOK_RECIPROCAL_NUMERATOR, NormalizedAblationRecord, PageHinkleyCusum,
+    PairwiseInterferenceEntry, PostVonNeumannPattern, QueryDomain, RegimeShiftFinding,
+    SignetReceiptError, SignetReceiptSummary, StorageLayout, StreamingBivariateAttribution,
+    UnifiedQuerySpec, analyze_pairwise_interference, analyze_pairwise_interference_with_options,
+    build_unified_sql, compute_delta_log_bps, conventions, decode_ablation_batch_json,
+    decode_ablation_record_json, decode_and_analyze_interference_json,
+    decode_and_analyze_interference_json_with_options, decode_and_project_edge_hud_json,
+    decode_edge_hud_session_json, decode_signet_receipt, format_rfc3339_ns,
+    project_edge_hud_session, throughput_micro_to_ns_per_tok, validate_ablation_record,
 };
 pub use fabric_ports::{
     ColumnarQueryRequest, ColumnarQuerySummary, DriftEvaluationOutcome, DriftEvaluationPort,
@@ -190,6 +193,17 @@ pub const CAPABILITY_CATALOG: &[CapabilityDescriptor] = &[
         input_formats: &["json"],
         output_formats: &["json", "ndjson", "text"],
         complexity: "O(R log R + P * M) time, O(R + P * M) space",
+    },
+    CapabilityDescriptor {
+        id: "edge-hud-session-projector",
+        owner: "fabric-core::edge_hud::project_edge_hud_session",
+        layer: "core",
+        status: "active",
+        api_surface: "fabric_app::FabricApp::project_edge_hud",
+        cli_command: "fabric project-edge-hud",
+        input_formats: &["json"],
+        output_formats: &["json", "ndjson", "hud", "text"],
+        complexity: "O(N) time and space in input bytes (<= 64 KiB); O(1) projection arithmetic",
     },
 ];
 
@@ -447,5 +461,19 @@ impl FabricApp {
             additive_band_bps_override,
             require_live_joules_override,
         )
+    }
+
+    /// Validates live power, VRAM reserve, idle park, and speculative draft acceptance invariants
+    /// and projects deterministic HUD output with SHA-256 digests (`O(1)` time and space).
+    pub fn project_edge_hud(
+        telemetry: &EdgeHudSessionTelemetry,
+    ) -> Result<EdgeHudProjection, EdgeHudError> {
+        project_edge_hud_session(telemetry)
+    }
+
+    /// Strictly decodes lossless `u64`/`u32` JSON session telemetry and projects deterministic
+    /// edge HUD output with SHA-256 digests (`O(N)` time and space in `raw.len() <= 64 KiB`).
+    pub fn project_edge_hud_json(raw: &[u8]) -> Result<EdgeHudProjection, EdgeHudError> {
+        decode_and_project_edge_hud_json(raw)
     }
 }
