@@ -11,6 +11,7 @@ pub mod attribution;
 pub mod calendar;
 pub mod changepoint;
 pub mod conventions;
+pub mod edge_hud;
 pub mod evidence_manifest {
     pub use fabric_evidence::evidence_manifest::*;
 }
@@ -53,6 +54,12 @@ pub use attribution::{
 };
 pub use calendar::{CivilDate, format_rfc3339_ns};
 pub use changepoint::{NamedRegimeShift, PageHinkleyCusum, RegimeShiftFinding, ShiftDirection};
+pub use edge_hud::{
+    ApplianceState, EdgeHudError, EdgeHudProjection, EdgeHudSessionTelemetry,
+    MAX_EDGE_HUD_INPUT_BYTES, MIN_SERVING_DRAFT_TAU_MICRO, MIN_SERVING_VRAM_RESERVE_MIB,
+    MeshBindScope, decode_and_project_edge_hud_json, decode_edge_hud_session_json,
+    project_edge_hud_session,
+};
 pub use evidence_manifest::{
     ArtifactContentDigest, ArtifactKind, ArtifactReference, AttemptManifest, AttemptManifestDigest,
     AttemptOverride, CanonicalRecordDigest, ClockProvenance, DigestAlgorithm, DigestClaim,

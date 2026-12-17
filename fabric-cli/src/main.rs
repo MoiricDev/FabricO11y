@@ -39,6 +39,7 @@ mod alert_inbox;
 mod capabilities;
 mod corpus;
 mod device_memory;
+mod edge_hud;
 mod guide;
 mod ingest_receipt;
 mod live_cursor;
@@ -102,6 +103,8 @@ enum Commands {
     IngestAblation(ablation::IngestArgs),
     /// Compute the deterministic pairwise hardware interference matrix from 4-rung ablation records.
     AnalyzeInterference(ablation::AnalyzeArgs),
+    /// Project verified 3-pipe edge appliance session telemetry into canonical JSON or compact HUD text.
+    ProjectEdgeHud(edge_hud::Args),
     /// Compare caller-selected dependencies in two portable research views.
     Corpus(corpus::Args),
     /// Inspect a selected semantic mapping of one retained Spindle record (JSON only).
@@ -338,6 +341,9 @@ fn run() -> Result<(), String> {
     if let Commands::AnalyzeInterference(args) = &cli.command {
         std::process::exit(ablation::run_analyze(args, format, format_flags));
     }
+    if let Commands::ProjectEdgeHud(args) = &cli.command {
+        std::process::exit(edge_hud::run(args, format, format_flags));
+    }
     if let Commands::SpindleOtelMapping(args) = &cli.command {
         return spindle_otel_mapping::run(args, format);
     }
@@ -384,6 +390,7 @@ fn run() -> Result<(), String> {
         | Commands::IngestReceipt(_)
         | Commands::IngestAblation(_)
         | Commands::AnalyzeInterference(_)
+        | Commands::ProjectEdgeHud(_)
         | Commands::Guide(_)
         | Commands::AlertInbox(_)
         | Commands::Corpus(_)
