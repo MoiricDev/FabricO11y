@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Deterministic 2D Truecolor FrameBuffer with Braille sparklines, 2D
-//! saturation heatmaps, and synchronized vertical Change Annotation markers.
+//! Deterministic 2D Truecolor FrameBuffer with smooth block-bar sparklines, 2D
+//! segmented saturation heatmaps, and synchronized vertical Change Annotation markers.
 
 use super::theme::{self, Rgb};
 use std::fmt::Write;
@@ -112,8 +112,9 @@ impl FrameBuffer {
         }
     }
 
-    /// Renders a multi-row Unicode Braille sparkline (`⠀`..`⣿`) with synchronized
-    /// vertical Change Annotation markers (`|` in amber/gold).
+    /// Renders a filled vertical block-bar sparkline (`▁`..`█`) with synchronized
+    /// vertical Change Annotation markers (`│` in amber/gold) drawn on top so markers
+    /// are never overwritten by the bars.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_braille_sparkline(
         &mut self,
@@ -126,48 +127,39 @@ impl FrameBuffer {
         fg: Rgb,
         bg: Rgb,
     ) {
+        const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
         if w == 0 || h == 0 || series.is_empty() {
             return;
         }
         let max_v = series.iter().copied().max().unwrap_or(1).max(1);
         let min_v = series.iter().copied().min().unwrap_or(0);
         let span = max_v.saturating_sub(min_v).max(1);
-        let total_dots_y = h * 4;
+        let total_steps = h * 8;
 
-        // Filled-area Braille sparkline (btop-style): fill dots from curve down to baseline.
-        let mut grid = vec![vec![0u8; w]; h];
-        let total_dots_x = w * 2;
-        for dx in 0..total_dots_x {
-            let idx = (dx * series.len()) / total_dots_x;
+        // Smooth filled-area bar sparkline: 8 sub-steps per cell row, baseline at the bottom.
+        for col in 0..w {
+            let idx = (col * series.len()) / w;
             let v = series[idx.min(series.len() - 1)];
-            let norm = ((v.saturating_sub(min_v)) * (total_dots_y.saturating_sub(1) as u64)) / span;
-            let top_dot = total_dots_y.saturating_sub(1).saturating_sub(norm as usize);
-            let cell_col = dx / 2;
-            let sub_x = dx % 2;
-            for dot_y in top_dot..total_dots_y {
-                let cell_row = dot_y / 4;
-                let sub_y = dot_y % 4;
-                let bit = braille_bit(sub_x, sub_y);
-                if cell_row < h && cell_col < w {
-                    grid[cell_row][cell_col] |= bit;
-                }
-            }
-        }
-
-        for (row, grid_row) in grid.iter().enumerate() {
-            for (col, &bits) in grid_row.iter().enumerate() {
+            let norm = (v.saturating_sub(min_v) * (total_steps.saturating_sub(1) as u64)) / span;
+            let filled = (norm as usize + 1).min(total_steps);
+            for row in 0..h {
                 if marker_cols.contains(&col) {
                     self.set(x + col, y + row, '│', theme::ACCENT_MARKER, bg, true);
-                } else {
-                    let ch = char::from_u32(0x2800 + u32::from(bits)).unwrap_or(' ');
-                    self.set(x + col, y + row, ch, fg, bg, false);
+                    continue;
                 }
+                let steps = filled.saturating_sub((h - 1 - row) * 8);
+                let ch = match steps {
+                    0 => ' ',
+                    n if n >= 8 => '█',
+                    n => BARS[n - 1],
+                };
+                self.set(x + col, y + row, ch, fg, bg, steps >= 8);
             }
         }
     }
 
-    /// Renders a 2D saturation heatmap (`rows x cols`) using dense block glyphs (`█`)
-    /// so 1-of-N hot outliers stand out immediately without fleet averaging.
+    /// Renders a 2D saturation heatmap (`rows x cols`) using `▉` glyphs whose 1/8 gutter
+    /// segments every cell, so 1-of-N hot outliers stand out without a solid blinding band.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_heatmap(
         &mut self,
@@ -194,13 +186,8 @@ impl FrameBuffer {
                 }
                 let val = src_row[(col * src_row.len()) / w];
                 let fg = theme::heatmap_color(val);
-                let ch = match val {
-                    0..=24 => '░',
-                    25..=49 => '▒',
-                    50..=74 => '▓',
-                    _ => '█',
-                };
-                self.set(x + col, y + row, ch, fg, bg, val >= 90);
+                // `▉` (7/8 block) leaves a crisp 1/8 gap so cells read as a segmented grid.
+                self.set(x + col, y + row, '▉', fg, bg, val >= 90);
             }
         }
     }
@@ -234,18 +221,5 @@ impl FrameBuffer {
             }
         }
         out
-    }
-}
-
-const fn braille_bit(sub_x: usize, sub_y: usize) -> u8 {
-    match (sub_x, sub_y) {
-        (0, 0) => 0x01,
-        (0, 1) => 0x02,
-        (0, 2) => 0x04,
-        (1, 0) => 0x08,
-        (1, 1) => 0x10,
-        (1, 2) => 0x20,
-        (0, 3) => 0x40,
-        _ => 0x80,
     }
 }
