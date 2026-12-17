@@ -44,9 +44,9 @@ fn valid_idle_parked_telemetry() -> EdgeHudSessionTelemetry {
 }
 
 #[test]
-fn fabric_app_registers_edge_hud_session_projector_with_14_entries() {
+fn fabric_app_registers_edge_hud_session_projector_with_15_entries() {
     let caps = FabricApp::capabilities();
-    assert_eq!(caps.len(), 14, "expected 14 active FabricO11y capabilities");
+    assert_eq!(caps.len(), 15, "expected 15 active FabricO11y capabilities");
     let entry = caps
         .iter()
         .find(|c| c.id == "edge-hud-session-projector")
