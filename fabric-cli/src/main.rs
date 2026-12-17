@@ -39,7 +39,6 @@ mod alert_inbox;
 mod capabilities;
 mod corpus;
 mod device_memory;
-mod edge_hud;
 mod guide;
 mod ingest_receipt;
 mod live_cursor;
@@ -51,6 +50,7 @@ mod settings;
 mod sovereign;
 mod spindle_otel_mapping;
 mod table;
+mod tui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
@@ -104,8 +104,8 @@ enum Commands {
     IngestAblation(ablation::IngestArgs),
     /// Compute the deterministic pairwise hardware interference matrix from 4-rung ablation records.
     AnalyzeInterference(ablation::AnalyzeArgs),
-    /// Project verified 3-pipe edge appliance session telemetry into canonical JSON or compact HUD text.
-    ProjectEdgeHud(edge_hud::Args),
+    /// Launch or export the 3-Tier Unified Observability TUI (v1.0.0) and Dashboard-as-Code validator.
+    Tui(tui::Args),
     /// Evaluate candidate vs. incumbent promotion ratchet, UI responsiveness, and escalation Pareto ranking.
     EvaluateRatchet(moiric_ratchet::Args),
     /// Compare caller-selected dependencies in two portable research views.
@@ -344,8 +344,8 @@ fn run() -> Result<(), String> {
     if let Commands::AnalyzeInterference(args) = &cli.command {
         std::process::exit(ablation::run_analyze(args, format, format_flags));
     }
-    if let Commands::ProjectEdgeHud(args) = &cli.command {
-        std::process::exit(edge_hud::run(args, format, format_flags));
+    if let Commands::Tui(args) = &cli.command {
+        std::process::exit(tui::run(args, cli.data_dir.as_deref()));
     }
     if let Commands::EvaluateRatchet(args) = &cli.command {
         std::process::exit(moiric_ratchet::run(args, format, format_flags));
@@ -396,7 +396,7 @@ fn run() -> Result<(), String> {
         | Commands::IngestReceipt(_)
         | Commands::IngestAblation(_)
         | Commands::AnalyzeInterference(_)
-        | Commands::ProjectEdgeHud(_)
+        | Commands::Tui(_)
         | Commands::EvaluateRatchet(_)
         | Commands::Guide(_)
         | Commands::AlertInbox(_)

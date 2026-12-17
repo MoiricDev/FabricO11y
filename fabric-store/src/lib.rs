@@ -7,6 +7,7 @@
 mod atomic_fd;
 pub mod catalog;
 pub mod janitor;
+pub mod observability_bus;
 pub mod olap;
 pub mod parquet_guard;
 pub mod paths;
@@ -19,6 +20,7 @@ pub mod worker_capture;
 
 pub use catalog::{CatalogStore, PersistedLiveState, SpindleProjectionFrontier};
 pub use janitor::{JanitorConfig, JanitorStats, RetentionJanitor};
+pub use observability_bus::ObservabilityBusStore;
 pub use olap::{
     MAX_SNAPSHOT_METADATA_BYTES, MAX_SNAPSHOT_PARQUET_FILES, OLAP_DOMAINS, OlapFlushPlan,
     OlapParquetStore, PinnedParquetFile, WriterLockGuard, clear_committed_uncommitted,
