@@ -40,7 +40,7 @@ pub use signals::{
 };
 pub use snapshot::{
     AiTrajectoryRow, HostGpuRow, ObservabilitySnapshot, PanelTelemetry, ReleaseDiffRecord,
-    TraceSpanRow,
+    SERIES_GAP, SnapshotSource, TraceSpanRow,
 };
 pub use snapshot_demo::demo_observability_snapshot;
 pub use watchdog::{

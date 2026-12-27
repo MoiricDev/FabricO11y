@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Tufte/Braun + `btop`/`k9s` high-contrast dark-slate truecolor palette.
 
-use fabric_core::AlertSeverity;
+use fabric_core::{AlertSeverity, PanelTelemetry};
 
 /// 24-bit RGB color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +35,16 @@ pub const fn severity_color(sev: AlertSeverity) -> Rgb {
         AlertSeverity::Ok => ACCENT_OK,
         AlertSeverity::Ticket => ACCENT_TICKET,
         AlertSeverity::Page => ACCENT_PAGE,
+    }
+}
+
+/// Severity color for a panel, or a neutral tone when nothing was measured.
+#[must_use]
+pub fn panel_color(panel: &PanelTelemetry) -> Rgb {
+    if panel.no_data {
+        INK_MUTED
+    } else {
+        severity_color(panel.severity)
     }
 }
 

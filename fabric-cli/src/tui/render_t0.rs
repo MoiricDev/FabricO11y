@@ -3,7 +3,7 @@
 
 use super::framebuffer::FrameBuffer;
 use super::theme;
-use fabric_core::{AlertSeverity, ObservabilitySnapshot, Perspective};
+use fabric_core::{AlertSeverity, ObservabilitySnapshot, Perspective, SnapshotSource};
 
 /// Computes synchronized marker columns for Change Annotations inside a chart width.
 #[must_use]
@@ -54,8 +54,12 @@ fn draw_global_vital_ribbon(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot) 
     let cols = fb.cols;
     fb.fill_rect(0, 0, cols, 2, theme::BG_HEADER);
     let header_left = format!(
-        " FABRIC O11Y │ T0 SYSTEM VITAL SIGNS │ UTC {} [15m] │ env={} region={} svc={}",
-        snap.now_utc, snap.env, snap.region, snap.service
+        " FABRIC O11Y │ T0 SYSTEM VITAL SIGNS │ UTC {} [{}m] │ env={} region={} svc={}",
+        snap.now_utc,
+        snap.window_to_s.saturating_sub(snap.window_from_s) / 60,
+        snap.env,
+        snap.region,
+        snap.service
     );
     fb.put_str(
         0,
@@ -79,17 +83,22 @@ fn draw_global_vital_ribbon(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot) 
         .count();
 
     let mut x = 1usize;
-    let inv_pill = " INVARIANTS 6/6 ";
+    let source_pill = format!(" {} ", snap.source.label());
+    let source_bg = if snap.source == SnapshotSource::Daemon {
+        theme::ACCENT_OK
+    } else {
+        theme::ACCENT_TICKET
+    };
     fb.put_str(
         x,
         1,
-        inv_pill.len(),
-        inv_pill,
+        source_pill.len(),
+        &source_pill,
         theme::INK_DARK,
-        theme::ACCENT_OK,
+        source_bg,
         true,
     );
-    x += inv_pill.len() + 2;
+    x += source_pill.len() + 2;
 
     let alert_pill = format!(" PAGE {page_n} · WARN {warn_n} ");
     let (a_fg, a_bg) = if page_n > 0 {
@@ -105,16 +114,8 @@ fn draw_global_vital_ribbon(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot) 
     // Clean, complete global hero KPIs; an over-long KPI is dropped whole, never clipped mid-word.
     let avail = cols.saturating_sub(x + 1);
     let mut summary = String::new();
-    for (label, idx) in [
-        ("SLO", 0usize),
-        ("5XX", 1),
-        ("P99", 2),
-        ("AI", 3),
-        ("GPU", 10),
-        ("VRAM", 11),
-        ("WD", 14),
-    ] {
-        let Some(p) = snap.panels.get(idx) else {
+    for p in snap.panels.iter().filter(|p| !p.no_data) {
+        let Some(label) = p.kpi_label.as_deref() else {
             continue;
         };
         let value = if label == "WD" && p.headline.starts_with("HEALTHY") {
@@ -225,7 +226,11 @@ pub fn render_tier0(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, selected
             );
 
             // Right-aligned crisp status badge on top border
-            let (badge, b_fg, b_bg) = severity_badge(panel.severity);
+            let (badge, b_fg, b_bg) = if panel.no_data {
+                (" NO DATA ", theme::INK_MUTED, theme::BG_HERO)
+            } else {
+                severity_badge(panel.severity)
+            };
             if panel_w > badge.len() + 6 {
                 fb.put_str(
                     x + panel_w - badge.len() - 2,
@@ -239,13 +244,13 @@ pub fn render_tier0(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, selected
             }
 
             let inner_w = panel_w.saturating_sub(4);
-            let sev_fg = theme::severity_color(panel.severity);
+            let sev_fg = theme::panel_color(panel);
 
             // Tier 1 of panel: Elevated bold Hero KPI bar with status left accent
             if row_h >= 4 && inner_w > 4 {
                 fb.fill_rect(x + 2, y + 1, inner_w, 1, theme::BG_HERO);
                 fb.set(x + 1, y + 1, '┃', sev_fg, theme::BG_PANEL, true);
-                let hero_fg = if panel.severity == AlertSeverity::Ok {
+                let hero_fg = if panel.severity == AlertSeverity::Ok && !panel.no_data {
                     theme::INK_PRIMARY
                 } else {
                     sev_fg
@@ -274,19 +279,26 @@ pub fn render_tier0(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, selected
             let chart_h = avail_chart_h.min(5);
             if chart_h > 0 && inner_w > 6 {
                 if !panel.heatmap_rows.is_empty() {
-                    let labels = ["bld ", "sp2 ", "g15 ", "sp3 "];
-                    let hm_h = chart_h.min(labels.len());
+                    let hm_h = chart_h.min(panel.heatmap_rows.len());
                     let hm_w = inner_w.saturating_sub(8);
-                    for (ri, lbl) in labels.iter().enumerate().take(hm_h) {
-                        let row_pct = panel.heatmap_rows.get(ri);
-                        let latest = row_pct.and_then(|r| r.last()).copied().unwrap_or(0);
-                        let fg = if ri == 2 {
+                    for (ri, row_pct) in panel.heatmap_rows.iter().enumerate().take(hm_h) {
+                        let lbl = panel.heatmap_labels.get(ri).map_or("", String::as_str);
+                        let latest = row_pct.last().copied().unwrap_or(0);
+                        let fg = if latest >= 90 {
                             theme::ACCENT_TICKET
                         } else {
                             theme::INK_MUTED
                         };
-                        let tag = format!("{lbl}{latest}% ");
-                        fb.put_str(x + 2, chart_y + ri, 8, &tag, fg, theme::BG_PANEL, ri == 2);
+                        let tag = format!("{lbl} {latest}% ");
+                        fb.put_str(
+                            x + 2,
+                            chart_y + ri,
+                            8,
+                            &tag,
+                            fg,
+                            theme::BG_PANEL,
+                            latest >= 90,
+                        );
                     }
                     let markers = annotation_marker_cols(snap, hm_w);
                     fb.draw_heatmap(
@@ -323,18 +335,21 @@ pub fn render_tier0(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, selected
     fb.fill_rect(0, footer_y, cols, 1, theme::BG_HEADER);
     fb.fill_rect(0, rows.saturating_sub(1), cols, 1, theme::BG_CANVAS);
     let mut ann_short = String::new();
+    if snap.annotations.is_empty() {
+        ann_short.push_str("none in window");
+    }
     for (idx, ann) in snap.annotations.iter().enumerate() {
         if idx > 0 {
             ann_short.push_str(" · ");
         }
         ann_short.push_str(&format!(
             "{} {}",
-            &ann.timestamp_utc[11..19],
+            ann.timestamp_utc.get(11..19).unwrap_or("?"),
             ann.artifact_ref
         ));
     }
     let footer = format!(
-        " CHANGES: {ann_short}  │  [1-5] Tier 1  [j/k] Row  [Enter] Drilldown  [t] Trace  [a] AI  [h] Host  [d] Diff  [q] Quit  │  SPEC v1.0.0 15/15"
+        " CHANGES: {ann_short}  │  [1-5] Tier 1  [j/k] Row  [Enter] Drilldown  [t] Trace  [a] AI  [h] Host  [d] Diff  [q] Quit"
     );
     fb.put_str(
         0,

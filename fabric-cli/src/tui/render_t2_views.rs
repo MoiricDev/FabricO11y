@@ -5,6 +5,33 @@ use super::framebuffer::FrameBuffer;
 use super::theme;
 use fabric_core::ObservabilitySnapshot;
 
+pub(super) const NO_TRACES: &str =
+    "no data: no spans were ingested in this window (send them to ingest.sock or Spindle)";
+pub(super) const NO_TRAJECTORIES: &str =
+    "no data: no collector reports model latency, tool schema, or eval results";
+pub(super) const NO_HOSTS: &str = "no data: host telemetry could not be read";
+const NO_RELEASE_DIFFS: &str =
+    "no data: no collector compares error rate and latency around a release";
+
+/// Formats an optional reading, showing `-` when the device does not report it.
+pub(super) fn optional<T: std::fmt::Display>(value: Option<T>, unit: &str) -> String {
+    value.map_or_else(|| "-".into(), |v| format!("{v}{unit}"))
+}
+
+fn note_no_data(fb: &mut FrameBuffer, empty: bool, start_y: usize, w: usize, note: &str) {
+    if empty {
+        fb.put_str(
+            2,
+            start_y + 3,
+            w,
+            note,
+            theme::INK_MUTED,
+            theme::BG_PANEL,
+            false,
+        );
+    }
+}
+
 pub fn render_trace_waterfall(
     fb: &mut FrameBuffer,
     snap: &ObservabilitySnapshot,
@@ -28,6 +55,10 @@ pub fn render_trace_waterfall(
         theme::BG_PANEL,
         true,
     );
+    if snap.traces.is_empty() {
+        note_no_data(fb, true, start_y, w, NO_TRACES);
+        return;
+    }
     let bar_w = w.saturating_sub(70).max(20);
     let ticks = [
         (0usize, "0ms".to_string()),
@@ -72,10 +103,10 @@ pub fn render_trace_waterfall(
             sp.span_id,
             sp.service,
             op,
-            sp.status_code,
+            sp.status,
             sp.duration_us / 1_000
         );
-        let fg = if sp.status_code >= 500 {
+        let fg = if sp.is_error {
             theme::ACCENT_PAGE
         } else {
             theme::INK_PRIMARY
@@ -84,7 +115,7 @@ pub fn render_trace_waterfall(
 
         let bar_start = ((sp.start_us * bar_w as u64) / total_us) as usize;
         let bar_len = ((sp.duration_us * bar_w as u64) / total_us).max(1) as usize;
-        let bar_color = if sp.status_code >= 500 {
+        let bar_color = if sp.is_error {
             theme::ACCENT_PAGE
         } else if sp.depth == 0 {
             theme::ACCENT_CYAN
@@ -121,6 +152,13 @@ pub fn render_ai_trajectory(
         theme::ACCENT_AI,
         theme::BG_PANEL,
         true,
+    );
+    note_no_data(
+        fb,
+        snap.ai_trajectories.is_empty(),
+        start_y,
+        w,
+        NO_TRAJECTORIES,
     );
     for (i, row) in snap.ai_trajectories.iter().enumerate() {
         let y = start_y + 2 + i * 2;
@@ -165,24 +203,26 @@ pub fn render_host_gpu(
         theme::BG_PANEL,
         true,
     );
+    note_no_data(fb, snap.hosts.is_empty(), start_y, w, NO_HOSTS);
     for (i, h) in snap.hosts.iter().enumerate() {
         let y = start_y + 2 + i * 2;
-        let fg = if h.gpu_util_pct >= 90 {
+        let gpu_hot = h.gpu_util_pct.is_some_and(|pct| pct >= 90);
+        let fg = if gpu_hot {
             theme::ACCENT_TICKET
         } else {
             theme::INK_PRIMARY
         };
         let line = format!(
-            "{:<10} {:>6}%  {:>6}%  {:>7}%  {:>6}MiB  {:>3}C   {}",
+            "{:<10} {:>6}%  {:>6}%  {:>8}  {:>9}  {:>4}   {}",
             h.node_id,
             h.cpu_psi_bps / 100,
             h.mem_psi_bps / 100,
-            h.gpu_util_pct,
-            h.vram_free_mib,
-            h.temp_c,
+            optional(h.gpu_util_pct, "%"),
+            optional(h.vram_free_mib, "MiB"),
+            optional(h.temp_c, "C"),
             h.journal_line
         );
-        fb.put_str(2, y, w, &line, fg, theme::BG_PANEL, h.gpu_util_pct >= 90);
+        fb.put_str(2, y, w, &line, fg, theme::BG_PANEL, gpu_hot);
     }
 }
 
@@ -200,6 +240,13 @@ pub fn render_release_diff(
         theme::ACCENT_MARKER,
         theme::BG_PANEL,
         true,
+    );
+    note_no_data(
+        fb,
+        snap.release_diffs.is_empty(),
+        start_y,
+        w,
+        NO_RELEASE_DIFFS,
     );
     for (i, d) in snap.release_diffs.iter().enumerate() {
         let y = start_y + 2 + i * 3;

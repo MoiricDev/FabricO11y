@@ -2,13 +2,12 @@
 //! Safe-Rust interactive raw-mode keyboard loop for `fabric tui --interactive`.
 
 use super::framebuffer::FrameBuffer;
+use super::live::TuiSource;
 use super::render_t0::render_tier0;
 use super::render_t1::render_tier1;
 use super::render_t2::{DrilldownKind, render_tier2};
-use fabric_app::{ObservabilitySnapshot, Perspective, demo_observability_snapshot};
-use fabric_store::ObservabilityBusStore;
+use fabric_app::Perspective;
 use std::io::{self, Read, Write};
-use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -65,20 +64,6 @@ fn query_tty_size(fallback_cols: usize, fallback_rows: usize) -> (usize, usize) 
     (fallback_cols.clamp(80, 240), fallback_rows.clamp(30, 120))
 }
 
-pub(super) fn load_snapshot(data_dir: Option<&Path>) -> ObservabilitySnapshot {
-    let mut snap = demo_observability_snapshot();
-    if let Some(dir) = data_dir
-        && let Ok(bus) = ObservabilityBusStore::new(dir).load_bus()
-    {
-        for ann in bus.all() {
-            if !snap.annotations.iter().any(|e| e.event_id == ann.event_id) {
-                snap.annotations.push(ann.clone());
-            }
-        }
-    }
-    snap
-}
-
 fn perspective_for_row(row: usize) -> Perspective {
     match row {
         0 => Perspective::Reliability,
@@ -106,7 +91,7 @@ pub fn run_interactive(
     initial_row: usize,
     fallback_cols: usize,
     fallback_rows: usize,
-    data_dir: Option<&Path>,
+    source: &TuiSource,
 ) -> i32 {
     let _guard = RawTtyGuard::enter();
     let mut tier = initial_tier.min(2);
@@ -115,14 +100,14 @@ pub fn run_interactive(
     let mut selected_row = initial_row.min(4);
     let mut dirty = true;
     let mut last_refresh = Instant::now();
-    let mut snap = load_snapshot(data_dir);
+    let mut snap = source.load();
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut key_buf = [0u8; 8];
 
     loop {
         if last_refresh.elapsed() >= Duration::from_secs(2) {
-            snap = load_snapshot(data_dir);
+            snap = source.load();
             last_refresh = Instant::now();
             dirty = true;
         }
@@ -230,7 +215,7 @@ pub fn run_interactive(
                         dirty = true;
                     }
                     [b'r'] | [b'R'] => {
-                        snap = load_snapshot(data_dir);
+                        snap = source.load();
                         last_refresh = Instant::now();
                         dirty = true;
                     }

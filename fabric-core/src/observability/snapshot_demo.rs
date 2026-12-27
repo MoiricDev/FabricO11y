@@ -4,7 +4,7 @@
 use super::snapshot_demo_t2::{demo_ai_trajectories, demo_hosts, demo_release_diffs, demo_traces};
 use super::{
     AlertSeverity, ChangeAnnotation, ChangeCategory, LatencyHistogramQuantiles,
-    ObservabilitySnapshot, PanelTelemetry, Perspective,
+    ObservabilitySnapshot, PanelTelemetry, Perspective, SnapshotSource,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -27,7 +27,10 @@ fn mk_panel(
         severity,
         series: series.to_vec(),
         heatmap_rows: Vec::new(),
+        heatmap_labels: Vec::new(),
         histogram,
+        kpi_label: None,
+        no_data: false,
     }
 }
 
@@ -89,8 +92,9 @@ pub fn demo_observability_snapshot() -> ObservabilitySnapshot {
         vec![60, 62, 68, 72, 78, 84, 88, 91, 94, 93, 92, 94],
         vec![15, 18, 20, 22, 19, 21, 20, 22, 24, 21, 20, 19],
     ];
+    gpu_panel.heatmap_labels = ["bld", "sp2", "g15", "sp3"].map(Into::into).to_vec();
 
-    let panels = vec![
+    let mut panels = vec![
         mk_panel(
             "t0-r1-c1",
             "SLO Burn (1h/5m)",
@@ -254,7 +258,20 @@ pub fn demo_observability_snapshot() -> ObservabilitySnapshot {
         ),
     ];
 
+    for (idx, label) in [
+        (0, "SLO"),
+        (1, "5XX"),
+        (2, "P99"),
+        (3, "AI"),
+        (10, "GPU"),
+        (11, "VRAM"),
+        (14, "WD"),
+    ] {
+        panels[idx].kpi_label = Some(label.into());
+    }
+
     ObservabilitySnapshot {
+        source: SnapshotSource::Demo,
         window_from_s: base_s,
         window_to_s: now_s,
         now_utc: "2026-12-17T17:40:00Z".into(),
