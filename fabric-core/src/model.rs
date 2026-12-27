@@ -227,6 +227,10 @@ pub struct HostSnapshot {
     pub slices: Vec<SliceSummary>,
     pub cgroups: Vec<CgroupSample>,
     pub processes: Vec<ProcessSample>,
+    /// User-space processes seen on the host. Exceeds `processes.len()` when the per-collection
+    /// cap left some unsampled; zero in snapshots written before this field existed.
+    #[serde(default)]
+    pub processes_total: u64,
     pub units: Vec<UnitRecord>,
     pub fs_churn: Vec<FsChurnEntry>,
     pub gpus: Vec<GpuDeviceStats>,

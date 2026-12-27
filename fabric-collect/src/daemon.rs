@@ -581,6 +581,7 @@ fn run_collect_cycle(
         slices: walk.slices.clone(),
         cgroups: walk.cgroups.clone(),
         processes: walk.processes.clone(),
+        processes_total: walk.processes_total,
         units,
         fs_churn: fs_churn.clone(),
         gpus,
@@ -1054,6 +1055,15 @@ impl DaemonRuntime {
         }
         let vol_rows = vol_res?;
         Ok(flushed_total.saturating_add(vol_rows))
+    }
+
+    /// Durably commits the most recent collected state, if any.
+    fn commit_latest_state(&self) {
+        if let Some(state) = self.latest.read().as_ref() {
+            let _ = self
+                .catalog
+                .commit_cycle(&state.snapshot, &state.drift, &state.graph);
+        }
     }
 
     fn run_janitor_pass(&self) -> Result<fabric_store::JanitorStats, String> {
@@ -1561,7 +1571,8 @@ async fn run_daemon_mode(mut config: DaemonConfig, spindle_only: bool) -> Result
                         }
                     }
 
-                    let _ = runtime.catalog.commit_cycle(&state.snapshot, &state.drift, &state.graph);
+                    // Readers use the mirror; the ACID catalog follows at the flush cadence below.
+                    let _ = runtime.catalog.publish_live_state(&state.snapshot, &state.drift, &state.graph);
                     *runtime.latest.write() = Some(state);
                 } else if !extra_metrics.is_empty() {
                     runtime.ring.write().push_unflushed_batch(&extra_metrics);
@@ -1584,6 +1595,7 @@ async fn run_daemon_mode(mut config: DaemonConfig, spindle_only: bool) -> Result
                     }
                 }
                 if scheduled {
+                    runtime.commit_latest_state();
                     let _ = runtime.run_janitor_pass();
                     last_flush = std::time::Instant::now();
                 }
@@ -1630,6 +1642,7 @@ async fn run_daemon_mode(mut config: DaemonConfig, spindle_only: bool) -> Result
         runtime.ring.write().push_batch(&tail_metrics);
     }
     let final_flush = runtime.flush_to_olap();
+    runtime.commit_latest_state();
     let _ = runtime.run_janitor_pass();
     let _ = fs::remove_file(&daemon_sock);
     if let Some(ingest_sock) = ingest_sock {
