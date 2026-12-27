@@ -50,7 +50,8 @@ fabric query traces --since 1h --group-by service \
   --agg 'count,p50:duration_ms,p95(duration_ms),p99:duration_ms' --json
 ```
 
-The engine uses t-digest and returns floating-point estimates. Large integer
+Percentiles are exact for small groups and `FastDDSketch<512>` estimates for large
+ones, and are returned as floating-point values. Large integer
 inputs may be rounded when converted to floating point. Null inputs are ignored.
 A percentile is null when its group has no non-null inputs, or when the target
 field in that group contains NaN, infinity, or a floating-point value with

@@ -121,7 +121,7 @@ verification, continues under the existing backend contract.
 ## Storage, verification, and recovery
 
 The SQLite mode stores canonical bytes in a synchronous transactional database.
-Its Arrow/Parquet/DataFusion projection is rebuildable and has its own quota and
+Its Arrow/Parquet projection is rebuildable and has its own quota and
 checkpoint. A failed analytical publication stops queries with an explicit error
 while canonical admission and readback continue. Rebuild an incompatible or
 corrupt projection from canonical history with the receiver stopped. Preserve the
