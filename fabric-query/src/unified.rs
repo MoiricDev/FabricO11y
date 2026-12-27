@@ -3,8 +3,9 @@
 //! `traces`, `units`, `fs`, and `agents`.
 
 use crate::columnar::ColumnarExecutor;
-use crate::columnar_plan::CompiledPlan;
+use crate::columnar_plan::{CompiledPlan, CompiledPredicate};
 use crate::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryReservation};
+use crate::pruning::row_group_may_match;
 use arrow::array::{
     Array, ArrayData, ArrayRef, BinaryViewArray, BooleanArray, Float64Array, Int64Array,
     StringArray, StringViewArray, UInt32Array, UInt64Array, make_array,
@@ -334,6 +335,7 @@ fn execute_unified_query_once(
     let dedup_union = has_parquet && live_batch.is_some();
     let plan = CompiledPlan::compile(spec, default_order, dedup_union)?;
     let projection = plan.projection.clone();
+    let predicates: Arc<[CompiledPredicate]> = plan.predicates.as_slice().into();
     let mut executor =
         ColumnarExecutor::new(plan, dedup_union, &pool, MAX_UNIFIED_QUERY_RESULT_BYTES);
 
@@ -346,7 +348,8 @@ fn execute_unified_query_once(
             projection.clone(),
             None,
             Some(Arc::clone(&snapshot_budget)),
-        )?;
+        )?
+        .with_predicates(predicates);
         for part_idx in 0..part_count {
             if executor.is_saturated() {
                 break;
@@ -799,6 +802,8 @@ struct PinnedParquetExec {
     projection: Option<Vec<usize>>,
     partitions: Arc<[Arc<[PinnedParquetFile]>]>,
     limit: Option<usize>,
+    /// Filters used only to skip row groups; surviving rows still need evaluation.
+    predicates: Arc<[CompiledPredicate]>,
     snapshot_budget: Option<Arc<SnapshotBudgetGuard>>,
     spindle_probe: bool,
     #[cfg(test)]
@@ -883,11 +888,17 @@ impl PinnedParquetExec {
             projection,
             partitions,
             limit,
+            predicates: Arc::new([]),
             snapshot_budget,
             spindle_probe,
             #[cfg(test)]
             producer_probe: None,
         })
+    }
+
+    fn with_predicates(mut self, predicates: Arc<[CompiledPredicate]>) -> Self {
+        self.predicates = predicates;
+        self
     }
 
     fn execute(
@@ -905,6 +916,7 @@ impl PinnedParquetExec {
         let projected_schema = Arc::clone(&self.projected_schema);
         let projection = self.projection.clone();
         let limit = self.limit;
+        let predicates = Arc::clone(&self.predicates);
         let snapshot_budget = self.snapshot_budget.clone();
         let spindle_probe = self.spindle_probe;
         #[cfg(test)]
@@ -1016,7 +1028,7 @@ impl PinnedParquetExec {
                         let rg_rows = usize::try_from(rg.num_rows()).map_err(|_| {
                             format!("row group {rg_idx} invalid num_rows {}", rg.num_rows())
                         })?;
-                        if rg_rows == 0 {
+                        if rg_rows == 0 || !row_group_may_match(rg, &predicates) {
                             continue;
                         }
                         let mut rg_rows_remaining =
@@ -1406,6 +1418,68 @@ mod tests {
                 Poll::Pending => std::thread::yield_now(),
             }
         }
+    }
+
+    #[test]
+    fn statistics_skip_row_groups_without_changing_query_results() {
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+        const GROUP: usize = 100;
+        const START_MS: i64 = 1_700_000_000_000;
+        let base = std::env::var_os("TMPDIR").unwrap_or_else(|| "/data/tmp".into());
+        let dir = TempDir::new_in(base).unwrap();
+        let olap = OlapParquetStore::new(StorageLayout::new(dir.path()).unwrap());
+        let part_dir = olap
+            .layout()
+            .olap_domain_dir("metrics")
+            .join("dt=2023-11-14");
+        fs::create_dir_all(&part_dir).unwrap();
+        let points: Vec<MetricPoint> = (0..5 * GROUP as i64)
+            .map(|i| MetricPoint {
+                timestamp_ms: START_MS + i,
+                name: "m".into(),
+                value: i as f64,
+                ..MetricPoint::default()
+            })
+            .collect();
+        let batch = metrics_to_record_batch(&points).unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(GROUP))
+            .build();
+        let file = fs::File::create(part_dir.join("part.parquet")).unwrap();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let spec = UnifiedQuerySpec {
+            since_ms: Some(START_MS + 250),
+            where_clauses: vec!["value<310".into()],
+            limit: 1_000,
+            ..UnifiedQuerySpec::default()
+        };
+        let plan = CompiledPlan::compile(&spec, Some("timestamp_ms DESC"), false).unwrap();
+        let scanned = |predicates: Arc<[CompiledPredicate]>| -> usize {
+            let files = olap.snapshot_pinned_parquet_files("metrics", None).unwrap();
+            let exec = PinnedParquetExec::try_new(
+                METRICS_SCHEMA.clone(),
+                partition_pinned_files(files, 1, None).unwrap(),
+                None,
+                None,
+            )
+            .unwrap()
+            .with_predicates(predicates);
+            let pool = Arc::new(GreedyMemoryPool::new(UNIFIED_POOL_BYTES));
+            exec.execute(0, &pool)
+                .unwrap()
+                .map(|batch| batch.unwrap().num_rows())
+                .sum()
+        };
+        assert_eq!(scanned(Arc::new([])), 5 * GROUP);
+        // Rows 250..310 span the third and fourth groups; the other three are never decoded.
+        assert_eq!(scanned(plan.predicates.as_slice().into()), 2 * GROUP);
+
+        let result = execute_unified_query_sync(dir.path(), &spec, &[], None).unwrap();
+        assert_eq!(result.row_count, 60);
     }
 
     struct SessionConfig {

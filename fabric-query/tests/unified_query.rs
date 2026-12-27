@@ -276,7 +276,7 @@ async fn unified_predicates_use_the_selected_domains_field_types_inner() {
     }
 
     // Adjacent values around f64's precision limit and the UInt64 maximum must
-    // remain distinguishable for equality and ordering in DataFusion.
+    // remain distinguishable for equality and ordering.
     let boundary_snapshot = HostSnapshot {
         units: [
             ("below", 9_007_199_254_740_992),
