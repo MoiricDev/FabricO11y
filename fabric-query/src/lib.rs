@@ -2,6 +2,7 @@
 pub mod columnar;
 pub mod columnar_plan;
 pub mod memory_pool;
+mod pruning;
 pub mod sovereign;
 pub mod transfer;
 pub mod unified;

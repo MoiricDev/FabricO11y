@@ -228,7 +228,7 @@ impl Default for UnifiedQuerySpec {
     }
 }
 
-/// Compiles a validated SQL query for DataFusion table `t`.
+/// Compiles a validated SQL query for table `t`.
 pub fn build_unified_sql(
     spec: &UnifiedQuerySpec,
     default_order: Option<&str>,
