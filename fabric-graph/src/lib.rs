@@ -604,7 +604,7 @@ impl CausalGraph {
     /// Computes ranked blame attribution for swap, memory, tmpfs, disk mount, or CPU contention.
     #[must_use]
     pub fn blame(&self, resource: &BlameResource, snapshot: &HostSnapshot) -> BlameReport {
-        match resource {
+        let mut report = match resource {
             BlameResource::Memory => self.blame_memory(snapshot),
             BlameResource::Swap => self.blame_swap(snapshot),
             BlameResource::Tmpfs => self.blame_fs_mount("/tmp", "tmpfs", snapshot),
@@ -612,7 +612,28 @@ impl CausalGraph {
                 self.blame_fs_mount(mount, &format!("disk:{mount}"), snapshot)
             }
             BlameResource::Cpu => self.blame_cpu(snapshot),
+        };
+        // Say what the ranking could not see instead of leaving an empty or partial table.
+        let sampled = snapshot.processes.len() as u64;
+        if sampled < snapshot.processes_total {
+            report.pressure_summary.push_str(&format!(
+                " | sampled {sampled} of {} processes",
+                snapshot.processes_total
+            ));
         }
+        if report.entries.is_empty() {
+            report.pressure_summary.push_str(match resource {
+                BlameResource::Memory | BlameResource::Cpu if sampled == 0 => {
+                    " | no process data was collected"
+                }
+                BlameResource::Memory | BlameResource::Cpu => " | no process reported usage",
+                BlameResource::Swap => " | no sampled process or tracked /tmp file uses swap",
+                BlameResource::Tmpfs | BlameResource::Disk(_) => {
+                    " | no tracked files under this mount"
+                }
+            });
+        }
+        report
     }
 
     fn resolve_targets(&self, target: &str) -> Vec<String> {

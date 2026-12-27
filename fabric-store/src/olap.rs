@@ -29,6 +29,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1513,9 +1514,42 @@ fn build_durable_sync_chain(resolved: &Path, stop_resolved: Option<&Path>) -> Ve
     dirs_to_sync.into_iter().rev().collect()
 }
 
+/// Directories whose entry in their parent has already been synced by this process.
+///
+/// An entry stays durable for as long as the same inode is reachable at the same path, so repeat
+/// calls can skip the ancestor. Keying on device and inode forces a fresh sync after a directory
+/// is removed and recreated or replaced.
+#[derive(Default)]
+struct DurableDirEntries(BTreeSet<(PathBuf, u64, u64)>);
+
+impl DurableDirEntries {
+    /// Bounds retained memory; clearing only costs repeated syncs.
+    const MAX_ENTRIES: usize = 1024;
+
+    fn key(dir: &Path) -> Option<(PathBuf, u64, u64)> {
+        let meta = fs::symlink_metadata(dir).ok()?;
+        Some((dir.to_path_buf(), meta.dev(), meta.ino()))
+    }
+
+    fn contains(&self, dir: &Path) -> bool {
+        Self::key(dir).is_some_and(|key| self.0.contains(&key))
+    }
+
+    fn record(&mut self, dir: &Path) {
+        if self.0.len() >= Self::MAX_ENTRIES {
+            self.0.clear();
+        }
+        self.0.extend(Self::key(dir));
+    }
+}
+
+static DURABLE_DIR_ENTRIES: Mutex<DurableDirEntries> =
+    Mutex::new(DurableDirEntries(BTreeSet::new()));
+
 fn ensure_durable_non_tmp_dir_with(
     sync_stop: Option<&Path>,
     dir: &Path,
+    durable: &mut DurableDirEntries,
     mut sync_fn: impl FnMut(&Path) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     reject_symlinks_below_stop(sync_stop, dir)?;
@@ -1551,8 +1585,9 @@ fn ensure_durable_non_tmp_dir_with(
                 crate::atomic_fd::enforce_private_dir_path_mode(dir_path, "custody dir")?;
             }
         }
-        if idx > 0 {
+        if idx > 0 && !durable.contains(dir_path) {
             sync_fn(&chain[idx - 1])?;
+            durable.record(dir_path);
         }
     }
     if let Some(last) = chain.last() {
@@ -1562,10 +1597,14 @@ fn ensure_durable_non_tmp_dir_with(
     Ok(resolved)
 }
 
-/// Validates symlinks/non-tmp placement, creates `dir`, and unconditionally syncs
-/// every ancestor directory top-down from `sync_stop` (or `/`, when `sync_stop` is `None`) to `dir`.
+/// Validates symlinks/non-tmp placement, creates `dir`, and syncs top-down from `sync_stop` (or
+/// `/`, when `sync_stop` is `None`) every ancestor whose child entry this process has not already
+/// made durable. `dir` itself is always synced.
 pub fn ensure_durable_non_tmp_dir(sync_stop: Option<&Path>, dir: &Path) -> Result<PathBuf, String> {
-    ensure_durable_non_tmp_dir_with(sync_stop, dir, sync_directory)
+    let mut durable = DURABLE_DIR_ENTRIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ensure_durable_non_tmp_dir_with(sync_stop, dir, &mut durable, sync_directory)
 }
 
 /// Ensures `subdir` resides cleanly inside `layout.data_dir()` with no symlinks at or below
@@ -6108,7 +6147,8 @@ mod tests {
         let existing_canon = existing.canonicalize().unwrap();
         let target = existing.join("new/root");
 
-        let fail_err = ensure_durable_non_tmp_dir_with(None, &target, |p| {
+        let mut durable = DurableDirEntries::default();
+        let fail_err = ensure_durable_non_tmp_dir_with(None, &target, &mut durable, |p| {
             if p == existing_canon {
                 Err("injected ancestor sync failure".to_owned())
             } else {
@@ -6127,7 +6167,7 @@ mod tests {
         );
 
         let mut synced = Vec::new();
-        let resolved = ensure_durable_non_tmp_dir_with(None, &target, |p| {
+        let resolved = ensure_durable_non_tmp_dir_with(None, &target, &mut durable, |p| {
             synced.push(p.to_path_buf());
             Ok(())
         })
@@ -6149,6 +6189,26 @@ mod tests {
             .position(|p| p == &target_canon)
             .expect("retry must sync leaf dir");
         assert!(idx_existing < idx_intermediate && idx_intermediate < idx_target);
+
+        let mut resync = || {
+            let mut synced = Vec::new();
+            ensure_durable_non_tmp_dir_with(None, &target, &mut durable, |p| {
+                synced.push(p.to_path_buf());
+                Ok(())
+            })
+            .unwrap();
+            synced
+        };
+        assert_eq!(
+            resync(),
+            std::slice::from_ref(&target_canon),
+            "durable ancestor entries are not synced again"
+        );
+        // A recreated directory is a new entry even if its path is unchanged. Holding the old
+        // directory open keeps its inode number from being reused.
+        let _old = File::open(&target).unwrap();
+        fs::remove_dir(&target).unwrap();
+        assert_eq!(resync(), [intermediate_canon, target_canon]);
     }
 
     #[test]

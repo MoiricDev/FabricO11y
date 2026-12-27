@@ -16,10 +16,14 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const ENTITIES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("entities");
-const ADJ_OUT_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("adj_out");
-const ADJ_IN_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("adj_in");
-const UNITS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("units");
+/// Write-only projections from earlier releases. Readers always used the serialized graph and
+/// snapshot, so commits drop these tables from existing catalogs.
+const RETIRED_TABLES: [TableDefinition<&str, &[u8]>; 4] = [
+    TableDefinition::new("entities"),
+    TableDefinition::new("adj_out"),
+    TableDefinition::new("adj_in"),
+    TableDefinition::new("units"),
+];
 
 #[cfg(test)]
 mod sync_fault {
@@ -371,7 +375,8 @@ impl CatalogStore {
         ))
     }
 
-    /// Commits entities, adjacency lists, systemd units, watermarks, anomalies, and atomic live state.
+    /// Durably commits the latest snapshot, drift report, graph, and collection watermark, then
+    /// refreshes the live state mirror.
     pub fn commit_cycle(
         &self,
         snapshot: &HostSnapshot,
@@ -387,64 +392,8 @@ impl CatalogStore {
         let db = self.open_db_with_retry()?;
         let write_txn = db.begin_write().map_err(|e| e.to_string())?;
         {
-            // Retain only current entities and avoid rewriting byte-identical nodes.
-            let mut entities = write_txn
-                .open_table(ENTITIES_TABLE)
-                .map_err(|e| e.to_string())?;
-            entities
-                .retain(|id, _| graph.nodes().contains_key(id))
-                .map_err(|e| e.to_string())?;
-            for (id, node) in graph.nodes() {
-                let bytes = serde_json::to_vec(node).map_err(|e| e.to_string())?;
-                let unchanged = entities
-                    .get(id.as_str())
-                    .map_err(|e| e.to_string())?
-                    .is_some_and(|old| old.value() == bytes.as_slice());
-                if !unchanged {
-                    entities
-                        .insert(id.as_str(), bytes.as_slice())
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-
-            let _ = write_txn.delete_table(ADJ_OUT_TABLE);
-            let _ = write_txn.delete_table(ADJ_IN_TABLE);
-            let mut adj_out = write_txn
-                .open_table(ADJ_OUT_TABLE)
-                .map_err(|e| e.to_string())?;
-            let mut adj_in = write_txn
-                .open_table(ADJ_IN_TABLE)
-                .map_err(|e| e.to_string())?;
-            let mut out_map: std::collections::BTreeMap<&str, Vec<&fabric_graph::GraphEdge>> =
-                std::collections::BTreeMap::new();
-            let mut in_map: std::collections::BTreeMap<&str, Vec<&fabric_graph::GraphEdge>> =
-                std::collections::BTreeMap::new();
-            for edge in graph.edges() {
-                out_map.entry(edge.src.as_str()).or_default().push(edge);
-                in_map.entry(edge.dst.as_str()).or_default().push(edge);
-            }
-            for (src, list) in out_map {
-                let bytes = serde_json::to_vec(&list).map_err(|e| e.to_string())?;
-                adj_out
-                    .insert(src, bytes.as_slice())
-                    .map_err(|e| e.to_string())?;
-            }
-            for (dst, list) in in_map {
-                let bytes = serde_json::to_vec(&list).map_err(|e| e.to_string())?;
-                adj_in
-                    .insert(dst, bytes.as_slice())
-                    .map_err(|e| e.to_string())?;
-            }
-
-            let _ = write_txn.delete_table(UNITS_TABLE);
-            let mut units = write_txn
-                .open_table(UNITS_TABLE)
-                .map_err(|e| e.to_string())?;
-            for unit in &snapshot.units {
-                let bytes = serde_json::to_vec(unit).map_err(|e| e.to_string())?;
-                units
-                    .insert(unit.name.as_str(), bytes.as_slice())
-                    .map_err(|e| e.to_string())?;
+            for table in RETIRED_TABLES {
+                write_txn.delete_table(table).map_err(|e| e.to_string())?;
             }
 
             let mut watermarks = write_txn
@@ -485,14 +434,31 @@ impl CatalogStore {
         write_txn.commit().map_err(|e| e.to_string())?;
         drop(db);
 
-        let state = PersistedLiveState {
+        self.publish_live_state(snapshot, drift, graph)
+    }
+
+    /// Atomically replaces the live state mirror without touching the ACID catalog.
+    ///
+    /// The mirror is what readers consult first, so the collector refreshes it every tick and
+    /// commits the catalog at its slower flush cadence with [`Self::commit_cycle`].
+    pub fn publish_live_state(
+        &self,
+        snapshot: &HostSnapshot,
+        drift: &DriftReport,
+        graph: &CausalGraph,
+    ) -> Result<(), String> {
+        let updated_at_unix_ms = if snapshot.timestamp_unix_ms > 0 {
+            snapshot.timestamp_unix_ms
+        } else {
+            now_unix_ms()
+        };
+        self.write_live_state_atomic(&PersistedLiveState {
             schema_version: SCHEMA_VERSION.to_owned(),
-            updated_at_unix_ms: now_ms,
+            updated_at_unix_ms,
             snapshot: snapshot.clone(),
             drift: drift.clone(),
             graph: graph.clone(),
-        };
-        self.write_live_state_atomic(&state)
+        })
     }
 
     /// Updates a named watermark in `catalog.redb`.
@@ -903,7 +869,7 @@ mod tests {
 
     #[test]
     fn catalog_survives_cold_process_reopen() {
-        use fabric_graph::{EdgeKind, GraphEdge, GraphNode, NodeKind};
+        use fabric_graph::{EdgeKind, NodeKind};
         use std::{
             collections::BTreeMap,
             process::{Command, Stdio},
@@ -941,8 +907,9 @@ mod tests {
                 use std::io::Write;
                 let txn = db.begin_write().unwrap();
                 {
-                    let mut entities = txn.open_table(ENTITIES_TABLE).unwrap();
-                    entities.insert("one", b"uncommitted".as_slice()).unwrap();
+                    let mut meta = txn.open_table(META_TABLE).unwrap();
+                    meta.insert("latest_graph", b"uncommitted".as_slice())
+                        .unwrap();
                     let mut watermarks = txn.open_table(WATERMARKS_TABLE).unwrap();
                     watermarks.insert("collector_last_ms", 42).unwrap();
                 }
@@ -970,47 +937,15 @@ mod tests {
                     })
                     .collect::<BTreeMap<_, _>>()
             };
-            let nodes = [
-                GraphNode {
-                    id: "one".into(),
-                    kind: NodeKind::Agent,
-                    label: "One".into(),
-                    metadata: BTreeMap::new(),
-                },
-                GraphNode {
-                    id: "two".into(),
-                    kind: NodeKind::SystemdUnit,
-                    label: "Two".into(),
-                    metadata: BTreeMap::new(),
-                },
-            ];
-            let expected_nodes = nodes
-                .iter()
-                .map(|node| (node.id.clone(), serde_json::to_vec(node).unwrap()))
-                .collect();
-            assert_eq!(entries(ENTITIES_TABLE), expected_nodes);
-            let edge = GraphEdge {
-                src: "one".into(),
-                dst: "two".into(),
-                kind: EdgeKind::Controls,
-                weight: 1.0,
-                note: "known edge".into(),
-            };
-            let edge_bytes = serde_json::to_vec(&vec![edge]).unwrap();
+            let meta = entries(META_TABLE);
+            assert_eq!(meta["latest_graph"], serde_json::to_vec(&graph).unwrap());
             assert_eq!(
-                entries(ADJ_OUT_TABLE),
-                BTreeMap::from([("one".into(), edge_bytes.clone())])
+                meta["latest_snapshot"],
+                serde_json::to_vec(&snapshot).unwrap()
             );
             assert_eq!(
-                entries(ADJ_IN_TABLE),
-                BTreeMap::from([("two".into(), edge_bytes)])
-            );
-            assert_eq!(
-                entries(UNITS_TABLE),
-                BTreeMap::from([(
-                    "example.service".into(),
-                    serde_json::to_vec(&snapshot.units[0]).unwrap()
-                )])
+                entries(ANOMALIES_TABLE)["latest_drift"],
+                serde_json::to_vec(&drift).unwrap()
             );
             assert_eq!(
                 txn.open_table(WATERMARKS_TABLE)
@@ -1196,28 +1131,6 @@ mod tests {
                     })
                     .collect::<BTreeMap<_, _>>()
             };
-            let expected_entities = graph
-                .nodes()
-                .iter()
-                .map(|(key, node)| (key.clone(), serde_json::to_vec(node).unwrap()))
-                .collect();
-            assert_eq!(entries(ENTITIES_TABLE), expected_entities);
-            assert_eq!(
-                entries(UNITS_TABLE),
-                BTreeMap::from([(
-                    "test.service".into(),
-                    serde_json::to_vec(&snapshot.units[0]).unwrap()
-                )])
-            );
-            let edges = serde_json::to_vec(&graph.edges()).unwrap();
-            assert_eq!(
-                entries(ADJ_OUT_TABLE),
-                BTreeMap::from([("one".into(), edges.clone())])
-            );
-            assert_eq!(
-                entries(ADJ_IN_TABLE),
-                BTreeMap::from([("two".into(), edges)])
-            );
             let meta = txn.open_table(META_TABLE).unwrap();
             assert_eq!(
                 meta.get("latest_snapshot").unwrap().unwrap().value(),
@@ -1362,28 +1275,6 @@ mod tests {
                         })
                         .collect::<BTreeMap<_, _>>()
                 };
-                let entities = graph
-                    .nodes()
-                    .iter()
-                    .map(|(key, node)| (key.clone(), serde_json::to_vec(node).unwrap()))
-                    .collect();
-                assert_eq!(entries(ENTITIES_TABLE), entities);
-                assert_eq!(
-                    entries(UNITS_TABLE),
-                    BTreeMap::from([(
-                        "test.service".into(),
-                        serde_json::to_vec(&snapshot.units[0]).unwrap()
-                    )])
-                );
-                let edges = serde_json::to_vec(&graph.edges()).unwrap();
-                assert_eq!(
-                    entries(ADJ_OUT_TABLE),
-                    BTreeMap::from([("one".into(), edges.clone())])
-                );
-                assert_eq!(
-                    entries(ADJ_IN_TABLE),
-                    BTreeMap::from([("two".into(), edges)])
-                );
                 assert_eq!(
                     entries(ANOMALIES_TABLE).get("latest_drift").unwrap(),
                     &serde_json::to_vec(&drift).unwrap()
@@ -1437,108 +1328,89 @@ mod tests {
     }
 
     #[test]
-    fn commit_cycle_updates_existing_entity_bytes() {
+    fn commit_cycle_replaces_graph_and_drops_retired_tables() {
         let dir = non_tmp_dir();
         let store = CatalogStore::open(dir.path()).unwrap();
+        // A catalog written by an earlier release still carries the retired projections.
+        {
+            let db = store.open_db_with_retry().unwrap();
+            let txn = db.begin_write().unwrap();
+            for table in RETIRED_TABLES {
+                txn.open_table(table)
+                    .unwrap()
+                    .insert("stale", b"stale".as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        store.set_watermark("custody-test", 7).unwrap();
+
         let mut snapshot = HostSnapshot {
             timestamp_unix_ms: 1_700_000_000_000,
-            hostname: "fixed".into(),
+            hostname: "workstation-01".into(),
             units: vec![fabric_core::UnitRecord {
                 name: "same.scope".into(),
-                slice: "fixed.slice".into(),
+                slice: "agent.slice".into(),
                 active_state: "active".into(),
                 ..Default::default()
             }],
             ..Default::default()
         };
         let drift = DriftReport::default();
-        let first = CausalGraph::from_snapshot(&snapshot, &[]);
-        store.commit_cycle(&snapshot, &drift, &first).unwrap();
-        snapshot.units[0].active_state = "failed".into();
-        let updated = CausalGraph::from_snapshot(&snapshot, &[]);
-        assert_ne!(
-            first.nodes()["unit:same.scope"],
-            updated.nodes()["unit:same.scope"]
-        );
-        store.commit_cycle(&snapshot, &drift, &updated).unwrap();
-        let db = store.open_db_with_retry().unwrap();
-        let txn = db.begin_read().unwrap();
-        let table = txn.open_table(ENTITIES_TABLE).unwrap();
-        let actual = table.get("unit:same.scope").unwrap().unwrap();
-        assert_eq!(
-            actual.value(),
-            serde_json::to_vec(&updated.nodes()["unit:same.scope"]).unwrap()
-        );
-    }
-
-    #[test]
-    fn commit_cycle_prunes_stale_units_and_entities() {
-        let dir = non_tmp_dir();
-        let store = CatalogStore::open(dir.path()).unwrap();
-
-        let snap1 = HostSnapshot {
-            timestamp_unix_ms: 1_700_000_000_000,
-            hostname: "workstation-01".into(),
-            units: vec![fabric_core::UnitRecord {
-                name: "ephemeral-1.scope".into(),
-                manager: "user".into(),
-                slice: "agent.slice".into(),
-                active_state: "failed".into(),
-                sub_state: "failed".into(),
-                transient: true,
-                main_pid: Some(12345),
-                memory_current_bytes: 1024,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let drift1 = evaluate_five_pillars(&snap1, &Default::default(), None);
-        let graph1 = CausalGraph::from_snapshot(&snap1, &drift1.findings);
-        store.commit_cycle(&snap1, &drift1, &graph1).unwrap();
-
-        {
-            let db = store.open_db_with_retry().unwrap();
-            let rtxn = db.begin_read().unwrap();
-            assert!(
-                rtxn.open_table(UNITS_TABLE)
-                    .unwrap()
-                    .get("ephemeral-1.scope")
-                    .unwrap()
-                    .is_some()
-            );
-            assert!(
-                rtxn.open_table(ENTITIES_TABLE)
-                    .unwrap()
-                    .get("unit:ephemeral-1.scope")
-                    .unwrap()
-                    .is_some()
+        for state in [Some("active"), Some("failed"), None] {
+            match state {
+                Some(state) => snapshot.units[0].active_state = state.into(),
+                None => snapshot.units.clear(),
+            }
+            let graph = CausalGraph::from_snapshot(&snapshot, &[]);
+            store.commit_cycle(&snapshot, &drift, &graph).unwrap();
+            // Without the mirror, readers fall back to the committed catalog.
+            fs::remove_file(store.layout().live_state_json()).unwrap();
+            let live = store.load_live_state().unwrap().unwrap();
+            assert_eq!(live.graph, graph);
+            assert_eq!(
+                live.graph.nodes().contains_key("unit:same.scope"),
+                state.is_some()
             );
         }
 
-        let snap2 = HostSnapshot {
-            timestamp_unix_ms: 1_700_000_002_000,
-            hostname: "workstation-01".into(),
+        let db = store.open_db_with_retry().unwrap();
+        let txn = db.begin_read().unwrap();
+        for table in RETIRED_TABLES {
+            assert!(matches!(
+                txn.open_table(table),
+                Err(TableError::TableDoesNotExist(_))
+            ));
+        }
+        drop(txn);
+        drop(db);
+        assert_eq!(store.read_watermark("custody-test").unwrap(), Some(7));
+    }
+
+    #[test]
+    fn publish_live_state_refreshes_the_mirror_without_a_catalog_commit() {
+        let dir = non_tmp_dir();
+        let store = CatalogStore::open(dir.path()).unwrap();
+        let mut snapshot = HostSnapshot {
+            timestamp_unix_ms: 1_700_000_000_000,
+            hostname: "committed".into(),
             ..Default::default()
         };
-        let drift2 = evaluate_five_pillars(&snap2, &Default::default(), None);
-        let graph2 = CausalGraph::from_snapshot(&snap2, &drift2.findings);
-        store.commit_cycle(&snap2, &drift2, &graph2).unwrap();
+        let drift = DriftReport::default();
+        let graph = CausalGraph::from_snapshot(&snapshot, &[]);
+        store.commit_cycle(&snapshot, &drift, &graph).unwrap();
+        let catalog = fs::read(store.layout().catalog_redb()).unwrap();
 
-        let db = store.open_db_with_retry().unwrap();
-        let rtxn = db.begin_read().unwrap();
-        assert!(
-            rtxn.open_table(UNITS_TABLE)
-                .unwrap()
-                .get("ephemeral-1.scope")
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            rtxn.open_table(ENTITIES_TABLE)
-                .unwrap()
-                .get("unit:ephemeral-1.scope")
-                .unwrap()
-                .is_none()
+        snapshot.timestamp_unix_ms += 2_000;
+        snapshot.hostname = "published".into();
+        store.publish_live_state(&snapshot, &drift, &graph).unwrap();
+        let live = store.load_live_state().unwrap().unwrap();
+        assert_eq!(live.snapshot.hostname, "published");
+        assert_eq!(live.updated_at_unix_ms, 1_700_000_002_000);
+        assert_eq!(fs::read(store.layout().catalog_redb()).unwrap(), catalog);
+        assert_eq!(
+            store.read_watermark("collector_last_ms").unwrap(),
+            Some(1_700_000_000_000)
         );
     }
 
