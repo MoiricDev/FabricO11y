@@ -766,3 +766,14 @@ date = 2026-12-15
 added_by = "agent"
 human_ratified = false
 related = ["D-0413", "R-0001"]
+
+[[records]]
+id = "D-0415"
+source_path = "knowledge/decisions/D-0415-measured-values-only.md"
+title = "Measured Values Only, Whole-Host Coverage, and Cheaper Ticks"
+type = "decision"
+status = "proposed"
+date = 2026-12-27
+added_by = "agent"
+human_ratified = false
+related = ["D-0413", "D-0414"]

@@ -56,19 +56,17 @@ bound to the canonical authority, query, filters, scope, budgets and snapshot. C
 change its snapshot. An unavailable historical snapshot fails explicitly.
 
 The receiver permits one active analytical worker. Defaults are a 256 MiB
-DataFusion execution pool, 512 MiB spill allowance, ten seconds, 100 returned
+execution pool, 512 MiB spill allowance, ten seconds, 100 returned
 rows and 256 KiB output. Hard request maxima are 30 seconds, 1,000 rows, 1 MiB
 output and one million conservatively selected rows. Pool and spill accounting
 are separate from total process memory. Selected Parquet metadata estimates scan
 work before execution. An exhausted scan or execution budget returns an error;
 partial aggregate totals are never reported as complete. Cancellation retains
 the worker reservation until execution cleanup finishes.
-The single active query uses two runtime worker threads and targets two
-DataFusion execution partitions sharing that pool. It permits at most eight
-concurrent local object-store requests, including the initial per-file metadata lookup.
+The single active query scans one Parquet file at a time within that pool.
 The projection supplies its fixed Arrow schema directly to the reader.
 
-The rebuildable projection uses Arrow/Parquet 59 and DataFusion 55 outside the
+The rebuildable projection uses Arrow/Parquet 59 outside the
 SDK crate. Canonical source rows are decoded into fixed columns; original JSON is
 retained unchanged. Files are partitioned by origin within each ingestion batch, with run-set and
 time-range metadata for pruning. Within each file, rows are sorted by run and time
@@ -165,7 +163,7 @@ resolved source prefixes. The receiver refuses a request whose prefix total exce
 estimates from manifest metadata and can report a row count above the execution
 budget. The receiver allows one analytical request at a time. Cancellation is
 cooperative between bounded HTTP phases and keeps the reservation until the
-active phase finishes. The default DataFusion pool and spill settings apply to the
+active phase finishes. The default pool and spill settings apply to the
 SQLite projection; configure the engine's query pool separately within the same
 receiver-group limit. See [canonical custody](canonical-custody.md).
 
