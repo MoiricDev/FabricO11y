@@ -3,6 +3,7 @@
 
 pub mod framebuffer;
 pub mod interactive;
+pub mod live;
 pub mod png_export;
 pub mod render_t0;
 pub mod render_t1;
@@ -15,8 +16,10 @@ use fabric_app::{
     ChangeAnnotation, ChangeCategory, FabricApp, MAX_OBSERVABILITY_INPUT_BYTES, Perspective,
     demo_observability_snapshot, run_fault_injection_matrix,
 };
+use fabric_core::StorageLayout;
 use fabric_store::ObservabilityBusStore;
 use framebuffer::FrameBuffer;
+use live::TuiSource;
 use png_export::encode_framebuffer_png;
 use render_t0::render_tier0;
 use render_t1::render_tier1;
@@ -65,10 +68,21 @@ pub struct Args {
     /// Run live interactive raw-mode keyboard TUI loop (auto-detects terminal dimensions).
     #[arg(long, default_value_t = false)]
     pub interactive: bool,
+
+    /// Render fixed illustrative data, labelled DEMO DATA, instead of this host's telemetry.
+    #[arg(long, default_value_t = false)]
+    pub demo: bool,
 }
 
 /// Entrypoint for `fabric tui` returning deterministic process exit codes (`0`, `1`, `2`, `3`).
-pub fn run(args: &Args, data_dir: Option<&Path>) -> i32 {
+///
+/// `storage` resolves the configured storage layout and temporary directory; it is called only
+/// when live telemetry is rendered.
+pub fn run(
+    args: &Args,
+    data_dir: Option<&Path>,
+    storage: impl FnOnce() -> Result<(StorageLayout, PathBuf), String>,
+) -> i32 {
     if let Some(p) = &args.output
         && is_smuggled_flag(p.to_string_lossy().as_ref())
     {
@@ -100,6 +114,12 @@ pub fn run(args: &Args, data_dir: Option<&Path>) -> i32 {
     let cols = args.cols.clamp(80, 240);
     let rows = args.rows.clamp(30, 120);
 
+    let source = if args.demo {
+        TuiSource::Demo
+    } else {
+        TuiSource::Host(storage())
+    };
+
     if args.interactive {
         return interactive::run_interactive(
             args.tier,
@@ -108,11 +128,11 @@ pub fn run(args: &Args, data_dir: Option<&Path>) -> i32 {
             args.selected_row.min(4),
             cols,
             rows,
-            data_dir,
+            &source,
         );
     }
 
-    let snap = interactive::load_snapshot(data_dir);
+    let snap = source.load();
 
     match args.format.as_str() {
         "json" => {

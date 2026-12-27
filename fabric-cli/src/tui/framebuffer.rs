@@ -3,6 +3,7 @@
 //! segmented saturation heatmaps, and synchronized vertical Change Annotation markers.
 
 use super::theme::{self, Rgb};
+use fabric_core::SERIES_GAP;
 use std::fmt::Write;
 
 /// One character cell in the TUI framebuffer.
@@ -128,11 +129,14 @@ impl FrameBuffer {
         bg: Rgb,
     ) {
         const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-        if w == 0 || h == 0 || series.is_empty() {
+        let measured = || series.iter().copied().filter(|v| *v != SERIES_GAP);
+        let Some(min_v) = measured().min() else {
+            return;
+        };
+        if w == 0 || h == 0 {
             return;
         }
-        let max_v = series.iter().copied().max().unwrap_or(1).max(1);
-        let min_v = series.iter().copied().min().unwrap_or(0);
+        let max_v = measured().max().unwrap_or(1).max(1);
         let span = max_v.saturating_sub(min_v).max(1);
         let total_steps = h * 8;
 
@@ -140,8 +144,14 @@ impl FrameBuffer {
         for col in 0..w {
             let idx = (col * series.len()) / w;
             let v = series[idx.min(series.len() - 1)];
-            let norm = (v.saturating_sub(min_v) * (total_steps.saturating_sub(1) as u64)) / span;
-            let filled = (norm as usize + 1).min(total_steps);
+            let filled = if v == SERIES_GAP {
+                0
+            } else {
+                // Widened because byte-valued series would overflow `u64` here.
+                let steps = total_steps.saturating_sub(1) as u128;
+                let norm = u128::from(v.saturating_sub(min_v)) * steps / u128::from(span);
+                (norm as usize + 1).min(total_steps)
+            };
             for row in 0..h {
                 if marker_cols.contains(&col) {
                     self.set(x + col, y + row, '│', theme::ACCENT_MARKER, bg, true);

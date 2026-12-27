@@ -3,6 +3,7 @@
 
 use super::framebuffer::FrameBuffer;
 use super::render_t0::annotation_marker_cols;
+use super::render_t2_views::{NO_HOSTS, NO_TRACES, NO_TRAJECTORIES, optional};
 use super::theme;
 use fabric_core::{ObservabilitySnapshot, Perspective};
 
@@ -15,7 +16,8 @@ pub fn render_tier1(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, perspect
     // Header
     fb.fill_rect(0, 0, cols, 2, theme::BG_HEADER);
     let h1 = format!(
-        " FABRIC O11Y | TIER 1 {} ({dash_id}) | UTC {} [{}..{}] | env={} region={} svc={}",
+        " FABRIC O11Y | {} | TIER 1 {} ({dash_id}) | UTC {} [{}..{}] | env={} region={} svc={}",
+        snap.source.label(),
         perspective.label(),
         snap.now_utc,
         snap.window_from_s,
@@ -47,7 +49,7 @@ pub fn render_tier1(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, perspect
 
     for (idx, panel) in persp_panels.iter().enumerate() {
         let x = idx * panel_w;
-        let sev_fg = theme::severity_color(panel.severity);
+        let sev_fg = theme::panel_color(panel);
         fb.draw_box(
             x,
             2,
@@ -102,15 +104,16 @@ pub fn render_tier1(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, perspect
         if chart_h > 0 && inner_w > 4 {
             let markers = annotation_marker_cols(snap, inner_w);
             if !panel.heatmap_rows.is_empty() {
-                let labels = ["bld ", "sp2 ", "g15 ", "sp3 "];
-                for (ri, lbl) in labels.iter().enumerate() {
-                    let ry = chart_y + (ri * chart_h) / labels.len();
-                    let fg = if ri == 2 {
+                for (ri, row) in panel.heatmap_rows.iter().enumerate() {
+                    let ry = chart_y + (ri * chart_h) / panel.heatmap_rows.len();
+                    let lbl = panel.heatmap_labels.get(ri).map_or("", String::as_str);
+                    let hot = row.last().is_some_and(|v| *v >= 90);
+                    let fg = if hot {
                         theme::ACCENT_TICKET
                     } else {
                         theme::INK_MUTED
                     };
-                    fb.put_str(x + 2, ry, 4, lbl, fg, theme::BG_PANEL, ri == 2);
+                    fb.put_str(x + 2, ry, 4, lbl, fg, theme::BG_PANEL, hot);
                 }
                 fb.draw_heatmap(
                     x + 6,
@@ -158,6 +161,27 @@ pub fn render_tier1(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, perspect
         theme::INK_PRIMARY,
         theme::BG_PANEL,
     );
+
+    let table_empty = match perspective {
+        Perspective::AiMl => snap.ai_trajectories.is_empty(),
+        Perspective::Infra => snap.hosts.is_empty(),
+        _ => snap.traces.is_empty(),
+    };
+    if table_empty {
+        fb.put_str(
+            2,
+            bot_y + 3,
+            left_w - 4,
+            match perspective {
+                Perspective::AiMl => NO_TRAJECTORIES,
+                Perspective::Infra => NO_HOSTS,
+                _ => NO_TRACES,
+            },
+            theme::INK_MUTED,
+            theme::BG_PANEL,
+            false,
+        );
+    }
 
     match perspective {
         Perspective::AiMl => {
@@ -222,30 +246,23 @@ pub fn render_tier1(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, perspect
                 if y >= bot_y + bot_h - 1 {
                     break;
                 }
-                let fg = if h.gpu_util_pct >= 90 {
+                let gpu_hot = h.gpu_util_pct.is_some_and(|pct| pct >= 90);
+                let fg = if gpu_hot {
                     theme::ACCENT_TICKET
                 } else {
                     theme::INK_PRIMARY
                 };
                 let line = format!(
-                    "{:<10} {:>6}% {:>6}% {:>7}% {:>6}MiB {:>3}C  {}",
+                    "{:<10} {:>6}% {:>6}% {:>8} {:>9} {:>4}  {}",
                     h.node_id,
                     h.cpu_psi_bps / 100,
                     h.mem_psi_bps / 100,
-                    h.gpu_util_pct,
-                    h.vram_free_mib,
-                    h.temp_c,
+                    optional(h.gpu_util_pct, "%"),
+                    optional(h.vram_free_mib, "MiB"),
+                    optional(h.temp_c, "C"),
                     h.journal_line
                 );
-                fb.put_str(
-                    2,
-                    y,
-                    left_w - 4,
-                    &line,
-                    fg,
-                    theme::BG_PANEL,
-                    h.gpu_util_pct >= 90,
-                );
+                fb.put_str(2, y, left_w - 4, &line, fg, theme::BG_PANEL, gpu_hot);
             }
         }
         _ => {
@@ -272,7 +289,7 @@ pub fn render_tier1(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, perspect
                     sp.service,
                     sp.operation,
                     sp.duration_us / 1_000,
-                    sp.status_code
+                    sp.status
                 );
                 fb.put_str(
                     2,

@@ -71,32 +71,59 @@ pub(crate) fn render_snapshot_table(out: &mut impl Write, s: &HostSnapshot) -> s
     Ok(())
 }
 
+const MAX_QUERY_CELL_CHARS: usize = 48;
+
+fn query_cell(row: &serde_json::Value, column: &str) -> String {
+    match row.get(column) {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(v)) => sanitize_and_truncate(v, MAX_QUERY_CELL_CHARS),
+        Some(v) => sanitize_and_truncate(&v.to_string(), MAX_QUERY_CELL_CHARS),
+    }
+}
+
+/// Renders every returned row with `columns` in schema order. Columns that are blank in every row
+/// are named in a trailing note rather than silently dropped.
 pub(crate) fn render_query_table(
     out: &mut impl Write,
     domain: &str,
+    columns: &[&str],
     rows: &[serde_json::Value],
 ) -> std::io::Result<()> {
     writeln!(out, "QUERY domain={} rows={}", esc(domain), rows.len())?;
-    let Some(first) = rows.first().and_then(|v| v.as_object()) else {
+    if rows.is_empty() {
         return Ok(());
-    };
-    let cols: Vec<&String> = first.keys().take(7).collect();
-    for c in &cols {
-        write!(out, "{:<20} ", sanitize_and_truncate(c, 20))?;
     }
-    writeln!(out)?;
-    for row in rows.iter().take(50) {
-        if let Some(obj) = row.as_object() {
-            for c in &cols {
-                let s = match obj.get(*c) {
-                    Some(serde_json::Value::String(v)) => v.clone(),
-                    Some(v) => v.to_string(),
-                    None => String::new(),
-                };
-                write!(out, "{:<20} ", sanitize_and_truncate(&s, 20))?;
-            }
-            writeln!(out)?;
+    let mut blank = Vec::new();
+    let mut shown = Vec::new();
+    for &column in columns {
+        let cells: Vec<String> = rows.iter().map(|row| query_cell(row, column)).collect();
+        let header = sanitize_and_truncate(column, MAX_QUERY_CELL_CHARS);
+        if cells.iter().all(|c| c.is_empty() || c == "{}") {
+            blank.push(header);
+            continue;
         }
+        let width = cells
+            .iter()
+            .chain([&header])
+            .map(|c| c.chars().count())
+            .max()
+            .unwrap_or(0);
+        shown.push((width, header, cells));
+    }
+    let header: Vec<String> = shown
+        .iter()
+        .map(|(width, header, _)| format!("{header:<width$}"))
+        .collect();
+    writeln!(out, "{}", header.join("  ").trim_end())?;
+    for index in 0..rows.len() {
+        let line: Vec<String> = shown
+            .iter()
+            .map(|(width, _, cells)| format!("{:<width$}", cells[index]))
+            .collect();
+        writeln!(out, "{}", line.join("  ").trim_end())?;
+    }
+    if !blank.is_empty() {
+        writeln!(out, "blank columns: {}", blank.join(", "))?;
     }
     Ok(())
 }
@@ -289,12 +316,43 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn query_table_keeps_schema_order_every_row_and_names_blank_columns() {
+        let columns = [
+            "timestamp_ms",
+            "name",
+            "value",
+            "host",
+            "slice",
+            "unit",
+            "pid",
+            "labels_json",
+        ];
+        let rows: Vec<_> = (0..60)
+            .map(|i| {
+                json!({
+                    "timestamp_ms": i, "name": "proc.rss_bytes", "value": 1.5, "host": "h",
+                    "slice": "s", "unit": "u", "pid": null, "labels_json": "{}"
+                })
+            })
+            .collect();
+        let mut buf = Vec::new();
+        render_query_table(&mut buf, "metrics", &columns, &rows).unwrap();
+        let rendered = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = rendered.lines().collect();
+        let header: Vec<&str> = lines[1].split_whitespace().collect();
+        assert_eq!(header, columns[..6]);
+        assert!(lines[2].contains("1.5"));
+        assert_eq!(lines.len(), 1 + 1 + 60 + 1);
+        assert_eq!(lines[62], "blank columns: pid, labels_json");
+    }
+
+    #[test]
     fn query_and_custody_tables_escape_ansi_osc_c1_and_bidi_controls() {
         let mut buf = Vec::new();
         let rows = vec![json!({
             "msg\x1b[31m": "hello\x1b]0;title\x07\u{009b}2J\u{202e}world\x7f\nline2"
         })];
-        render_query_table(&mut buf, "logs\x1b[2J", &rows).unwrap();
+        render_query_table(&mut buf, "logs\x1b[2J", &["msg\x1b[31m"], &rows).unwrap();
         let rendered = String::from_utf8(buf).unwrap();
         assert!(!rendered.contains('\x1b'));
         assert!(!rendered.contains('\x07'));

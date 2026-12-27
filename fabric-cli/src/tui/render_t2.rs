@@ -10,7 +10,7 @@ use super::render_t2_views::{
     render_ai_trajectory, render_host_gpu, render_release_diff, render_trace_waterfall,
 };
 use super::theme;
-use fabric_core::ObservabilitySnapshot;
+use fabric_core::{ObservabilitySnapshot, Perspective};
 
 /// Four Tier 2 diagnostic drilldown views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +50,8 @@ pub fn render_tier2(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, kind: Dr
 
     fb.fill_rect(0, 0, cols, 2, theme::BG_HEADER);
     let h1 = format!(
-        " FABRIC O11Y | TIER 2 {} | UTC {} | env={} region={}",
+        " FABRIC O11Y | {} | TIER 2 {} | UTC {} | env={} region={}",
+        snap.source.label(),
         kind.title(),
         snap.now_utc,
         snap.env,
@@ -90,6 +91,22 @@ pub fn render_tier2(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, kind: Dr
         DrilldownKind::ReleaseDiff => render_release_diff(fb, snap, 4, cols.saturating_sub(4)),
     }
 
+    let latency = snap
+        .panels
+        .iter()
+        .filter(|p| p.perspective == Perspective::Reliability)
+        .find_map(|p| p.histogram.as_ref())
+        .map_or_else(
+            || "SPAN LATENCY: no data".to_owned(),
+            |h| {
+                format!(
+                    "SPAN LATENCY: p50={}ms  p95={}ms  p99={}ms",
+                    h.p50_us / 1_000,
+                    h.p95_us / 1_000,
+                    h.p99_us / 1_000
+                )
+            },
+        );
     let left_w = cols / 2;
     let right_w = cols.saturating_sub(left_w);
     fb.draw_box(
@@ -106,7 +123,12 @@ pub fn render_tier2(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, kind: Dr
         2,
         bot_y + 2,
         left_w - 4,
-        "TRACE_ID: tr-9f4a21c8  |  ENV: prod  |  REGION: us-central1",
+        &format!(
+            "TRACE_ID: {}  |  ENV: {}  |  REGION: {}",
+            snap.traces.first().map_or("none", |t| t.trace_id.as_str()),
+            snap.env,
+            snap.region
+        ),
         theme::ACCENT_CYAN,
         theme::BG_PANEL,
         true,
@@ -124,7 +146,7 @@ pub fn render_tier2(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, kind: Dr
         2,
         bot_y + 6,
         left_w - 4,
-        "HISTOGRAM BINDING: p50=11ms  p95=26ms  p99=40ms  (NO MEAN LATENCY)",
+        &latency,
         theme::INK_SECONDARY,
         theme::BG_PANEL,
         false,
@@ -177,7 +199,7 @@ pub fn render_tier2(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, kind: Dr
         40,
         bot_y + 8,
         14,
-        " Error >= 500",
+        " Error       ",
         theme::INK_SECONDARY,
         theme::BG_PANEL,
         false,
