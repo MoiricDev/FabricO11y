@@ -81,6 +81,19 @@ pub struct MemorySnapshot {
     pub zram: Option<ZramStats>,
 }
 
+/// How much work the host has done since boot. Two samples give a rate.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostWork {
+    /// CPUs online; zero when the counters could not be read.
+    pub cpus: u32,
+    pub cpu_busy_ticks: u64,
+    /// Busy and idle ticks, summed over every CPU.
+    pub cpu_total_ticks: u64,
+    /// Bytes moved by physical disks, so stacked devices are not counted twice.
+    pub disk_read_bytes: u64,
+    pub disk_write_bytes: u64,
+}
+
 /// Mounted filesystem utilization via `statvfs`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MountUsage {
@@ -223,6 +236,9 @@ pub struct HostSnapshot {
     pub hostname: String,
     pub psi: PsiMetrics,
     pub memory: MemorySnapshot,
+    /// Zero in snapshots written before this field existed.
+    #[serde(default)]
+    pub work: HostWork,
     pub mounts: Vec<MountUsage>,
     pub slices: Vec<SliceSummary>,
     pub cgroups: Vec<CgroupSample>,

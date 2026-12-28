@@ -71,9 +71,9 @@ pub use fleet_engram::{
 pub use model::{
     AgentSessionRecord, BlameEntry, BlameReport, BlameResource, CgroupSample, CliEnvelope,
     DoctorCheck, DoctorReport, FsChurnEntry, FsEventRecord, GpuDeviceStats, GraphEdgeRecord,
-    HostSnapshot, LogRecord, MemorySnapshot, MetricPoint, MountUsage, ProcessSample, PsiMetrics,
-    PsiResource, SCHEMA_VERSION, SPINDLE_PROVENANCE_COLUMN, SelfHealthSummary, SliceSummary,
-    SpindleProvenance, TraceSpanRecord, UnitRecord, ZramStats,
+    HostSnapshot, HostWork, LogRecord, MemorySnapshot, MetricPoint, MountUsage, ProcessSample,
+    PsiMetrics, PsiResource, SCHEMA_VERSION, SPINDLE_PROVENANCE_COLUMN, SelfHealthSummary,
+    SliceSummary, SpindleProvenance, TraceSpanRecord, UnitRecord, ZramStats,
 };
 pub use moiric_ratchet::{
     EscalationParetoReport, EscalationPostureKind, EscalationPostureRank, EscalationPostureSample,
