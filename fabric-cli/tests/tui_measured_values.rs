@@ -22,8 +22,15 @@ fn tui_shows_this_host_and_labels_the_demo() {
     let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/data/tmp".into());
     let dir = Path::new(&base).join(format!("fabric-tui-measured-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let demo_only = ["us-central1", "g15-01", "tr-9f4a21c8", "rel-4821"];
-    let views: [&[&str]; 9] = [
+    let demo_only = [
+        "us-central1",
+        "g15-01",
+        "tr-9f4a21c8",
+        "rel-4821",
+        "demo-box",
+    ];
+    let views: [&[&str]; 10] = [
+        &[],
         &["--tier", "0"],
         &["--tier", "1", "--perspective", "reliability"],
         &["--tier", "1", "--perspective", "ai-ml"],
@@ -41,6 +48,7 @@ fn tui_shows_this_host_and_labels_the_demo() {
         }
         assert!(!live.contains("DEMO DATA"), "{view:?}");
     }
+    assert!(tui(&dir, &["--demo"]).contains("DEMO DATA"));
     for tier in ["0", "1", "2"] {
         assert!(tui(&dir, &["--demo", "--tier", tier]).contains("DEMO DATA"));
     }

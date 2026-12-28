@@ -3,13 +3,45 @@
 
 use super::framebuffer::FrameBuffer;
 use super::live::TuiSource;
+use super::planet::render_planet;
 use super::render_t0::render_tier0;
 use super::render_t1::render_tier1;
 use super::render_t2::{DrilldownKind, render_tier2};
+use super::world::{Gardener, Mood, World};
 use fabric_app::Perspective;
+use fabric_core::ObservabilitySnapshot;
 use std::io::{self, Read, Write};
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+/// How long one keyboard read waits, in tenths of a second. Keys still arrive at once; this only
+/// sets how often an idle screen wakes up.
+const READ_WAIT_DECISECONDS: &str = "10";
+const REFRESH: Duration = Duration::from_secs(2);
+/// Refresh while the terminal says another window has the focus.
+const REFRESH_UNFOCUSED: Duration = Duration::from_secs(10);
+
+/// The view on screen. Going back leads home.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Home,
+    Tier(u8),
+}
+
+impl View {
+    const fn back(self) -> Self {
+        match self {
+            Self::Home | Self::Tier(0) => Self::Home,
+            Self::Tier(tier) => Self::Tier(tier - 1),
+        }
+    }
+}
+
+/// The data behind the view on screen, so the home view never loads the panels.
+enum Loaded {
+    World(World, Mood),
+    Panels(Box<ObservabilitySnapshot>),
+}
 
 struct RawTtyGuard {
     saved_stty: Option<String>,
@@ -25,10 +57,10 @@ impl RawTtyGuard {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty());
         let _ = Command::new("stty")
-            .args(["raw", "-echo", "min", "0", "time", "1"])
+            .args(["raw", "-echo", "min", "0", "time", READ_WAIT_DECISECONDS])
             .status();
         let mut out = io::stdout();
-        let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+        let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[?1004h");
         let _ = out.flush();
         Self { saved_stty: saved }
     }
@@ -37,7 +69,7 @@ impl RawTtyGuard {
 impl Drop for RawTtyGuard {
     fn drop(&mut self) {
         let mut out = io::stdout();
-        let _ = write!(out, "\x1b[0m\x1b[?25h\x1b[?1049l");
+        let _ = write!(out, "\x1b[0m\x1b[?1004l\x1b[?25h\x1b[?1049l");
         let _ = out.flush();
         if let Some(ref mode) = self.saved_stty {
             let _ = Command::new("stty").arg(mode).status();
@@ -48,20 +80,12 @@ impl Drop for RawTtyGuard {
 }
 
 fn query_tty_size(fallback_cols: usize, fallback_rows: usize) -> (usize, usize) {
-    if let Ok(out) = Command::new("stty").arg("size").output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut parts = text.split_whitespace();
-        if let (Some(r), Some(c)) = (parts.next(), parts.next())
-            && let (Ok(rows), Ok(cols)) = (r.parse::<usize>(), c.parse::<usize>())
-            && cols >= 80
-            && rows >= 24
-        {
-            return (cols.clamp(80, 240), rows.clamp(30, 120));
-        }
-    }
-    (fallback_cols.clamp(80, 240), fallback_rows.clamp(30, 120))
+    let (cols, rows) = rustix::termios::tcgetwinsize(io::stdout())
+        .map(|size| (usize::from(size.ws_col), usize::from(size.ws_row)))
+        .ok()
+        .filter(|&(cols, rows)| cols > 0 && rows > 0)
+        .unwrap_or((fallback_cols, fallback_rows));
+    (cols.min(240), rows.min(120))
 }
 
 fn perspective_for_row(row: usize) -> Perspective {
@@ -83,44 +107,70 @@ fn drilldown_for_perspective(p: Perspective) -> DrilldownKind {
     }
 }
 
-/// Runs the live interactive raw-mode 3-tier TUI until `q` or `Ctrl-C`.
+/// Runs the live interactive raw-mode TUI until `q` or `Ctrl-C`.
 pub fn run_interactive(
-    initial_tier: u8,
+    initial_tier: Option<u8>,
     initial_perspective: Perspective,
     initial_drilldown: DrilldownKind,
     initial_row: usize,
     fallback_cols: usize,
     fallback_rows: usize,
-    source: &TuiSource,
+    source: &mut TuiSource,
 ) -> i32 {
     let _guard = RawTtyGuard::enter();
-    let mut tier = initial_tier.min(2);
+    let mut view = initial_tier.map_or(View::Home, |tier| View::Tier(tier.min(2)));
     let mut perspective = initial_perspective;
     let mut drilldown = initial_drilldown;
     let mut selected_row = initial_row.min(4);
-    let mut dirty = true;
+    let mut focused = true;
+    let mut gardener = Gardener::default();
+    let mut loaded: Option<Loaded> = None;
     let mut last_refresh = Instant::now();
-    let mut snap = source.load();
+    let mut shown: Option<FrameBuffer> = None;
+    let mut dirty = true;
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut key_buf = [0u8; 8];
 
     loop {
-        if last_refresh.elapsed() >= Duration::from_secs(2) {
-            snap = source.load();
+        let every = if focused { REFRESH } else { REFRESH_UNFOCUSED };
+        let fits = matches!(
+            (&loaded, view),
+            (Some(Loaded::World(..)), View::Home) | (Some(Loaded::Panels(_)), View::Tier(_))
+        );
+        if !fits || last_refresh.elapsed() >= every {
+            loaded = Some(if view == View::Home {
+                let world = source.load_world();
+                let mood = gardener.look(&world);
+                Loaded::World(world, mood)
+            } else {
+                Loaded::Panels(Box::new(source.load()))
+            });
             last_refresh = Instant::now();
             dirty = true;
         }
         if dirty {
             let (cols, rows) = query_tty_size(fallback_cols, fallback_rows);
-            let mut fb = FrameBuffer::new(cols, rows);
-            match tier {
-                0 => render_tier0(&mut fb, &snap, selected_row),
-                1 => render_tier1(&mut fb, &snap, perspective),
-                _ => render_tier2(&mut fb, &snap, drilldown),
+            // The views need 80x24; on a smaller terminal the rest is cut off.
+            let mut fb = FrameBuffer::new(cols.max(80), rows.max(24));
+            match (&loaded, view) {
+                (Some(Loaded::World(world, mood)), _) => render_planet(&mut fb, world, *mood),
+                (Some(Loaded::Panels(snap)), View::Tier(1)) => {
+                    render_tier1(&mut fb, snap, perspective);
+                }
+                (Some(Loaded::Panels(snap)), View::Tier(2)) => {
+                    render_tier2(&mut fb, snap, drilldown);
+                }
+                (Some(Loaded::Panels(snap)), _) => render_tier0(&mut fb, snap, selected_row),
+                (None, _) => {}
             }
-            let _ = write!(stdout, "\x1b[H{}", fb.to_ansi());
-            let _ = stdout.flush();
+            let fb = fb.crop(cols, rows);
+            let update = fb.to_ansi_update(shown.as_ref());
+            if !update.is_empty() {
+                let _ = stdout.write_all(update.as_bytes());
+                let _ = stdout.flush();
+            }
+            shown = Some(fb);
             dirty = false;
         }
 
@@ -131,15 +181,21 @@ pub fn run_interactive(
                 match bytes {
                     [b'q'] | [b'Q'] | [3] => return 0,
                     [b'0'] | [0x7f] | [0x08] | [b'b'] | [b'B'] => {
-                        tier = if bytes == b"0" {
-                            0
+                        view = if bytes == b"0" {
+                            View::Tier(0)
                         } else {
-                            tier.saturating_sub(1)
+                            view.back()
                         };
                         dirty = true;
                     }
+                    // The terminal reports focus because `enter` asked it to.
+                    [0x1b, b'[', b'I'] => {
+                        focused = true;
+                        dirty = true;
+                    }
+                    [0x1b, b'[', b'O'] => focused = false,
                     [0x1b] => {
-                        tier = tier.saturating_sub(1);
+                        view = view.back();
                         dirty = true;
                     }
                     [0x1b, b'[', b'B'] | [b'j'] | [b'J'] => {
@@ -155,69 +211,72 @@ pub fn run_interactive(
                         dirty = true;
                     }
                     [b'\r'] | [b'\n'] => {
-                        if tier == 0 {
-                            perspective = perspective_for_row(selected_row);
-                            tier = 1;
-                        } else if tier == 1 {
-                            drilldown = drilldown_for_perspective(perspective);
-                            tier = 2;
+                        match view {
+                            View::Home => view = View::Tier(0),
+                            View::Tier(0) => {
+                                perspective = perspective_for_row(selected_row);
+                                view = View::Tier(1);
+                            }
+                            View::Tier(1) => {
+                                drilldown = drilldown_for_perspective(perspective);
+                                view = View::Tier(2);
+                            }
+                            View::Tier(_) => {}
                         }
                         dirty = true;
                     }
                     [b'1'] => {
                         selected_row = 0;
                         perspective = Perspective::Reliability;
-                        tier = 1;
+                        view = View::Tier(1);
                         dirty = true;
                     }
                     [b'2'] => {
                         selected_row = 1;
                         perspective = Perspective::AiMl;
-                        tier = 1;
+                        view = View::Tier(1);
                         dirty = true;
                     }
                     [b'3'] => {
                         selected_row = 2;
                         perspective = Perspective::Platform;
-                        tier = 1;
+                        view = View::Tier(1);
                         dirty = true;
                     }
                     [b'4'] => {
                         selected_row = 3;
                         perspective = Perspective::Infra;
-                        tier = 1;
+                        view = View::Tier(1);
                         dirty = true;
                     }
                     [b'5'] => {
                         selected_row = 4;
                         perspective = Perspective::Observability;
-                        tier = 1;
+                        view = View::Tier(1);
                         dirty = true;
                     }
                     [b't'] | [b'T'] => {
                         drilldown = DrilldownKind::Trace;
-                        tier = 2;
+                        view = View::Tier(2);
                         dirty = true;
                     }
                     [b'a'] | [b'A'] => {
                         drilldown = DrilldownKind::AiTrajectory;
-                        tier = 2;
+                        view = View::Tier(2);
                         dirty = true;
                     }
                     [b'h'] | [b'H'] => {
                         drilldown = DrilldownKind::HostGpu;
-                        tier = 2;
+                        view = View::Tier(2);
                         dirty = true;
                     }
                     [b'd'] | [b'D'] => {
                         drilldown = DrilldownKind::ReleaseDiff;
-                        tier = 2;
+                        view = View::Tier(2);
                         dirty = true;
                     }
                     [b'r'] | [b'R'] => {
-                        snap = source.load();
-                        last_refresh = Instant::now();
-                        dirty = true;
+                        loaded = None;
                     }
                     _ => {}
                 }

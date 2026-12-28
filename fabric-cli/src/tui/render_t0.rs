@@ -66,7 +66,7 @@ fn draw_global_vital_ribbon(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot) 
         0,
         cols,
         &header_left,
-        theme::ACCENT_CYAN,
+        theme::INK_PRIMARY,
         theme::BG_HEADER,
         true,
     );
@@ -210,7 +210,7 @@ pub fn render_tier0(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, selected
                 panel.title.clone()
             };
             let title_fg = if c_idx == 0 {
-                theme::ACCENT_CYAN
+                theme::INK_PRIMARY
             } else {
                 theme::INK_SECONDARY
             };
@@ -319,6 +319,7 @@ pub fn render_tier0(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, selected
                         inner_w,
                         chart_h,
                         &panel.series,
+                        panel.scale_max,
                         &markers,
                         sp_fg,
                         theme::BG_PANEL,

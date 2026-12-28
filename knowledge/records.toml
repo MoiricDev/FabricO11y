@@ -777,3 +777,14 @@ date = 2026-12-27
 added_by = "agent"
 human_ratified = false
 related = ["D-0413", "D-0414"]
+
+[[records]]
+id = "D-0416"
+source_path = "knowledge/decisions/D-0416-planet-home-view.md"
+title = "Planet Home View and Idle Cost"
+type = "decision"
+status = "proposed"
+date = 2026-12-28
+added_by = "agent"
+human_ratified = false
+related = ["D-0415"]

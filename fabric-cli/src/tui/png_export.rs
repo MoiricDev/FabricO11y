@@ -82,7 +82,7 @@ fn rasterize_cell(
                 }
             }
         }
-        '┌' => {
+        '┌' | '╭' => {
             for dx in 3..CELL_W {
                 plot(dx, 8);
             }
@@ -98,7 +98,7 @@ fn rasterize_cell(
                 plot(dx, 8);
             }
         }
-        '┐' => {
+        '┐' | '╮' => {
             for dx in 0..=3 {
                 plot(dx, 8);
             }
@@ -106,7 +106,7 @@ fn rasterize_cell(
                 plot(3, dy);
             }
         }
-        '└' => {
+        '└' | '╰' => {
             for dx in 3..CELL_W {
                 plot(dx, 8);
             }
@@ -114,7 +114,7 @@ fn rasterize_cell(
                 plot(3, dy);
             }
         }
-        '┘' => {
+        '┘' | '╯' => {
             for dx in 0..=3 {
                 plot(dx, 8);
             }
@@ -125,6 +125,14 @@ fn rasterize_cell(
         '▌' => {
             for dy in 0..CELL_H {
                 for dx in 0..4 {
+                    plot(dx, dy);
+                }
+            }
+        }
+        '▁'..='▇' => {
+            let filled = (ch as usize - '▁' as usize + 1) * 2;
+            for dy in CELL_H - filled..CELL_H {
+                for dx in 0..CELL_W - 1 {
                     plot(dx, dy);
                 }
             }

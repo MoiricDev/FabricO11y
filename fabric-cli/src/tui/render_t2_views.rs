@@ -51,7 +51,7 @@ pub fn render_trace_waterfall(
         start_y,
         w,
         "SPAN   SERVICE        OPERATION                   STATUS   DUR(ms)  TIMELINE WATERFALL (ms)",
-        theme::ACCENT_CYAN,
+        theme::INK_PRIMARY,
         theme::BG_PANEL,
         true,
     );
@@ -118,7 +118,7 @@ pub fn render_trace_waterfall(
         let bar_color = if sp.is_error {
             theme::ACCENT_PAGE
         } else if sp.depth == 0 {
-            theme::ACCENT_CYAN
+            theme::INK_PRIMARY
         } else {
             theme::ACCENT_OK
         };
@@ -149,7 +149,7 @@ pub fn render_ai_trajectory(
         start_y,
         w,
         "SESSION_ID   MODEL_ID     PROMPT_VER  TTFT(ms)  TPOT(ms)  TOOL_SCHEMA  EVAL_SCORE  NOTE",
-        theme::ACCENT_AI,
+        theme::INK_PRIMARY,
         theme::BG_PANEL,
         true,
     );
@@ -199,7 +199,7 @@ pub fn render_host_gpu(
         start_y,
         w,
         "NODE_ID    CPU_PSI  MEM_PSI  GPU_UTIL  VRAM_FREE  TEMP   LIVE KERNEL / JOURNAL STREAM",
-        theme::ACCENT_CYAN,
+        theme::INK_PRIMARY,
         theme::BG_PANEL,
         true,
     );

@@ -44,6 +44,23 @@ impl FrameBuffer {
         }
     }
 
+    /// Keeps the top left `cols x rows` cells.
+    #[must_use]
+    pub fn crop(self, cols: usize, rows: usize) -> Self {
+        let (cols, rows) = (cols.min(self.cols), rows.min(self.rows));
+        if (cols, rows) == (self.cols, self.rows) {
+            return self;
+        }
+        let cells = self
+            .cells
+            .chunks(self.cols)
+            .take(rows)
+            .flat_map(|row| &row[..cols])
+            .copied()
+            .collect();
+        Self { cols, rows, cells }
+    }
+
     pub fn set(&mut self, x: usize, y: usize, ch: char, fg: Rgb, bg: Rgb, bold: bool) {
         if x < self.cols && y < self.rows {
             self.cells[y * self.cols + x] = Cell { ch, fg, bg, bold };
@@ -94,10 +111,10 @@ impl FrameBuffer {
             return;
         }
         self.fill_rect(x, y, w, h, bg);
-        self.set(x, y, '┌', border, bg, false);
-        self.set(x + w - 1, y, '┐', border, bg, false);
-        self.set(x, y + h - 1, '└', border, bg, false);
-        self.set(x + w - 1, y + h - 1, '┘', border, bg, false);
+        self.set(x, y, '╭', border, bg, false);
+        self.set(x + w - 1, y, '╮', border, bg, false);
+        self.set(x, y + h - 1, '╰', border, bg, false);
+        self.set(x + w - 1, y + h - 1, '╯', border, bg, false);
         for col in (x + 1)..(x + w - 1) {
             self.set(col, y, '─', border, bg, false);
             self.set(col, y + h - 1, '─', border, bg, false);
@@ -115,7 +132,8 @@ impl FrameBuffer {
 
     /// Renders a filled vertical block-bar sparkline (`▁`..`█`) with synchronized
     /// vertical Change Annotation markers (`│` in amber/gold) drawn on top so markers
-    /// are never overwritten by the bars.
+    /// are never overwritten by the bars. Bars start at zero and fill at `scale_max`, or at the
+    /// highest value when the signal has no natural limit.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_braille_sparkline(
         &mut self,
@@ -124,20 +142,17 @@ impl FrameBuffer {
         w: usize,
         h: usize,
         series: &[u64],
+        scale_max: Option<u64>,
         marker_cols: &[usize],
         fg: Rgb,
         bg: Rgb,
     ) {
         const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
         let measured = || series.iter().copied().filter(|v| *v != SERIES_GAP);
-        let Some(min_v) = measured().min() else {
-            return;
-        };
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || measured().next().is_none() {
             return;
         }
-        let max_v = measured().max().unwrap_or(1).max(1);
-        let span = max_v.saturating_sub(min_v).max(1);
+        let top = scale_max.or_else(|| measured().max()).unwrap_or(1).max(1);
         let total_steps = h * 8;
 
         // Smooth filled-area bar sparkline: 8 sub-steps per cell row, baseline at the bottom.
@@ -149,7 +164,7 @@ impl FrameBuffer {
             } else {
                 // Widened because byte-valued series would overflow `u64` here.
                 let steps = total_steps.saturating_sub(1) as u128;
-                let norm = u128::from(v.saturating_sub(min_v)) * steps / u128::from(span);
+                let norm = u128::from(v) * steps / u128::from(top);
                 (norm as usize + 1).min(total_steps)
             };
             for row in 0..h {
@@ -206,30 +221,96 @@ impl FrameBuffer {
     #[must_use]
     pub fn to_ansi(&self) -> String {
         let mut out = String::with_capacity(self.cols * self.rows * 8);
-        for row in 0..self.rows {
-            let mut last_fg: Option<Rgb> = None;
-            let mut last_bg: Option<Rgb> = None;
-            let mut last_bold = false;
-            for col in 0..self.cols {
-                let cell = self.cells[row * self.cols + col];
-                if last_fg != Some(cell.fg) || last_bg != Some(cell.bg) || last_bold != cell.bold {
-                    let bold_s = if cell.bold { "1;" } else { "22;" };
-                    let _ = write!(
-                        out,
-                        "\x1b[{bold_s}38;2;{};{};{};48;2;{};{};{}m",
-                        cell.fg.0, cell.fg.1, cell.fg.2, cell.bg.0, cell.bg.1, cell.bg.2
-                    );
-                    last_fg = Some(cell.fg);
-                    last_bg = Some(cell.bg);
-                    last_bold = cell.bold;
-                }
-                out.push(cell.ch);
-            }
-            out.push_str("\x1b[0m");
-            if row + 1 < self.rows {
+        for (row, cells) in self.cells.chunks(self.cols.max(1)).enumerate() {
+            if row > 0 {
                 out.push('\n');
+            }
+            push_cells(&mut out, cells);
+        }
+        out
+    }
+
+    /// Terminal output that turns `shown` into this frame, touching only cells that differ.
+    /// Redraws everything when nothing comparable is on screen.
+    #[must_use]
+    pub fn to_ansi_update(&self, shown: Option<&Self>) -> String {
+        let Some(shown) = shown.filter(|s| (s.cols, s.rows) == (self.cols, self.rows)) else {
+            // Raw mode does not turn a line feed into a carriage return.
+            return format!("\x1b[2J\x1b[H{}", self.to_ansi().replace('\n', "\r\n"));
+        };
+        let mut out = String::new();
+        let cols = self.cols.max(1);
+        for (row, (new, old)) in self
+            .cells
+            .chunks(cols)
+            .zip(shown.cells.chunks(cols))
+            .enumerate()
+        {
+            let mut col = 0;
+            while col < new.len() {
+                if new[col] == old[col] {
+                    col += 1;
+                    continue;
+                }
+                let run = (col..new.len()).take_while(|&i| new[i] != old[i]).count();
+                let _ = write!(out, "\x1b[{};{}H", row + 1, col + 1);
+                push_cells(&mut out, &new[col..col + run]);
+                col += run;
             }
         }
         out
+    }
+}
+
+fn push_cells(out: &mut String, cells: &[Cell]) {
+    let mut last: Option<(Rgb, Rgb, bool)> = None;
+    for cell in cells {
+        let style = (cell.fg, cell.bg, cell.bold);
+        if last != Some(style) {
+            let bold = if cell.bold { "1;" } else { "22;" };
+            let _ = write!(
+                out,
+                "\x1b[{bold}38;2;{};{};{};48;2;{};{};{}m",
+                cell.fg.0, cell.fg.1, cell.fg.2, cell.bg.0, cell.bg.1, cell.bg.2
+            );
+            last = Some(style);
+        }
+        out.push(cell.ch);
+    }
+    out.push_str("\x1b[0m");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_update_touches_only_changed_cells() {
+        let old = FrameBuffer::new(10, 2);
+        assert_eq!(old.to_ansi_update(Some(&old)), "", "an idle screen is free");
+        let mut new = old.clone();
+        new.put_str(3, 1, 2, "hi", theme::ACCENT, theme::BG_CANVAS, false);
+        let update = new.to_ansi_update(Some(&old));
+        assert!(update.starts_with("\x1b[2;4H") && update.ends_with("hi\x1b[0m"));
+        assert_eq!(update.matches('H').count(), 1);
+        let resized = new.clone().crop(8, 5);
+        assert_eq!(
+            (resized.cols, resized.rows, resized.cells.len()),
+            (8, 2, 16)
+        );
+        assert_eq!(resized.cells[8 + 3].ch, 'h');
+        assert!(new.to_ansi_update(Some(&resized)).starts_with("\x1b[2J"));
+    }
+
+    #[test]
+    fn charts_start_at_zero_and_fill_at_their_limit() {
+        let bar = |value, limit| {
+            let mut fb = FrameBuffer::new(1, 1);
+            fb.draw_braille_sparkline(0, 0, 1, 1, &[value], limit, &[], theme::ACCENT, theme::FILL);
+            fb.cells[0].ch
+        };
+        assert_eq!((bar(0, Some(100)), bar(100, Some(100))), ('▁', '█'));
+        assert_eq!(bar(50, Some(100)), '▄');
+        assert_eq!(bar(50, None), '█', "without a limit the peak fills it");
     }
 }

@@ -45,6 +45,9 @@ pub struct PanelTelemetry {
     pub subtitle: String,
     pub severity: AlertSeverity,
     pub series: Vec<u64>,
+    /// The value that fills the chart, for a signal with a natural limit. Charts start at zero.
+    #[serde(default)]
+    pub scale_max: Option<u64>,
     pub heatmap_rows: Vec<Vec<u8>>,
     /// One label per heatmap row.
     #[serde(default)]

@@ -4,14 +4,15 @@
 //! Every value comes from the collector daemon, an on-demand host sample, or stored Parquet. A
 //! signal nothing collects is marked `no_data` with the reason; it never gets a placeholder value.
 
+use super::world::{self, Meter, World};
 use crate::{fetch_drift, fetch_snapshot};
 use fabric_app::demo_observability_snapshot;
 use fabric_collect::{DaemonRequest, DaemonResponse, query_running_daemon};
 use fabric_core::{
-    AlertSeverity, ChangeAnnotation, DriftReport, HostGpuRow, HostSnapshot,
-    LatencyHistogramQuantiles, MetricPoint, ObservabilitySnapshot, PanelTelemetry, Perspective,
-    SERIES_GAP, SnapshotSource, StorageLayout, TraceSpanRow, format_rfc3339_ns,
-    sanitize_terminal_text,
+    AgentSessionRecord, AlertSeverity, ChangeAnnotation, DriftReport, GpuDeviceStats, HostGpuRow,
+    HostSnapshot, LatencyHistogramQuantiles, MetricPoint, MountUsage, ObservabilitySnapshot,
+    PanelTelemetry, Perspective, ProcessSample, SERIES_GAP, SnapshotSource, StorageLayout,
+    TraceSpanRow, format_rfc3339_ns, sanitize_terminal_text,
 };
 use fabric_query::unified::{QueryDomain, UnifiedQuerySpec, execute_unified_query_sync};
 use fabric_store::{ObservabilityBusStore, now_unix_ms};
@@ -45,23 +46,126 @@ const HISTORY_METRICS: [&str; 6] = [
 /// What the TUI renders: fixed demo values, or this host.
 pub enum TuiSource {
     Demo,
+    Host(Box<HostSource>),
+}
+
+/// Reads this host, keeping the metric window so each refresh asks the daemon only for news.
+pub struct HostSource {
     /// Resolved storage layout and temporary directory, or why they could not be resolved.
-    Host(Result<(StorageLayout, PathBuf), String>),
+    storage: Result<(StorageLayout, PathBuf), String>,
+    history: Vec<MetricPoint>,
 }
 
 impl TuiSource {
+    #[must_use]
+    pub fn host(storage: Result<(StorageLayout, PathBuf), String>) -> Self {
+        Self::Host(Box::new(HostSource {
+            storage,
+            history: Vec::new(),
+        }))
+    }
+
     /// Loads a fresh snapshot. Read failures become labelled `no_data` panels, never an error.
-    pub fn load(&self) -> ObservabilitySnapshot {
+    pub fn load(&mut self) -> ObservabilitySnapshot {
         match self {
             Self::Demo => demo_observability_snapshot(),
-            Self::Host(Ok((layout, tmp_dir))) => build_snapshot(&read_inputs(layout, tmp_dir)),
-            Self::Host(Err(reason)) => build_snapshot(&Inputs {
-                now_ms: now_unix_ms(),
-                error: Some(reason.clone()),
-                ..Inputs::default()
-            }),
+            Self::Host(host) => {
+                let mut inputs = host.read();
+                if let Ok((layout, tmp_dir)) = &host.storage {
+                    read_details(&mut inputs, layout, tmp_dir);
+                }
+                build_snapshot(&inputs)
+            }
         }
     }
+
+    /// Loads only what the home view shows, which skips every stored-data query.
+    pub fn load_world(&mut self) -> World {
+        match self {
+            Self::Demo => demo_world(),
+            Self::Host(host) => build_world(&host.read()),
+        }
+    }
+}
+
+impl HostSource {
+    /// Reads the host state and recent metrics.
+    fn read(&mut self) -> Inputs {
+        let now_ms = now_unix_ms();
+        let (layout, tmp_dir) = match &self.storage {
+            Ok(storage) => storage,
+            Err(reason) => {
+                return Inputs {
+                    now_ms,
+                    error: Some(reason.clone()),
+                    ..Inputs::default()
+                };
+            }
+        };
+        let window_start = now_ms - WINDOW_MS;
+        // The newest instant is read again, in case it was still being written last time.
+        let since_ms = self
+            .history
+            .iter()
+            .map(|p| p.timestamp_ms)
+            .max()
+            .map_or(window_start, |newest| newest.max(window_start));
+        let news = match query_running_daemon(layout, &DaemonRequest::HotMetrics { since_ms }) {
+            Some(DaemonResponse::HotMetrics { points }) => Some(points),
+            _ => None,
+        };
+        let daemon = news.is_some();
+        let news = match news {
+            Some(points) => {
+                self.history
+                    .retain(|p| (window_start..since_ms).contains(&p.timestamp_ms));
+                points
+            }
+            // Without a daemon nothing new is recorded, so what it stored is read once.
+            None if self.history.is_empty() => stored_metrics(layout, window_start),
+            None => Vec::new(),
+        };
+        self.history.extend(
+            news.into_iter()
+                .filter(|p| HISTORY_METRICS.contains(&p.name.as_str())),
+        );
+        let (host, error) = match fetch_snapshot(layout, tmp_dir) {
+            Ok(host) => (Some(host), None),
+            Err(err) => (None, Some(err)),
+        };
+        Inputs {
+            now_ms,
+            daemon,
+            host,
+            error,
+            metrics: self.history.clone(),
+            ..Inputs::default()
+        }
+    }
+}
+
+fn stored_metrics(layout: &StorageLayout, since_ms: i64) -> Vec<MetricPoint> {
+    HISTORY_METRICS
+        .iter()
+        .flat_map(|name| {
+            let clause = format!("name={name}");
+            query(
+                layout,
+                QueryDomain::Metrics,
+                since_ms,
+                &[clause],
+                MAX_HISTORY_ROWS,
+            )
+        })
+        .map(|row| MetricPoint {
+            timestamp_ms: int(&row, "timestamp_ms"),
+            name: text(&row, "name"),
+            value: row["value"].as_f64().unwrap_or_default(),
+            slice: text(&row, "slice"),
+            unit: text(&row, "unit"),
+            ..MetricPoint::default()
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -88,43 +192,10 @@ struct Span {
     status: String,
 }
 
-fn read_inputs(layout: &StorageLayout, tmp_dir: &std::path::Path) -> Inputs {
-    let now_ms = now_unix_ms();
-    let since_ms = now_ms - WINDOW_MS;
-    let hot = match query_running_daemon(layout, &DaemonRequest::HotMetrics { since_ms }) {
-        Some(DaemonResponse::HotMetrics { points }) => Some(points),
-        _ => None,
-    };
-    let daemon = hot.is_some();
-    let (host, error) = match fetch_snapshot(layout, tmp_dir) {
-        Ok(host) => (Some(host), None),
-        Err(err) => (None, Some(err)),
-    };
-    // The daemon already holds the whole window in memory; otherwise read what it last stored.
-    let metrics = hot.unwrap_or_else(|| {
-        HISTORY_METRICS
-            .iter()
-            .flat_map(|name| {
-                let clause = format!("name={name}");
-                query(
-                    layout,
-                    QueryDomain::Metrics,
-                    since_ms,
-                    &[clause],
-                    MAX_HISTORY_ROWS,
-                )
-            })
-            .map(|row| MetricPoint {
-                timestamp_ms: int(&row, "timestamp_ms"),
-                name: text(&row, "name"),
-                value: row["value"].as_f64().unwrap_or_default(),
-                slice: text(&row, "slice"),
-                unit: text(&row, "unit"),
-                ..MetricPoint::default()
-            })
-            .collect()
-    });
-    let spans = query(layout, QueryDomain::Traces, since_ms, &[], MAX_TRACE_SPANS)
+/// Adds what only the panel views show: traces, logs, change events, and drift.
+fn read_details(inputs: &mut Inputs, layout: &StorageLayout, tmp_dir: &std::path::Path) {
+    let since_ms = inputs.now_ms - WINDOW_MS;
+    inputs.spans = query(layout, QueryDomain::Traces, since_ms, &[], MAX_TRACE_SPANS)
         .iter()
         .map(|row| Span {
             timestamp_ms: int(row, "timestamp_ms"),
@@ -138,26 +209,15 @@ fn read_inputs(layout: &StorageLayout, tmp_dir: &std::path::Path) -> Inputs {
             status: text(row, "status"),
         })
         .collect();
-    let latest_log = query(layout, QueryDomain::Logs, since_ms, &[], 1)
+    inputs.latest_log = query(layout, QueryDomain::Logs, since_ms, &[], 1)
         .first()
         .map(|row| text(row, "message"));
-    let annotations = ObservabilityBusStore::new(layout.data_dir())
+    inputs.annotations = ObservabilityBusStore::new(layout.data_dir())
         .load_bus()
         .map(|bus| bus.all().to_vec())
         .unwrap_or_default();
-    Inputs {
-        now_ms,
-        daemon,
-        drift: host
-            .is_some()
-            .then(|| fetch_drift(layout, tmp_dir, None).ok())
-            .flatten(),
-        host,
-        error,
-        metrics,
-        spans,
-        latest_log,
-        annotations,
+    if inputs.host.is_some() {
+        inputs.drift = fetch_drift(layout, tmp_dir, None).ok();
     }
 }
 
@@ -193,6 +253,154 @@ fn int(row: &Value, key: &str) -> i64 {
     row[key].as_i64().unwrap_or_default()
 }
 
+fn build_world(inputs: &Inputs) -> World {
+    let host = inputs.host.as_ref();
+    let clock = format_rfc3339_ns(inputs.now_ms.saturating_mul(1_000_000))
+        .and_then(|t| t.get(11..16).map(|hm| format!("{hm} UTC")))
+        .unwrap_or_default();
+    let cycle = inputs
+        .metrics
+        .iter()
+        .filter(|p| p.name == COLLECT_DURATION)
+        .max_by_key(|p| p.timestamp_ms);
+    let footprint = match (host, inputs.daemon) {
+        (Some(h), true) => format!(
+            "Fabric uses {}{}",
+            world::bytes(h.self_health.rss_bytes),
+            cycle.map_or_else(String::new, |p| format!(
+                " and {:.0} ms a look",
+                p.value.max(1.0)
+            )),
+        ),
+        _ => "collector off".into(),
+    };
+    World {
+        source: source(inputs),
+        hostname: host.map_or_else(String::new, |h| sanitize_terminal_text(&h.hostname)),
+        clock,
+        servers: host.map_or_else(Vec::new, |h| {
+            world::servers(h, inputs.daemon, inputs.now_ms)
+        }),
+        meters: host.map_or_else(Vec::new, |h| meters(inputs, h)),
+        footprint,
+        error: inputs.error.as_deref().map(sanitize_terminal_text),
+    }
+}
+
+/// History for the home view. Each meter has a fixed full scale, so a small change looks small.
+fn meters(inputs: &Inputs, h: &HostSnapshot) -> Vec<Meter> {
+    let mut out = Vec::new();
+    // Several cards share one metric name, so only a single card has an unambiguous history.
+    if let [g] = h.gpus.as_slice()
+        && let Some(busy) = g.busy_pct
+    {
+        out.push(Meter {
+            label: "gpu",
+            now: format!("{busy:.0}%"),
+            series: series(inputs, GPU_BUSY, 1.0, |_| true),
+            full: 100,
+        });
+    }
+    let total = h.memory.mem_total_bytes;
+    if total > 0 {
+        let used = |available: u64| total.saturating_sub(available);
+        out.push(Meter {
+            label: "memory",
+            now: format!("{:.0}%", percent(used(h.memory.mem_available_bytes), total)),
+            series: series(inputs, MEM_AVAILABLE, 1.0, |_| true)
+                .into_iter()
+                .map(|v| if v == SERIES_GAP { v } else { used(v) })
+                .collect(),
+            full: total,
+        });
+    }
+    out.push(Meter {
+        label: "mem wait",
+        now: format!("{:.0}%", h.psi.memory_some.avg10),
+        series: series(inputs, MEM_PRESSURE, 100.0, |_| true),
+        full: 10_000,
+    });
+    out
+}
+
+/// A made-up machine for `--demo`, going through the same code as a real one.
+fn demo_world() -> World {
+    const GIB: u64 = 1 << 30;
+    let now_ms = 1_797_528_000_000;
+    let mount = |mount_point: &str, total: u64, used: u64| MountUsage {
+        mount_point: mount_point.into(),
+        total_bytes: total * GIB,
+        used_bytes: used * GIB,
+        available_bytes: (total - used) * GIB,
+        used_pct: percent(used, total),
+        ..MountUsage::default()
+    };
+    let mut host = HostSnapshot {
+        timestamp_unix_ms: now_ms - 1_000,
+        hostname: "demo-box".into(),
+        gpus: vec![GpuDeviceStats {
+            card: "card0".into(),
+            vram_used_bytes: Some(21 * GIB),
+            vram_total_bytes: Some(24 * GIB),
+            busy_pct: Some(88.0),
+            temperature_c: Some(71.0),
+            ..GpuDeviceStats::default()
+        }],
+        processes: vec![ProcessSample {
+            comm: "llama-server".into(),
+            cmdline: "llama-server".into(),
+            rss_bytes: 6 * GIB,
+            ..ProcessSample::default()
+        }],
+        agents: vec![AgentSessionRecord {
+            agent_name: "codex".into(),
+            rss_bytes: GIB,
+            ..AgentSessionRecord::default()
+        }],
+        mounts: vec![mount("/", 500, 210), mount("/models", 2_000, 1_960)],
+        ..HostSnapshot::default()
+    };
+    host.memory.mem_total_bytes = 64 * GIB;
+    host.memory.mem_available_bytes = 38 * GIB;
+    host.psi.cpu_some.avg10 = 12.0;
+    host.self_health.rss_bytes = 11 << 20;
+    let metrics = (0..SERIES_BUCKETS as i64)
+        .flat_map(|i| {
+            let wave = ((i as f64) / 6.0).sin();
+            [
+                (GPU_BUSY, 70.0 + wave * 25.0),
+                (MEM_AVAILABLE, (38.0 - wave * 3.0) * GIB as f64),
+                (MEM_PRESSURE, 0.0),
+                (COLLECT_DURATION, 6.0),
+            ]
+            .map(|(name, value)| MetricPoint {
+                timestamp_ms: now_ms - i * 15_000,
+                name: name.into(),
+                value,
+                ..MetricPoint::default()
+            })
+        })
+        .collect();
+    World {
+        source: SnapshotSource::Demo,
+        ..build_world(&Inputs {
+            now_ms,
+            daemon: true,
+            host: Some(host),
+            metrics,
+            ..Inputs::default()
+        })
+    }
+}
+
+fn source(inputs: &Inputs) -> SnapshotSource {
+    match (&inputs.host, inputs.daemon) {
+        (None, _) => SnapshotSource::Unavailable,
+        (Some(_), true) => SnapshotSource::Daemon,
+        (Some(_), false) => SnapshotSource::Sampled,
+    }
+}
+
 fn build_snapshot(inputs: &Inputs) -> ObservabilitySnapshot {
     let window_to_s = inputs.now_ms.div_euclid(1_000);
     let window_from_s = window_to_s - WINDOW_MS / 1_000;
@@ -213,11 +421,7 @@ fn build_snapshot(inputs: &Inputs) -> ObservabilitySnapshot {
     panels.extend(collector_panels(inputs));
 
     ObservabilitySnapshot {
-        source: match (&inputs.host, inputs.daemon) {
-            (None, _) => SnapshotSource::Unavailable,
-            (Some(_), true) => SnapshotSource::Daemon,
-            (Some(_), false) => SnapshotSource::Sampled,
-        },
+        source: source(inputs),
         window_from_s,
         window_to_s,
         now_utc: format_rfc3339_ns(window_to_s.saturating_mul(1_000_000_000))
@@ -258,6 +462,7 @@ fn panel(row: u8, column: u8, title: &str) -> PanelTelemetry {
         subtitle: String::new(),
         severity: AlertSeverity::Ok,
         series: Vec::new(),
+        scale_max: None,
         heatmap_rows: Vec::new(),
         heatmap_labels: Vec::new(),
         histogram: None,
@@ -270,6 +475,7 @@ trait PanelExt {
     fn missing(self, reason: &str) -> Self;
     fn value(self, headline: String, subtitle: String, severity: AlertSeverity) -> Self;
     fn series(self, series: Vec<u64>) -> Self;
+    fn full_at(self, value: u64) -> Self;
     fn kpi(self, label: &str) -> Self;
 }
 
@@ -290,6 +496,11 @@ impl PanelExt for PanelTelemetry {
 
     fn series(mut self, series: Vec<u64>) -> Self {
         self.series = series;
+        self
+    }
+
+    fn full_at(mut self, value: u64) -> Self {
+        self.scale_max = Some(value);
         self
     }
 
@@ -384,6 +595,7 @@ fn reliability_panels(inputs: &Inputs, traces: &[TraceSpanRow]) -> [PanelTelemet
                     above(worst, 10.0, 40.0),
                 )
                 .series(series(inputs, MEM_PRESSURE, 100.0, |_| true))
+                .full_at(10_000)
                 .kpi("PSI");
             let failed = h
                 .units
@@ -517,8 +729,9 @@ fn platform_panels(inputs: &Inputs, changes: usize) -> [PanelTelemetry; 3] {
             drift
                 .value(
                     format!(
-                        "{} critical {} warn",
-                        report.critical_count, report.warn_count
+                        "{} findings ({} critical)",
+                        report.critical_count + report.warn_count,
+                        report.critical_count
                     ),
                     report
                         .findings
@@ -586,6 +799,7 @@ fn infra_panels(inputs: &Inputs) -> [PanelTelemetry; 3] {
                 above(100.0 - available, 90.0, 95.0),
             )
             .series(series(inputs, MEM_AVAILABLE, 1.0, |_| true))
+            .full_at(h.memory.mem_total_bytes)
             .kpi("MEM")
     };
     let disk = match h
@@ -601,6 +815,7 @@ fn infra_panels(inputs: &Inputs) -> [PanelTelemetry; 3] {
                 above(m.used_pct, 90.0, 97.0),
             )
             .series(series(inputs, MOUNT_USED, 1.0, |p| p.unit == m.mount_point))
+            .full_at(m.total_bytes)
             .kpi("DISK"),
     };
     let gpu = match h
@@ -627,7 +842,9 @@ fn infra_panels(inputs: &Inputs) -> [PanelTelemetry; 3] {
             };
             // Cards are told apart by label; one line cannot show several of them.
             if h.gpus.len() == 1 {
-                panel.series(series(inputs, GPU_BUSY, 1.0, |_| true))
+                panel
+                    .series(series(inputs, GPU_BUSY, 1.0, |_| true))
+                    .full_at(100)
             } else {
                 panel
             }
@@ -774,7 +991,6 @@ fn latest_trace(spans: &[Span]) -> Vec<TraceSpanRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fabric_core::{GpuDeviceStats, MountUsage};
 
     const NOW_MS: i64 = 1_800_000_000_000;
 
