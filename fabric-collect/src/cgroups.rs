@@ -371,6 +371,7 @@ const AGENTS: &[&str] = &[
     "synthetic_agent",
     "antigravity",
     "agy",
+    "claude",
     "codex",
     "metron",
     "dsh",
