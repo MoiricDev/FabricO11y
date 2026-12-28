@@ -11,6 +11,8 @@ pub mod attribution;
 pub mod calendar;
 pub mod changepoint;
 pub mod conventions;
+pub mod edge_hud;
+pub mod flight_deck;
 pub mod observability;
 pub mod evidence_manifest {
     pub use fabric_evidence::evidence_manifest::*;

@@ -1,32 +1,28 @@
 #![forbid(unsafe_code)]
-//! Deterministic 2D Truecolor FrameBuffer with smooth block-bar sparklines, 2D
-//! segmented saturation heatmaps, and synchronized vertical Change Annotation markers.
+//! The deck's character grid. Tests read it cell by cell.
 
 use super::theme::{self, Rgb};
 use std::fmt::Write;
 
-/// One character cell in the TUI framebuffer.
+/// One character cell. `bg: None` leaves the terminal's own background, because
+/// kmscon doesn't fill the full row height and painted areas come out striped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cell {
     pub ch: char,
     pub fg: Rgb,
-    pub bg: Rgb,
+    pub bg: Option<Rgb>,
     pub bold: bool,
 }
 
-impl Default for Cell {
-    fn default() -> Self {
-        Self {
-            ch: ' ',
-            fg: theme::INK_PRIMARY,
-            bg: theme::BG_CANVAS,
-            bold: false,
-        }
-    }
-}
+const BLANK: Cell = Cell {
+    ch: ' ',
+    fg: theme::INK,
+    bg: None,
+    bold: false,
+};
 
-/// Fixed-dimension 2D cell grid (`cols x rows`, default `160x45`).
-#[derive(Debug, Clone)]
+/// Fixed-size cell grid. Writes outside it are dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameBuffer {
     pub cols: usize,
     pub rows: usize,
@@ -39,187 +35,105 @@ impl FrameBuffer {
         Self {
             cols,
             rows,
-            cells: vec![Cell::default(); cols.saturating_mul(rows)],
+            cells: vec![BLANK; cols.saturating_mul(rows)],
         }
     }
 
-    pub fn set(&mut self, x: usize, y: usize, ch: char, fg: Rgb, bg: Rgb, bold: bool) {
-        if x < self.cols && y < self.rows {
-            self.cells[y * self.cols + x] = Cell { ch, fg, bg, bold };
-        }
-    }
-
-    pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, bg: Rgb) {
-        for row in y..y.saturating_add(h).min(self.rows) {
-            for col in x..x.saturating_add(w).min(self.cols) {
-                self.set(col, row, ' ', theme::INK_PRIMARY, bg, false);
-            }
-        }
-    }
-
+    /// Writes `text` and returns the column after it. Text longer than `max_w`
+    /// ends in an ellipsis. Control characters become `?`.
     #[allow(clippy::too_many_arguments)]
-    pub fn put_str(
+    pub fn put(
         &mut self,
         x: usize,
         y: usize,
         max_w: usize,
         text: &str,
         fg: Rgb,
-        bg: Rgb,
+        bg: Option<Rgb>,
         bold: bool,
-    ) {
-        if y >= self.rows || max_w == 0 {
-            return;
+    ) -> usize {
+        let len = text.chars().count();
+        let shown = len.min(max_w);
+        for (i, ch) in text.chars().take(shown).enumerate() {
+            let ch = if len > max_w && i + 1 == shown {
+                '…'
+            } else if ch.is_control() {
+                '?'
+            } else {
+                ch
+            };
+            if x + i < self.cols && y < self.rows {
+                self.cells[y * self.cols + x + i] = Cell { ch, fg, bg, bold };
+            }
         }
-        for (i, ch) in text.chars().take(max_w).enumerate() {
-            self.set(x + i, y, ch, fg, bg, bold);
+        x + shown
+    }
+
+    /// Plain text on the terminal background.
+    pub fn text(&mut self, x: usize, y: usize, max_w: usize, text: &str, fg: Rgb) -> usize {
+        self.put(x, y, max_w, text, fg, None, false)
+    }
+
+    /// Text with one cell of padding on a filled background.
+    pub fn chip(&mut self, x: usize, y: usize, text: &str, fg: Rgb, bg: Option<Rgb>) -> usize {
+        self.put(x, y, usize::MAX, &format!(" {text} "), fg, bg, true)
+    }
+
+    /// Horizontal hairline.
+    pub fn rule(&mut self, x: usize, y: usize, w: usize) {
+        for col in x..(x + w).min(self.cols) {
+            self.text(col, y, 1, "─", theme::FILL);
         }
     }
 
-    /// Draws a clean single-line box with a bold title in the top border.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_box(
-        &mut self,
-        x: usize,
-        y: usize,
-        w: usize,
-        h: usize,
-        title: &str,
-        border: Rgb,
-        title_fg: Rgb,
-        bg: Rgb,
-    ) {
-        if w < 2 || h < 2 {
-            return;
-        }
-        self.fill_rect(x, y, w, h, bg);
-        self.set(x, y, '┌', border, bg, false);
-        self.set(x + w - 1, y, '┐', border, bg, false);
-        self.set(x, y + h - 1, '└', border, bg, false);
-        self.set(x + w - 1, y + h - 1, '┘', border, bg, false);
-        for col in (x + 1)..(x + w - 1) {
-            self.set(col, y, '─', border, bg, false);
-            self.set(col, y + h - 1, '─', border, bg, false);
-        }
-        for row in (y + 1)..(y + h - 1) {
-            self.set(x, row, '│', border, bg, false);
-            self.set(x + w - 1, row, '│', border, bg, false);
-        }
-        if w > 4 && !title.is_empty() {
-            let max_title = w.saturating_sub(4);
-            let label = format!(" {title} ");
-            self.put_str(x + 2, y, max_title, &label, title_fg, bg, true);
+    /// One-row sparkline scaled from zero, newest at the right.
+    pub fn sparkline(&mut self, x: usize, y: usize, w: usize, series: &[u64], fg: Rgb) {
+        const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+        let recent = &series[series.len().saturating_sub(w)..];
+        let max = recent.iter().copied().max().unwrap_or(0).max(1);
+        for (i, value) in recent.iter().enumerate() {
+            let level = (u128::from(*value) * 7 / u128::from(max)) as usize;
+            self.text(x + i, y, 1, BARS[level], fg);
         }
     }
 
-    /// Renders a filled vertical block-bar sparkline (`▁`..`█`) with synchronized
-    /// vertical Change Annotation markers (`│` in amber/gold) drawn on top so markers
-    /// are never overwritten by the bars.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_braille_sparkline(
-        &mut self,
-        x: usize,
-        y: usize,
-        w: usize,
-        h: usize,
-        series: &[u64],
-        marker_cols: &[usize],
-        fg: Rgb,
-        bg: Rgb,
-    ) {
-        const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-        if w == 0 || h == 0 || series.is_empty() {
-            return;
-        }
-        let max_v = series.iter().copied().max().unwrap_or(1).max(1);
-        let min_v = series.iter().copied().min().unwrap_or(0);
-        let span = max_v.saturating_sub(min_v).max(1);
-        let total_steps = h * 8;
+    /// The characters of one row.
+    #[must_use]
+    pub fn row_text(&self, row: usize) -> String {
+        self.cells[row * self.cols..(row + 1) * self.cols]
+            .iter()
+            .map(|cell| cell.ch)
+            .collect()
+    }
 
-        // Smooth filled-area bar sparkline: 8 sub-steps per cell row, baseline at the bottom.
-        for col in 0..w {
-            let idx = (col * series.len()) / w;
-            let v = series[idx.min(series.len() - 1)];
-            let norm = (v.saturating_sub(min_v) * (total_steps.saturating_sub(1) as u64)) / span;
-            let filled = (norm as usize + 1).min(total_steps);
-            for row in 0..h {
-                if marker_cols.contains(&col) {
-                    self.set(x + col, y + row, '│', theme::ACCENT_MARKER, bg, true);
-                    continue;
-                }
-                let steps = filled.saturating_sub((h - 1 - row) * 8);
-                let ch = match steps {
-                    0 => ' ',
-                    n if n >= 8 => '█',
-                    n => BARS[n - 1],
+    /// One row as 24-bit ANSI, without a line ending.
+    #[must_use]
+    pub fn row_ansi(&self, row: usize) -> String {
+        let mut out = String::with_capacity(self.cols * 4);
+        let mut last: Option<Cell> = None;
+        for cell in &self.cells[row * self.cols..(row + 1) * self.cols] {
+            if last.is_none_or(|l| (l.fg, l.bg, l.bold) != (cell.fg, cell.bg, cell.bold)) {
+                let weight = if cell.bold { 1 } else { 22 };
+                let Rgb(r, g, b) = cell.fg;
+                let _ = write!(out, "\x1b[{weight};38;2;{r};{g};{b}");
+                let _ = match cell.bg {
+                    Some(Rgb(r, g, b)) => write!(out, ";48;2;{r};{g};{b}m"),
+                    None => write!(out, ";49m"),
                 };
-                self.set(x + col, y + row, ch, fg, bg, steps >= 8);
+                last = Some(*cell);
             }
+            out.push(cell.ch);
         }
+        out.push_str("\x1b[0m");
+        out
     }
 
-    /// Renders a 2D saturation heatmap (`rows x cols`) using `▉` glyphs whose 1/8 gutter
-    /// segments every cell, so 1-of-N hot outliers stand out without a solid blinding band.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_heatmap(
-        &mut self,
-        x: usize,
-        y: usize,
-        w: usize,
-        h: usize,
-        matrix: &[Vec<u8>],
-        marker_cols: &[usize],
-        bg: Rgb,
-    ) {
-        if w == 0 || h == 0 || matrix.is_empty() {
-            return;
-        }
-        for row in 0..h {
-            let src_row = &matrix[(row * matrix.len()) / h];
-            if src_row.is_empty() {
-                continue;
-            }
-            for col in 0..w {
-                if marker_cols.contains(&col) {
-                    self.set(x + col, y + row, '│', theme::ACCENT_MARKER, bg, true);
-                    continue;
-                }
-                let val = src_row[(col * src_row.len()) / w];
-                let fg = theme::heatmap_color(val);
-                // `▉` (7/8 block) leaves a crisp 1/8 gap so cells read as a segmented grid.
-                self.set(x + col, y + row, '▉', fg, bg, val >= 90);
-            }
-        }
-    }
-
-    /// Serializes the framebuffer into 24-bit Truecolor ANSI lines (`rows` lines exact).
+    /// The whole grid as ANSI rows separated by `\r\n`.
     #[must_use]
     pub fn to_ansi(&self) -> String {
-        let mut out = String::with_capacity(self.cols * self.rows * 8);
-        for row in 0..self.rows {
-            let mut last_fg: Option<Rgb> = None;
-            let mut last_bg: Option<Rgb> = None;
-            let mut last_bold = false;
-            for col in 0..self.cols {
-                let cell = self.cells[row * self.cols + col];
-                if last_fg != Some(cell.fg) || last_bg != Some(cell.bg) || last_bold != cell.bold {
-                    let bold_s = if cell.bold { "1;" } else { "22;" };
-                    let _ = write!(
-                        out,
-                        "\x1b[{bold_s}38;2;{};{};{};48;2;{};{};{}m",
-                        cell.fg.0, cell.fg.1, cell.fg.2, cell.bg.0, cell.bg.1, cell.bg.2
-                    );
-                    last_fg = Some(cell.fg);
-                    last_bg = Some(cell.bg);
-                    last_bold = cell.bold;
-                }
-                out.push(cell.ch);
-            }
-            out.push_str("\x1b[0m");
-            if row + 1 < self.rows {
-                out.push('\n');
-            }
-        }
-        out
+        (0..self.rows)
+            .map(|row| self.row_ansi(row))
+            .collect::<Vec<_>>()
+            .join("\r\n")
     }
 }

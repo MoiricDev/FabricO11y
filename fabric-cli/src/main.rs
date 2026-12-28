@@ -10,6 +10,7 @@ use fabric_arrow::{
     blame_to_record_batch, doctor_to_record_batch, drift_to_record_batch,
     encode_batches_to_ipc_stream, snapshot_to_record_batch,
 };
+use fabric_cli::tui;
 use fabric_collect::{
     CollectedState, DaemonRequest, DaemonResponse, IngestEnvelope, SelfPreservationGuard,
     collect_once, configured_host_export_node, default_spindle_socket, is_forwarded_host_signal,
@@ -50,7 +51,6 @@ mod settings;
 mod sovereign;
 mod spindle_otel_mapping;
 mod table;
-mod tui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
@@ -104,7 +104,7 @@ enum Commands {
     IngestAblation(ablation::IngestArgs),
     /// Compute the deterministic pairwise hardware interference matrix from 4-rung ablation records.
     AnalyzeInterference(ablation::AnalyzeArgs),
-    /// Launch or export the 3-Tier Unified Observability TUI (v1.0.0) and Dashboard-as-Code validator.
+    /// Show or export the live edge appliance flight deck, or validate a Dashboard-as-Code file.
     Tui(tui::Args),
     /// Evaluate candidate vs. incumbent promotion ratchet, UI responsiveness, and escalation Pareto ranking.
     EvaluateRatchet(moiric_ratchet::Args),

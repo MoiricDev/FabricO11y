@@ -1,60 +1,54 @@
 #![forbid(unsafe_code)]
-//! Tufte/Braun + `btop`/`k9s` high-contrast dark-slate truecolor palette.
+//! The night theme of kennedy.mosoti.dev, converted from its OKLCH tokens to sRGB.
+//!
+//! There is one strong color. It marks what is selected and what needs attention.
 
-use fabric_core::AlertSeverity;
+use fabric_core::flight_deck::{Health, Tone};
 
 /// 24-bit RGB color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
-pub const BG_CANVAS: Rgb = Rgb(10, 14, 22); // #0A0E16
-pub const BG_PANEL: Rgb = Rgb(16, 23, 36); // #101724
-pub const BG_HERO: Rgb = Rgb(24, 35, 56); // #182338 subtle elevated KPI strip
-pub const BG_HEADER: Rgb = Rgb(13, 20, 34); // #0D1422
+/// `--canvas`. The deck leaves the background to the terminal, and kmscon is
+/// configured to use this color. Only the PNG export paints it.
+pub const CANVAS: Rgb = Rgb(9, 11, 15);
+/// `--raised`, behind a quiet chip.
+pub const RAISED: Rgb = Rgb(30, 34, 41);
+/// `--fill`, for rules and the empty part of a gauge.
+pub const FILL: Rgb = Rgb(57, 61, 69);
+/// `--ink`.
+pub const INK: Rgb = Rgb(224, 222, 218);
+/// `--ink-muted`.
+pub const MUTED: Rgb = Rgb(149, 152, 160);
+/// `--accent`.
+pub const ACCENT: Rgb = Rgb(249, 204, 26);
+/// `--on-accent`, for text on a filled chip.
+pub const ON_ACCENT: Rgb = Rgb(25, 22, 11);
+/// `--ok`.
+pub const GOOD: Rgb = Rgb(135, 192, 161);
+/// `--bad`.
+pub const BAD: Rgb = Rgb(214, 133, 127);
 
-pub const BORDER_SUBTLE: Rgb = Rgb(42, 54, 76); // #2A364C
-pub const BORDER_FOCUS: Rgb = Rgb(56, 189, 248); // #38BDF8
-
-pub const INK_PRIMARY: Rgb = Rgb(242, 246, 252); // #F2F6FC
-pub const INK_SECONDARY: Rgb = Rgb(186, 198, 214); // #BAC6D6
-pub const INK_MUTED: Rgb = Rgb(152, 170, 196); // #98AAC4
-pub const INK_DARK: Rgb = Rgb(10, 14, 22); // dark text on status pills
-
-pub const ACCENT_OK: Rgb = Rgb(34, 197, 94); // #22C55E
-pub const ACCENT_SPARK_MUTED: Rgb = Rgb(58, 130, 168); // #3A82A8 calm slate-teal sparklines
-pub const ACCENT_CYAN: Rgb = Rgb(56, 189, 248); // #38BDF8
-pub const ACCENT_TICKET: Rgb = Rgb(245, 158, 11); // #F59E0B
-pub const ACCENT_PAGE: Rgb = Rgb(239, 68, 68); // #EF4444
-pub const ACCENT_MARKER: Rgb = Rgb(251, 191, 36); // #FBBF24
-pub const ACCENT_AI: Rgb = Rgb(167, 139, 250); // #A78BFA
-
-/// Maps alert severity to semantic foreground color.
 #[must_use]
-pub const fn severity_color(sev: AlertSeverity) -> Rgb {
-    match sev {
-        AlertSeverity::Ok => ACCENT_OK,
-        AlertSeverity::Ticket => ACCENT_TICKET,
-        AlertSeverity::Page => ACCENT_PAGE,
+pub const fn tone_color(tone: Tone) -> Rgb {
+    match tone {
+        Tone::Normal => INK,
+        Tone::Muted => MUTED,
+        Tone::Good => GOOD,
+        Tone::Warn => ACCENT,
+        Tone::Bad => BAD,
     }
 }
 
-/// Maps alert severity to calm sparkline color (muted slate-teal for OK, status-tinted on WARN/CRIT).
+/// Foreground and optional chip fill of a status badge. Calm states get no fill,
+/// so a filled chip always means something to look at.
 #[must_use]
-pub const fn sparkline_color(sev: AlertSeverity) -> Rgb {
-    match sev {
-        AlertSeverity::Ok => ACCENT_SPARK_MUTED,
-        AlertSeverity::Ticket => ACCENT_TICKET,
-        AlertSeverity::Page => ACCENT_PAGE,
-    }
-}
-
-/// 4-stop perceptual saturation heatmap color ramp (`0..=100`) matching legend `0-24 / 25-49 / 50-74 / 75-100%`.
-#[must_use]
-pub const fn heatmap_color(pct: u8) -> Rgb {
-    match pct {
-        0..=24 => Rgb(28, 52, 86),    // deep slate-blue
-        25..=49 => Rgb(18, 108, 136), // muted cyan-teal
-        50..=74 => Rgb(202, 138, 4),  // warm amber
-        _ => Rgb(220, 38, 38),        // crimson high-saturation outlier
+pub const fn badge_colors(health: Health) -> (Rgb, Option<Rgb>) {
+    match health {
+        Health::Ok => (GOOD, None),
+        Health::Idle => (MUTED, None),
+        Health::NoData => (INK, Some(RAISED)),
+        Health::Warn => (ON_ACCENT, Some(ACCENT)),
+        Health::Crit => (ON_ACCENT, Some(BAD)),
     }
 }

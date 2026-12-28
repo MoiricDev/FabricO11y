@@ -127,7 +127,7 @@ owner = "fabric-core::observability::validate_dashboard_spec"
 layer = "core"
 status = "active"
 consumers = ["fabric-app", "fabric-store", "fabric-cli"]
-forbid_redefinition = ["pub struct DashboardSpec", "pub struct ChangeAnnotation", "pub struct CardinalityGuard", "pub struct WatchdogEvaluator", "pub fn validate_dashboard_spec"]
+forbid_redefinition = ["pub struct DashboardSpec", "pub struct ChangeAnnotation", "pub struct CardinalityGuard", "pub struct WatchdogEvaluator", "pub fn validate_dashboard_spec", "pub struct FlightDeckSample", "pub fn project_flight_deck", "pub struct EdgeHudSessionTelemetry", "pub fn project_edge_hud_session"]
 api_surface = "fabric_app::FabricApp::validate_dashboard_spec"
 cli_command = "fabric tui"
 
