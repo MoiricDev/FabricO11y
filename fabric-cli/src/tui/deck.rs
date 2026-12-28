@@ -1,246 +1,206 @@
 #![forbid(unsafe_code)]
-//! Draws a [`FlightDeckView`] on a [`FrameBuffer`]: overview and section detail.
+//! The dashboard behind the planet: large charts and rankings of what this host measured.
 
+use super::ask::{Line, top_cpu, top_memory};
+use super::console::item;
 use super::framebuffer::FrameBuffer;
-use super::theme::{self, badge_colors, tone_color};
-use super::widgets::{LABEL_W, draw_fields, draw_gauge, draw_trend, grid_rows, trends};
-use fabric_core::flight_deck::{FlightDeckView, Health, PowerState, Section, TopStrip};
+use super::planet::{clip, header};
+use super::theme;
+use super::world::{Kind, World};
 
-/// Smallest terminal that fits all five rows.
-pub const MIN_COLS: usize = 80;
-pub const MIN_ROWS: usize = 24;
+const BG: super::theme::Rgb = theme::BG_PANEL;
+const CHARTS: [&str; 4] = ["gpu", "cpu", "memory", "disk io"];
 
-const TOP_ROWS: usize = 2;
-/// Width of the heading column, and the narrowest terminal that gets one.
-const RAIL_W: usize = 18;
-const RAIL_FROM_COLS: usize = 110;
-
-/// What the viewer is looking at.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Focus {
-    /// Selected section, `0..=4`.
-    pub section: usize,
-    /// Whether that section's detail is open.
-    pub open: bool,
-    /// First detail line on screen.
-    pub scroll: usize,
-    /// Seconds since the newest sample, when sampling has stalled.
-    pub stalled_s: Option<u64>,
-}
-
-/// Draws one frame and returns the furthest useful detail scroll offset.
-pub fn render(fb: &mut FrameBuffer, view: &FlightDeckView, focus: Focus) -> usize {
-    if fb.cols < MIN_COLS || fb.rows < MIN_ROWS {
-        let message = format!(
-            "This screen is {}x{}. The deck needs {MIN_COLS}x{MIN_ROWS}.",
-            fb.cols, fb.rows
-        );
-        fb.text(0, 0, fb.cols, &message, theme::INK);
-        return 0;
-    }
-    draw_top(fb, &view.top, focus.stalled_s);
-    let footer = if focus.open {
-        " esc back   1-5 section   j/k scroll   q quit"
+pub fn render_deck(fb: &mut FrameBuffer, world: &World) {
+    header(fb, world);
+    let (cols, rows) = (fb.cols, fb.rows);
+    let shown: Vec<_> = CHARTS
+        .iter()
+        .filter_map(|label| world.meters.iter().find(|m| m.label == *label))
+        .collect();
+    let body = rows - 4;
+    // Two across, unless the screen is wide enough to compare them side by side.
+    let across = if cols >= 200 {
+        shown.len().max(1)
     } else {
-        " 1-5 open   j/k select   enter detail   q quit"
+        shown.len().clamp(1, 2)
     };
-    fb.text(0, fb.rows - 1, fb.cols, footer, theme::MUTED);
-    match view.sections.get(focus.section) {
-        Some(section) if focus.open => draw_detail(fb, focus.section, section, focus.scroll),
-        _ => {
-            draw_overview(fb, view, focus.section);
-            0
-        }
+    let lines = shown.len().div_ceil(across);
+    let chart_h = (body * 3 / 5 / lines.max(1)).clamp(5, 16);
+    for (i, m) in shown.iter().enumerate() {
+        let (x, w) = column(cols, across, i % across);
+        chart(fb, m, (x, 2 + i / across * chart_h, w, chart_h));
     }
-}
 
-fn draw_badge(fb: &mut FrameBuffer, x: usize, y: usize, health: Health) -> usize {
-    let (fg, bg) = badge_colors(health);
-    fb.chip(x, y, health.badge(), fg, bg)
-}
-
-fn draw_top(fb: &mut FrameBuffer, top: &TopStrip, stalled_s: Option<u64>) {
-    let mut x = fb.put(1, 0, 20, &top.host, theme::INK, None, true) + 1;
-    let (fg, bg) = match top.state {
-        PowerState::Serving => (theme::GOOD, theme::RAISED),
-        PowerState::IdleParked => (theme::INK, theme::RAISED),
-        PowerState::VramHeld | PowerState::Unknown => (theme::ON_ACCENT, theme::ACCENT),
+    let top = 2 + lines * chart_h;
+    let h = rows - top - 2;
+    let Some(facts) = world.facts.as_deref() else {
+        let why = world.error.as_deref().unwrap_or("no reading arrived");
+        let text = format!("Fabric can't read this machine: {why}.");
+        fb.put_str(
+            3,
+            top + 1,
+            cols - 6,
+            &text,
+            theme::INK_PRIMARY,
+            theme::BG_CANVAS,
+            false,
+        );
+        return;
     };
-    x = fb.chip(x, 0, top.state.label(), fg, Some(bg)) + 1;
-    if top.demo {
-        x = fb.chip(x, 0, "DEMO MODE", theme::ON_ACCENT, Some(theme::ACCENT)) + 1;
-    }
-    if let Some(seconds) = stalled_s {
-        let text = format!("STALE {seconds}s");
-        x = fb.chip(x, 0, &text, theme::ON_ACCENT, Some(theme::BAD)) + 1;
-    }
-    let room = fb.cols.saturating_sub(x + 1);
-    let width = top.power.chars().count().min(room);
-    fb.put(
-        fb.cols - 1 - width,
-        0,
-        room,
-        &top.power,
-        theme::INK,
-        None,
-        true,
+    let wide = cols >= 120;
+    let tables = if wide { 3 } else { 2 };
+    list(
+        fb,
+        "CPU by program",
+        &top_cpu(facts, h),
+        column(cols, tables, 0),
+        (top, h),
     );
-
-    let mut x = 1;
-    for field in &top.readings {
-        x = fb.text(x, 1, LABEL_W, &field.label, theme::MUTED) + 1;
-        let room = fb.cols.saturating_sub(x);
-        x = fb.text(x, 1, room, &field.value, tone_color(field.tone)) + 2;
+    list(
+        fb,
+        "Memory by program",
+        &top_memory(facts, h),
+        column(cols, tables, 1),
+        (top, h),
+    );
+    if wide {
+        let parts: Vec<Line> = world
+            .servers
+            .iter()
+            .filter(|s| matches!(s.kind, Kind::Mount | Kind::Model | Kind::Agent | Kind::Unit))
+            .map(|s| Line::Item(s.name.clone(), s.value.clone(), s.load))
+            .collect();
+        list(
+            fb,
+            "Disks, models, and agents",
+            &parts,
+            column(cols, tables, 2),
+            (top, h),
+        );
     }
-}
-
-fn draw_overview(fb: &mut FrameBuffer, view: &FlightDeckView, selected: usize) {
-    let room = fb.rows - TOP_ROWS - 1;
-    let height = room / view.sections.len().max(1);
-    for (index, section) in view.sections.iter().enumerate() {
-        let y = TOP_ROWS + index * height;
-        if fb.cols >= RAIL_FROM_COLS {
-            draw_wide(fb, index, section, y, height, index == selected);
-        } else {
-            draw_narrow(fb, index, section, y, height, index == selected);
-        }
-    }
-}
-
-fn draw_title(fb: &mut FrameBuffer, index: usize, title: &str, y: usize, selected: bool) -> usize {
-    let color = if selected { theme::ACCENT } else { theme::INK };
-    let marker = if selected { "›" } else { " " };
-    fb.text(0, y, 1, marker, theme::ACCENT);
-    let text = format!("[{}] {title}", index + 1);
-    fb.put(1, y, fb.cols - 1, &text, color, None, true)
-}
-
-fn hidden_note(hidden: usize) -> Option<String> {
-    (hidden > 0).then(|| format!("+{hidden} more"))
-}
-
-/// Heading in a left rail, content beside it, under a hairline.
-fn draw_wide(
-    fb: &mut FrameBuffer,
-    index: usize,
-    section: &Section,
-    y: usize,
-    height: usize,
-    selected: bool,
-) {
-    fb.rule(1, y, fb.cols - 2);
-    draw_title(fb, index, section.title, y + 1, selected);
-    draw_badge(fb, 4, y + 2, section.health);
-    let w = fb.cols - RAIL_W - 1;
-    fb.text(RAIL_W, y + 1, w, &section.headline, headline_color(section));
-    let mut row = y + 2;
-    if let Some(gauge) = &section.gauge {
-        draw_gauge(fb, RAIL_W, row, w, gauge);
-        row += 1;
-    }
-    let hidden = draw_fields(fb, RAIL_W, row, w, y + height - row, &section.fields);
-    if let Some(note) = hidden_note(hidden) {
-        fb.text(5, y + 3, RAIL_W - 5, &note, theme::MUTED);
-    }
-    let spare = row + grid_rows(w, &section.fields)..y + height;
-    for (y, trend) in spare.zip(trends(section)) {
-        draw_trend(fb, RAIL_W, y, w, trend);
-    }
-}
-
-/// Heading, headline and badge share one line.
-fn draw_narrow(
-    fb: &mut FrameBuffer,
-    index: usize,
-    section: &Section,
-    y: usize,
-    height: usize,
-    selected: bool,
-) {
-    let w = fb.cols - 5;
-    let mut row = y + 1;
-    if let Some(gauge) = &section.gauge {
-        draw_gauge(fb, 5, row, w, gauge);
-        row += 1;
-    }
-    let hidden = draw_fields(fb, 5, row, w, y + height - row, &section.fields);
-
-    let x = draw_title(fb, index, section.title, y, selected) + 2;
-    let right = fb.cols - (section.health.badge().len() + 2);
-    draw_badge(fb, right, y, section.health);
-    // The count is dropped before a warning is cut short.
-    let note = hidden_note(hidden)
-        .filter(|note| x + section.headline.chars().count() + note.len() + 2 <= right);
-    let end = note.as_ref().map_or(right, |note| right - note.len() - 1);
-    if let Some(note) = &note {
-        fb.text(end, y, note.len(), note, theme::MUTED);
-    }
-    fb.text(x, y, end - x, &section.headline, headline_color(section));
-}
-
-const fn headline_color(section: &Section) -> theme::Rgb {
-    match section.health {
-        Health::Warn => theme::ACCENT,
-        Health::Crit => theme::BAD,
-        Health::Ok | Health::Idle | Health::NoData => theme::INK,
-    }
-}
-
-fn draw_detail(fb: &mut FrameBuffer, index: usize, section: &Section, scroll: usize) -> usize {
-    let w = fb.cols - 4;
-    fb.rule(1, TOP_ROWS, fb.cols - 2);
-    let x = draw_title(fb, index, section.title, TOP_ROWS + 1, true) + 1;
-    let x = draw_badge(fb, x, TOP_ROWS + 1, section.health) + 1;
-    fb.text(
+    let keys = "/ ask · 0 every panel · 1-5 by area · esc planet · q quit";
+    let x = (cols - keys.chars().count()) / 2;
+    fb.put_str(
         x,
-        TOP_ROWS + 1,
-        fb.cols - x,
-        &section.headline,
-        headline_color(section),
+        rows - 1,
+        cols - x,
+        keys,
+        theme::INK_MUTED,
+        theme::BG_CANVAS,
+        false,
     );
+}
 
-    // Lay the body out on a sheet as tall as it needs, then copy a window of it.
-    let groups = || section.detail.iter().filter(|g| !g.fields.is_empty());
-    let height = section.notes.len()
-        + usize::from(section.gauge.is_some())
-        + trends(section).count()
-        + grid_rows(w, &section.fields)
-        + 1
-        + groups().map(|g| 2 + grid_rows(w, &g.fields)).sum::<usize>();
-    let mut sheet = FrameBuffer::new(fb.cols, height);
-    let mut y = 0;
-    for note in &section.notes {
-        sheet.text(2, y, w, note, theme::ACCENT);
-        y += 1;
-    }
-    if let Some(gauge) = &section.gauge {
-        draw_gauge(&mut sheet, 2, y, w, gauge);
-        y += 1;
-    }
-    for trend in trends(section) {
-        draw_trend(&mut sheet, 2, y, w, trend);
-        y += 1;
-    }
-    draw_fields(&mut sheet, 2, y, w, usize::MAX, &section.fields);
-    y += grid_rows(w, &section.fields) + 1;
-    for group in groups() {
-        sheet.put(2, y, w, &group.title, theme::INK, None, true);
-        draw_fields(&mut sheet, 2, y + 1, w, usize::MAX, &group.fields);
-        y += 2 + grid_rows(w, &group.fields);
-    }
+/// Left edge and width of one of `count` equal columns.
+fn column(cols: usize, count: usize, index: usize) -> (usize, usize) {
+    let w = (cols - 2) / count;
+    (1 + index * w, w - 1)
+}
 
-    let top = TOP_ROWS + 2;
-    let room = fb.rows - top - 1;
-    let last = height.saturating_sub(room + 1);
-    let scroll = scroll.min(last);
-    let shown = room.min(height - scroll);
-    let from = scroll * fb.cols;
-    let to = top * fb.cols;
-    fb.cells[to..to + shown * fb.cols].copy_from_slice(&sheet.cells[from..from + shown * fb.cols]);
-    if last > 0 {
-        let text = format!("line {} of {height}", scroll + 1);
-        let x = fb.cols - text.len() - 1;
-        fb.text(x, fb.rows - 1, text.len(), &text, theme::MUTED);
+fn chart(
+    fb: &mut FrameBuffer,
+    m: &super::world::Meter,
+    (x, y, w, h): (usize, usize, usize, usize),
+) {
+    fb.draw_box(
+        x,
+        y,
+        w,
+        h,
+        m.label,
+        theme::BORDER_SUBTLE,
+        theme::INK_PRIMARY,
+        BG,
+    );
+    let now = format!(" {} ", m.now);
+    let at = x + w - now.chars().count() - 2;
+    fb.put_str(at, y, w, &now, theme::ACCENT_OK, BG, true);
+    fb.draw_braille_sparkline(
+        x + 2,
+        y + 1,
+        w - 4,
+        h - 2,
+        &m.series,
+        Some(m.full),
+        &[],
+        theme::ACCENT_OK,
+        BG,
+    );
+    let range = m.range.map_or_else(
+        || " no history yet ".into(),
+        |(low, high)| {
+            format!(
+                " {} to {} in 15 min, of {} ",
+                m.format(low),
+                m.format(high),
+                m.format(m.full)
+            )
+        },
+    );
+    fb.put_str(x + 2, y + h - 1, w - 4, &range, theme::INK_MUTED, BG, false);
+}
+
+fn list(
+    fb: &mut FrameBuffer,
+    title: &str,
+    lines: &[Line],
+    (x, w): (usize, usize),
+    (y, h): (usize, usize),
+) {
+    fb.draw_box(
+        x,
+        y,
+        w,
+        h,
+        title,
+        theme::BORDER_SUBTLE,
+        theme::INK_PRIMARY,
+        BG,
+    );
+    if lines.is_empty() {
+        let text = clip("Nothing to show yet.", w - 4);
+        fb.put_str(x + 2, y + 1, w - 4, &text, theme::INK_MUTED, BG, false);
     }
-    last
+    let rows = h.saturating_sub(2);
+    for (i, line) in lines.iter().take(rows).enumerate() {
+        if let Line::Item(name, value, share) = line {
+            let name = fabric_core::sanitize_terminal_text(name);
+            item(fb, (x + 2, y + 1 + i), w - 4, &name, value, *share, BG);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::live::TuiSource;
+
+    #[test]
+    fn the_dashboard_fits_every_size_and_a_blind_one_says_why() {
+        let world = TuiSource::Demo.load_world();
+        for (cols, rows) in [(80, 24), (100, 39), (160, 45), (240, 120)] {
+            let mut fb = FrameBuffer::new(cols, rows);
+            render_deck(&mut fb, &world);
+            let text: String = fb.cells.iter().map(|c| c.ch).collect();
+            for expected in [
+                "DEMO DATA",
+                "88%",
+                "memory",
+                "disk io",
+                "rust-analyzer",
+                "q quit",
+            ] {
+                assert!(text.contains(expected), "{cols}x{rows} lacks {expected}");
+            }
+        }
+        let blind = World {
+            error: Some("permission denied".into()),
+            ..World::default()
+        };
+        let mut fb = FrameBuffer::new(80, 24);
+        render_deck(&mut fb, &blind);
+        let text: String = fb.cells.iter().map(|c| c.ch).collect();
+        assert!(text.contains("permission denied"));
+    }
 }

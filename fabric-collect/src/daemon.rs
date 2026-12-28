@@ -4,7 +4,8 @@ use crate::cgroups::walk_cgroups_and_processes;
 use crate::channel::BoundedTelemetryQueue;
 use crate::fs_watch::FsChurnTracker;
 use crate::host::{
-    read_gpu_stats, read_hostname, read_memory_snapshot, read_mount_usages, read_psi_metrics,
+    read_gpu_stats, read_host_work, read_hostname, read_memory_snapshot, read_mount_usages,
+    read_psi_metrics,
 };
 use crate::host_export::{HostExporter, configured_host_export_node, is_forwarded_host_signal};
 use crate::self_guard::{SelfPreservationGuard, build_doctor_report_from_summary};
@@ -552,6 +553,7 @@ fn run_collect_cycle(
     let hostname = read_hostname();
     let psi = read_psi_metrics();
     let memory = read_memory_snapshot();
+    let work = read_host_work();
     let mounts = read_mount_usages();
     let gpus = read_gpu_stats();
     let mut walk = walk_cgroups_and_processes();
@@ -577,10 +579,12 @@ fn run_collect_cycle(
         hostname: hostname.clone(),
         psi: psi.clone(),
         memory: memory.clone(),
+        work,
         mounts: mounts.clone(),
         slices: walk.slices.clone(),
         cgroups: walk.cgroups.clone(),
         processes: walk.processes.clone(),
+        processes_total: walk.processes_total,
         units,
         fs_churn: fs_churn.clone(),
         gpus,
@@ -671,6 +675,15 @@ fn build_host_metrics(now_ms: i64, host: &str, snap: &HostSnapshot) -> Vec<Metri
         "psi",
         None,
     ));
+    // Counters since boot; a reader takes the difference between two points.
+    for (name, value) in [
+        ("host.cpu.busy_ticks", snap.work.cpu_busy_ticks),
+        ("host.cpu.total_ticks", snap.work.cpu_total_ticks),
+        ("host.disk.read_bytes", snap.work.disk_read_bytes),
+        ("host.disk.write_bytes", snap.work.disk_write_bytes),
+    ] {
+        pts.push(base(name, value as f64, "host", "kernel", None));
+    }
     for m in &snap.mounts {
         pts.push(base(
             "host.mount.used_bytes",
@@ -1054,6 +1067,15 @@ impl DaemonRuntime {
         }
         let vol_rows = vol_res?;
         Ok(flushed_total.saturating_add(vol_rows))
+    }
+
+    /// Durably commits the most recent collected state, if any.
+    fn commit_latest_state(&self) {
+        if let Some(state) = self.latest.read().as_ref() {
+            let _ = self
+                .catalog
+                .commit_cycle(&state.snapshot, &state.drift, &state.graph);
+        }
     }
 
     fn run_janitor_pass(&self) -> Result<fabric_store::JanitorStats, String> {
@@ -1561,7 +1583,8 @@ async fn run_daemon_mode(mut config: DaemonConfig, spindle_only: bool) -> Result
                         }
                     }
 
-                    let _ = runtime.catalog.commit_cycle(&state.snapshot, &state.drift, &state.graph);
+                    // Readers use the mirror; the ACID catalog follows at the flush cadence below.
+                    let _ = runtime.catalog.publish_live_state(&state.snapshot, &state.drift, &state.graph);
                     *runtime.latest.write() = Some(state);
                 } else if !extra_metrics.is_empty() {
                     runtime.ring.write().push_unflushed_batch(&extra_metrics);
@@ -1584,6 +1607,7 @@ async fn run_daemon_mode(mut config: DaemonConfig, spindle_only: bool) -> Result
                     }
                 }
                 if scheduled {
+                    runtime.commit_latest_state();
                     let _ = runtime.run_janitor_pass();
                     last_flush = std::time::Instant::now();
                 }
@@ -1630,6 +1654,7 @@ async fn run_daemon_mode(mut config: DaemonConfig, spindle_only: bool) -> Result
         runtime.ring.write().push_batch(&tail_metrics);
     }
     let final_flush = runtime.flush_to_olap();
+    runtime.commit_latest_state();
     let _ = runtime.run_janitor_pass();
     let _ = fs::remove_file(&daemon_sock);
     if let Some(ingest_sock) = ingest_sock {

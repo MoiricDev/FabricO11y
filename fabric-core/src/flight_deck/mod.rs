@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Sans-I/O view model for the live edge appliance flight deck (`fabric tui`).
+//! Sans-I/O view model for the live edge appliance flight deck (`fabric flight-deck`).
 //!
 //! An adapter behind [`TelemetrySourcePort`] fills a [`FlightDeckSample`] with
 //! what it could read. [`project_flight_deck`] turns that sample into a

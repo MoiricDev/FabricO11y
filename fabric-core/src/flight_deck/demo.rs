@@ -1,4 +1,4 @@
-//! Invented readings for `fabric tui --demo`. Every other path reads the host.
+//! Invented readings for `fabric flight-deck --demo`. Every other path reads the host.
 
 use super::sample::{
     BindObservation, CollectorSample, CoreSample, CpuSample, DiskSample, EnergySample,

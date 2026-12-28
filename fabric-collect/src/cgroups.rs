@@ -1,5 +1,8 @@
 //! Cgroup v2 walker (`app.slice`, `agent.slice`, `session.slice`, `fabrico11y.slice`, `system.slice`)
 //! and `/proc/<pid>` attribution for RSS, swap, open FDs, unlinked FDs, and touched paths.
+//!
+//! Processes outside those slices (other users, containers, login sessions, hosts without systemd
+//! or cgroup v2) are discovered through `/proc` and attributed from `/proc/<pid>/cgroup`.
 
 use fabric_core::{AgentSessionRecord, CgroupSample, ProcessSample, SliceSummary};
 use rustix::process::getuid;
@@ -17,6 +20,8 @@ const TARGET_SLICES: &[&str] = &[
 ];
 
 const MAX_PIDS_PER_COLLECT: usize = 320;
+/// Slice label for processes that no systemd slice contains.
+const HOST_SLICE: &str = "host";
 const MAX_FDS_SCANNED_PER_PID: usize = 96;
 
 /// Combined result from walking cgroups v2 and attributing processes & agent sessions.
@@ -25,6 +30,8 @@ pub struct CgroupWalkResult {
     pub slices: Vec<SliceSummary>,
     pub cgroups: Vec<CgroupSample>,
     pub processes: Vec<ProcessSample>,
+    /// User-space processes seen, including any beyond the per-collection sampling cap.
+    pub processes_total: u64,
     pub agents: Vec<AgentSessionRecord>,
 }
 
@@ -39,7 +46,7 @@ pub fn walk_cgroups_and_processes() -> CgroupWalkResult {
 
     let mut slices = Vec::new();
     let mut cgroups = Vec::new();
-    let mut pid_origins: BTreeMap<u32, (String, Option<String>, String)> = BTreeMap::new();
+    let mut pid_origins: BTreeMap<u32, ProcessOrigin> = BTreeMap::new();
 
     for &slice_name in TARGET_SLICES {
         let slice_dir = user_service_root.join(slice_name);
@@ -59,28 +66,27 @@ pub fn walk_cgroups_and_processes() -> CgroupWalkResult {
         );
     }
 
-    // Read current process attributes for attributed PIDs (prioritizing agent.slice / fabrico11y.slice / app.slice).
-    let mut processes = Vec::new();
-    let mut ordered_pids: Vec<(u8, u32, String, Option<String>, String)> = pid_origins
+    add_unattributed_processes(&mut pid_origins);
+
+    let mut candidates: Vec<ProcessCandidate> = pid_origins
         .into_iter()
-        .map(|(pid, (slice, unit, cg_path))| {
-            let prio = match slice.as_str() {
-                "agent.slice" => 0,
-                "fabrico11y.slice" => 1,
-                "app.slice" => 2,
-                "session.slice" => 3,
-                _ => 4,
-            };
-            (prio, pid, slice, unit, cg_path)
+        .map(|(pid, origin)| ProcessCandidate {
+            pid,
+            rss_bytes: read_proc_rss(&PathBuf::from(format!("/proc/{pid}/statm"))),
+            origin,
         })
         .collect();
-    ordered_pids.sort_by_key(|x| (x.0, x.1));
+    let processes_total = candidates.len() as u64;
+    order_candidates(&mut candidates);
 
-    for (_, pid, slice, unit, cg_path) in ordered_pids.into_iter().take(MAX_PIDS_PER_COLLECT) {
-        if let Some(sample) = read_process_sample(pid, slice, unit, cg_path) {
-            processes.push(sample);
-        }
-    }
+    let processes: Vec<ProcessSample> = candidates
+        .into_iter()
+        .take(MAX_PIDS_PER_COLLECT)
+        .filter_map(|c| {
+            let (slice, unit, cgroup_path) = c.origin;
+            read_process_sample(c.pid, slice, unit, cgroup_path)
+        })
+        .collect();
 
     let agents = aggregate_agent_sessions(&processes);
 
@@ -88,8 +94,76 @@ pub fn walk_cgroups_and_processes() -> CgroupWalkResult {
         slices,
         cgroups,
         processes,
+        processes_total,
         agents,
     }
+}
+
+/// Slice, unit, and cgroup path that own a process.
+type ProcessOrigin = (String, Option<String>, String);
+
+struct ProcessCandidate {
+    pid: u32,
+    rss_bytes: u64,
+    origin: ProcessOrigin,
+}
+
+/// Puts agent and Fabric processes first, then the largest resident sets, so the sampling cap
+/// drops the processes least likely to explain host pressure.
+fn order_candidates(candidates: &mut [ProcessCandidate]) {
+    candidates.sort_by_key(|c| {
+        let priority = match c.origin.0.as_str() {
+            "agent.slice" => 0u8,
+            "fabrico11y.slice" => 1,
+            _ => 2,
+        };
+        (priority, std::cmp::Reverse(c.rss_bytes), c.pid)
+    });
+}
+
+/// Adds every user-space process the slice walk did not reach. Kernel threads and zombies have no
+/// resident memory and are skipped.
+fn add_unattributed_processes(pid_origins: &mut BTreeMap<u32, ProcessOrigin>) {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid_origins.contains_key(&pid) || read_proc_rss(&entry.path().join("statm")) == 0 {
+            continue;
+        }
+        let raw = fs::read_to_string(entry.path().join("cgroup")).unwrap_or_default();
+        pid_origins.insert(pid, origin_from_proc_cgroup(&raw));
+    }
+}
+
+/// Derives the owning slice and unit from `/proc/<pid>/cgroup`, preferring the unified (v2)
+/// hierarchy and falling back to the systemd named hierarchy on cgroup v1 hosts.
+fn origin_from_proc_cgroup(raw: &str) -> ProcessOrigin {
+    let hierarchy = |prefix: &str| {
+        raw.lines()
+            .filter_map(|line| line.split_once(':').map(|(_, rest)| rest))
+            .find_map(|rest| rest.strip_prefix(prefix))
+            .filter(|path| *path != "/")
+    };
+    let path = hierarchy(":")
+        .or_else(|| hierarchy("name=systemd:"))
+        .unwrap_or("/");
+    let slice = path
+        .rsplit('/')
+        .find(|part| part.ends_with(".slice"))
+        .unwrap_or(HOST_SLICE);
+    (
+        slice.to_owned(),
+        extract_unit_from_path(Path::new(path)),
+        format!("/sys/fs/cgroup{path}"),
+    )
 }
 
 fn read_slice_summary(slice_name: &str, dir: &Path) -> SliceSummary {
@@ -122,7 +196,7 @@ fn collect_slice_children(
     slice_name: &str,
     slice_dir: &Path,
     cgroups: &mut Vec<CgroupSample>,
-    pid_origins: &mut BTreeMap<u32, (String, Option<String>, String)>,
+    pid_origins: &mut BTreeMap<u32, ProcessOrigin>,
 ) {
     // Also check direct slice PIDs.
     record_cgroup_pids(
@@ -192,7 +266,7 @@ fn record_cgroup_pids(
     slice_name: &str,
     unit: Option<&String>,
     cg_path: &str,
-    pid_origins: &mut BTreeMap<u32, (String, Option<String>, String)>,
+    pid_origins: &mut BTreeMap<u32, ProcessOrigin>,
 ) {
     let Ok(raw) = fs::read_to_string(dir.join("cgroup.procs")) else {
         return;
@@ -297,6 +371,7 @@ const AGENTS: &[&str] = &[
     "synthetic_agent",
     "antigravity",
     "agy",
+    "claude",
     "codex",
     "metron",
     "dsh",
@@ -590,6 +665,84 @@ fn read_cgroup_populated(path: PathBuf) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn walk_finds_the_current_process_on_any_cgroup_layout() {
+        let walk = walk_cgroups_and_processes();
+        assert!(walk.processes_total >= walk.processes.len() as u64);
+        assert!(walk.processes.len() <= MAX_PIDS_PER_COLLECT);
+        // Under the cap every process is sampled, whichever slice or container runs the test.
+        if walk.processes_total <= MAX_PIDS_PER_COLLECT as u64 {
+            let me = walk
+                .processes
+                .iter()
+                .find(|p| p.pid == std::process::id())
+                .expect("current process must be discovered");
+            assert!(me.rss_bytes > 0 && !me.slice.is_empty());
+        }
+    }
+
+    #[test]
+    fn proc_cgroup_origin_covers_v2_v1_container_and_root_paths() {
+        for (raw, slice, unit, path) in [
+            (
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/term.scope\n",
+                "app.slice",
+                Some("term.scope"),
+                "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/term.scope",
+            ),
+            (
+                "0::/user.slice/user-0.slice/session-3.scope\n",
+                "user-0.slice",
+                Some("session-3.scope"),
+                "/sys/fs/cgroup/user.slice/user-0.slice/session-3.scope",
+            ),
+            (
+                "9:name=systemd:/system.slice/cron.service\n8:pids:/other\n0::/\n",
+                "system.slice",
+                Some("cron.service"),
+                "/sys/fs/cgroup/system.slice/cron.service",
+            ),
+            (
+                "0::/kubepods/pod1/abc\n",
+                "host",
+                None,
+                "/sys/fs/cgroup/kubepods/pod1/abc",
+            ),
+            ("9:name=systemd:/\n", "host", None, "/sys/fs/cgroup/"),
+            ("", "host", None, "/sys/fs/cgroup/"),
+        ] {
+            assert_eq!(
+                origin_from_proc_cgroup(raw),
+                (slice.to_owned(), unit.map(str::to_owned), path.to_owned()),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sampling_cap_keeps_agents_then_largest_processes() {
+        let candidate = |pid, rss_bytes, slice: &str| ProcessCandidate {
+            pid,
+            rss_bytes,
+            origin: (slice.to_owned(), None, String::new()),
+        };
+        let mut candidates = vec![
+            candidate(1, 10, "system.slice"),
+            candidate(2, 900, "host"),
+            candidate(3, 5, "agent.slice"),
+            candidate(4, 500, "app.slice"),
+            candidate(5, 7, "fabrico11y.slice"),
+        ];
+        order_candidates(&mut candidates);
+        let order: Vec<u32> = candidates.iter().map(|c| c.pid).collect();
+        assert_eq!(order, [3, 5, 2, 4, 1]);
+    }
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ pub mod evidence_manifest {
 pub mod worker_segment {
     pub use fabric_evidence::worker_segment::*;
 }
+pub mod facet;
 pub mod fast_sketch;
 pub mod fleet_engram;
 pub mod guide;
@@ -73,9 +74,9 @@ pub use fleet_engram::{
 pub use model::{
     AgentSessionRecord, BlameEntry, BlameReport, BlameResource, CgroupSample, CliEnvelope,
     DoctorCheck, DoctorReport, FsChurnEntry, FsEventRecord, GpuDeviceStats, GraphEdgeRecord,
-    HostSnapshot, LogRecord, MemorySnapshot, MetricPoint, MountUsage, ProcessSample, PsiMetrics,
-    PsiResource, SCHEMA_VERSION, SPINDLE_PROVENANCE_COLUMN, SelfHealthSummary, SliceSummary,
-    SpindleProvenance, TraceSpanRecord, UnitRecord, ZramStats,
+    HostSnapshot, HostWork, LogRecord, MemorySnapshot, MetricPoint, MountUsage, ProcessSample,
+    PsiMetrics, PsiResource, SCHEMA_VERSION, SPINDLE_PROVENANCE_COLUMN, SelfHealthSummary,
+    SliceSummary, SpindleProvenance, TraceSpanRecord, UnitRecord, ZramStats,
 };
 pub use moiric_ratchet::{
     EscalationParetoReport, EscalationPostureKind, EscalationPostureRank, EscalationPostureSample,
@@ -93,12 +94,12 @@ pub use observability::{
     HostGpuRow, LatencyHistogramQuantiles, MAX_ACTIVE_PROMPT_VERSIONS,
     MAX_OBSERVABILITY_INPUT_BYTES, MAX_PANEL_TITLE_LEN, MAX_TENANT_ID_CARDINALITY,
     MAX_TIER0_PANELS, MAX_TIME_REFRESH_S, MIN_TIME_REFRESH_S, ObservabilityError,
-    ObservabilitySnapshot, PanelSpec, PanelTelemetry, Perspective, ReleaseDiffRecord,
-    SignalDescriptor, SignalKind, Tier, TraceSpanRow, WATCHDOG_HEARTBEAT_INTERVAL_S,
-    WATCHDOG_PAGE_TIMEOUT_S, WatchdogEvaluator, WatchdogState, WatchdogStatus,
-    canonical_tier0_dashboard, canonical_tier1_dashboards, decode_and_validate_dashboard_spec_json,
-    demo_observability_snapshot, evaluate_ai_alerts, evaluate_slo_burn, lookup_signal,
-    run_fault_injection_matrix, validate_dashboard_spec,
+    ObservabilitySnapshot, PanelSpec, PanelTelemetry, Perspective, ReleaseDiffRecord, SERIES_GAP,
+    SignalDescriptor, SignalKind, SnapshotSource, Tier, TraceSpanRow,
+    WATCHDOG_HEARTBEAT_INTERVAL_S, WATCHDOG_PAGE_TIMEOUT_S, WatchdogEvaluator, WatchdogState,
+    WatchdogStatus, canonical_tier0_dashboard, canonical_tier1_dashboards,
+    decode_and_validate_dashboard_spec_json, demo_observability_snapshot, evaluate_ai_alerts,
+    evaluate_slo_burn, lookup_signal, run_fault_injection_matrix, validate_dashboard_spec,
 };
 pub use paths::{
     DEFAULT_DATA_DIR, DEFAULT_TMP_DIR, PathPolicyError, StorageLayout, normalize_lexical_path,

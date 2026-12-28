@@ -3,8 +3,8 @@
 
 mod flight_deck_states;
 
-use fabric_cli::tui::deck::{Focus, render};
-use fabric_cli::tui::framebuffer::FrameBuffer;
+use fabric_cli::flight_deck::deck::{Focus, render};
+use fabric_cli::flight_deck::framebuffer::FrameBuffer;
 use fabric_core::flight_deck::{FlightDeckView, project_flight_deck};
 use flight_deck_states::{State, states};
 use std::time::Instant;

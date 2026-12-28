@@ -151,7 +151,8 @@ reported as gaps on recovery and never backfilled. Polling bounds source work;
 health is maintained in memory and does not recursively collect itself.
 
 `fabric snapshot --summary --json` returns the live snapshot's host name,
-capture timestamp, and counts of observed processes, cgroups, filesystem churn
+capture timestamp, and counts of sampled processes (`processes`), all processes
+seen (`processes_total`), cgroups, filesystem churn
 entries, and units. The counts are taken from the same `HostSnapshot` used by
 the full command; the summary does not include detail rows or recollect data.
 The command requires JSON output. Without `--summary`, `fabric snapshot` keeps

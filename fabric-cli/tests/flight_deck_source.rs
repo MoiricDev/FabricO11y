@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 //! The live source against a made-up host and real collector files.
 
-use fabric_cli::tui::source::{LiveSource, SourcePaths, parse_heartbeat, parse_nvidia_smi_line};
+use fabric_cli::flight_deck::source::{
+    LiveSource, SourcePaths, parse_heartbeat, parse_nvidia_smi_line,
+};
 use fabric_core::flight_deck::{
     BindObservation, LiveStateStatus, TelemetrySourcePort, project_flight_deck,
 };
@@ -280,7 +282,7 @@ fn the_command_reads_the_data_dir_and_writes_nothing_to_it() {
     let before = tree(&data_dir);
     let out = Command::new(env!("CARGO_BIN_EXE_fabric"))
         .args(["--data-dir", data_dir.to_str().unwrap()])
-        .args(["tui", "--cols", "120", "--rows", "40"])
+        .args(["flight-deck", "--cols", "120", "--rows", "40"])
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -327,4 +329,34 @@ fn heartbeats_may_be_seconds_or_milliseconds() {
     assert_eq!(parse_heartbeat("1798480000123"), Some(1_798_480_000));
     assert_eq!(parse_heartbeat("soon"), None);
     assert_eq!(parse_heartbeat("-5"), None);
+}
+
+#[test]
+fn the_demo_exports_every_section_and_json_under_its_badge() {
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_fabric"))
+            .args(["flight-deck", "--demo"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let deck = run(&["--cols", "160", "--rows", "45"]);
+    assert_eq!(deck.lines().count(), 45, "the overview never scrolls");
+    assert!(deck.contains("DEMO MODE"));
+    for (index, title) in ["Silicon", "Memory", "Inference", "Custody", "Collector"]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(deck.contains(title), "missing {title}");
+        let detail = run(&["--section", &(index + 1).to_string()]);
+        assert!(detail.contains(title) && detail.contains("esc back"));
+    }
+    let json: serde_json::Value = serde_json::from_str(&run(&["--format", "json"])).unwrap();
+    assert_eq!(json["data"]["demo"], true);
+    assert_eq!(
+        json["data"]["view"]["sections"].as_array().unwrap().len(),
+        5
+    );
 }

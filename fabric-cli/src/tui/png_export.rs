@@ -2,10 +2,10 @@
 //! Pure-Rust `FrameBuffer -> Truecolor PNG` renderer (zero external deps).
 //!
 //! Rasterizes every cell at `8x16` pixels (`160x45 -> 1280x720` crisp truecolor
-//! RGB PNG) with exact rule, sparkline, and bitmap ASCII glyphs.
+//! RGB PNG) with exact box-drawing, Braille dot, block/heatmap, and bitmap ASCII glyphs.
 
 use super::framebuffer::FrameBuffer;
-use super::theme::{CANVAS, Rgb};
+use super::theme::Rgb;
 
 const CELL_W: usize = 8;
 const CELL_H: usize = 16;
@@ -27,7 +27,7 @@ pub fn encode_framebuffer_png(fb: &FrameBuffer) -> Vec<u8> {
                 row * CELL_H,
                 cell.ch,
                 cell.fg,
-                cell.bg.unwrap_or(CANVAS),
+                cell.bg,
                 cell.bold,
             );
         }
@@ -74,24 +74,136 @@ fn rasterize_cell(
                 plot(dx, 8);
             }
         }
-        '━' => {
-            for dx in 0..CELL_W {
-                for dy in 6..10 {
+        '│' => {
+            for dy in 0..CELL_H {
+                plot(3, dy);
+                if bold {
+                    plot(4, dy);
+                }
+            }
+        }
+        '┌' | '╭' => {
+            for dx in 3..CELL_W {
+                plot(dx, 8);
+            }
+            for dy in 8..CELL_H {
+                plot(3, dy);
+            }
+        }
+        '├' => {
+            for dy in 0..CELL_H {
+                plot(3, dy);
+            }
+            for dx in 3..CELL_W {
+                plot(dx, 8);
+            }
+        }
+        '┐' | '╮' => {
+            for dx in 0..=3 {
+                plot(dx, 8);
+            }
+            for dy in 8..CELL_H {
+                plot(3, dy);
+            }
+        }
+        '└' | '╰' => {
+            for dx in 3..CELL_W {
+                plot(dx, 8);
+            }
+            for dy in 0..=8 {
+                plot(3, dy);
+            }
+        }
+        '┘' | '╯' => {
+            for dx in 0..=3 {
+                plot(dx, 8);
+            }
+            for dy in 0..=8 {
+                plot(3, dy);
+            }
+        }
+        '▌' => {
+            for dy in 0..CELL_H {
+                for dx in 0..4 {
                     plot(dx, dy);
                 }
             }
         }
-        '▁'..='█' => {
-            let height = (ch as usize - '▁' as usize + 1) * 2;
-            for dy in CELL_H - height..CELL_H {
+        '▀' => {
+            for dy in 0..CELL_H / 2 {
+                for dx in 0..CELL_W {
+                    plot(dx, dy);
+                }
+            }
+        }
+        '▁'..='▇' => {
+            let filled = (ch as usize - '▁' as usize + 1) * 2;
+            // Half blocks are pixels of a picture, so they meet; bars keep a gap.
+            let width = if ch == '▄' { CELL_W } else { CELL_W - 1 };
+            for dy in CELL_H - filled..CELL_H {
+                for dx in 0..width {
+                    plot(dx, dy);
+                }
+            }
+        }
+        '█' => {
+            for dy in 1..CELL_H - 1 {
                 for dx in 0..CELL_W - 1 {
                     plot(dx, dy);
                 }
             }
         }
+        '▓' => {
+            for dy in 1..CELL_H - 1 {
+                for dx in 0..CELL_W - 1 {
+                    if (dx + dy) % 4 != 0 {
+                        plot(dx, dy);
+                    }
+                }
+            }
+        }
+        '▒' => {
+            for dy in 1..CELL_H - 1 {
+                for dx in 0..CELL_W - 1 {
+                    if (dx + dy) % 2 == 0 {
+                        plot(dx, dy);
+                    }
+                }
+            }
+        }
+        '░' => {
+            for dy in 1..CELL_H - 1 {
+                for dx in 0..CELL_W - 1 {
+                    if dx % 2 == 0 && dy % 2 == 0 {
+                        plot(dx, dy);
+                    }
+                }
+            }
+        }
         '·' => {
-            for (dx, dy) in [(3, 8), (4, 8), (3, 7), (4, 7)] {
-                plot(dx, dy);
+            plot(3, 8);
+            plot(4, 8);
+        }
+        c if ('\u{2800}'..='\u{28FF}').contains(&c) => {
+            let bits = (c as u32) - 0x2800;
+            let dot_coords: [(u32, usize, usize); 8] = [
+                (0x01, 1, 1),
+                (0x02, 1, 5),
+                (0x04, 1, 9),
+                (0x40, 1, 13),
+                (0x08, 5, 1),
+                (0x10, 5, 5),
+                (0x20, 5, 9),
+                (0x80, 5, 13),
+            ];
+            for (mask, bx, by) in dot_coords {
+                if bits & mask != 0 {
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            plot(bx + dx, by + dy);
+                        }
+                    }
+                }
             }
         }
         c => {
@@ -173,11 +285,6 @@ fn ascii_5x7(ch: char) -> [u8; 7] {
         '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
         '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
-        '›' => [0x00, 0x08, 0x04, 0x02, 0x04, 0x08, 0x00],
-        '…' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15],
-        '—' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '×' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
-        '\'' => [0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
         '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
         _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
     }

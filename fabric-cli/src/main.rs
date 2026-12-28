@@ -10,7 +10,7 @@ use fabric_arrow::{
     blame_to_record_batch, doctor_to_record_batch, drift_to_record_batch,
     encode_batches_to_ipc_stream, snapshot_to_record_batch,
 };
-use fabric_cli::tui;
+use fabric_cli::flight_deck;
 use fabric_collect::{
     CollectedState, DaemonRequest, DaemonResponse, IngestEnvelope, SelfPreservationGuard,
     collect_once, configured_host_export_node, default_spindle_socket, is_forwarded_host_signal,
@@ -40,6 +40,7 @@ mod alert_inbox;
 mod capabilities;
 mod corpus;
 mod device_memory;
+mod facets;
 mod guide;
 mod ingest_receipt;
 mod live_cursor;
@@ -51,6 +52,7 @@ mod settings;
 mod sovereign;
 mod spindle_otel_mapping;
 mod table;
+mod tui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
@@ -104,8 +106,12 @@ enum Commands {
     IngestAblation(ablation::IngestArgs),
     /// Compute the deterministic pairwise hardware interference matrix from 4-rung ablation records.
     AnalyzeInterference(ablation::AnalyzeArgs),
-    /// Show or export the live edge appliance flight deck, or validate a Dashboard-as-Code file.
+    /// Launch or export the 3-Tier Unified Observability TUI (v1.0.0) and Dashboard-as-Code validator.
     Tui(tui::Args),
+    /// Show or export the live flight deck of an edge appliance.
+    FlightDeck(flight_deck::Args),
+    /// Let a model runtime describe itself, and the model page draws it.
+    Facets(facets::Args),
     /// Evaluate candidate vs. incumbent promotion ratchet, UI responsiveness, and escalation Pareto ranking.
     EvaluateRatchet(moiric_ratchet::Args),
     /// Compare caller-selected dependencies in two portable research views.
@@ -120,7 +126,7 @@ enum Commands {
     Snapshot(SnapshotArgs),
     /// Read an ordered page from the local live metric cursor (JSON only).
     LiveMetrics(live_cursor::Args),
-    /// Query historical ZSTD Parquet + hot RAM ring/live state via DataFusion.
+    /// Query stored Parquet telemetry together with the hot RAM ring and live state.
     Query(QueryArgs),
     /// Traverse causal upstream/downstream lineage around a path, unit, slice, PID, or agent.
     Lineage(LineageArgs),
@@ -197,6 +203,7 @@ struct SnapshotSummary {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 struct SnapshotCounts {
     processes: usize,
+    processes_total: u64,
     cgroups: usize,
     fs_churn: usize,
     units: usize,
@@ -208,6 +215,7 @@ fn summarize_snapshot(snapshot: &HostSnapshot) -> SnapshotSummary {
         hostname: snapshot.hostname.clone(),
         counts: SnapshotCounts {
             processes: snapshot.processes.len(),
+            processes_total: snapshot.processes_total,
             cgroups: snapshot.cgroups.len(),
             fs_churn: snapshot.fs_churn.len(),
             units: snapshot.units.len(),
@@ -345,7 +353,22 @@ fn run() -> Result<(), String> {
         std::process::exit(ablation::run_analyze(args, format, format_flags));
     }
     if let Commands::Tui(args) = &cli.command {
-        std::process::exit(tui::run(args, cli.data_dir.as_deref()));
+        std::process::exit(tui::run(args, || {
+            let (_, profile) = settings::load_profile(cli.config.as_deref())?;
+            let (data_dir, _) = settings::data_dir(&cli, &matches, &profile);
+            let (tmp_dir, _) = settings::tmp_dir(&cli, &matches, &profile)?;
+            Ok((validated_storage_layout(&data_dir)?, tmp_dir))
+        }));
+    }
+    if let Commands::FlightDeck(args) = &cli.command {
+        std::process::exit(flight_deck::run(args, cli.data_dir.as_deref()));
+    }
+    if let Commands::Facets(args) = &cli.command {
+        std::process::exit(facets::run(args, || {
+            let (_, profile) = settings::load_profile(cli.config.as_deref())?;
+            let (data_dir, _) = settings::data_dir(&cli, &matches, &profile);
+            validated_storage_layout(&data_dir)
+        }));
     }
     if let Commands::EvaluateRatchet(args) = &cli.command {
         std::process::exit(moiric_ratchet::run(args, format, format_flags));
@@ -397,6 +420,8 @@ fn run() -> Result<(), String> {
         | Commands::IngestAblation(_)
         | Commands::AnalyzeInterference(_)
         | Commands::Tui(_)
+        | Commands::FlightDeck(_)
+        | Commands::Facets(_)
         | Commands::EvaluateRatchet(_)
         | Commands::Guide(_)
         | Commands::AlertInbox(_)
@@ -513,7 +538,7 @@ fn run() -> Result<(), String> {
                         write_stdout_bytes(&bytes)
                     }
                     OutputFormat::Table => {
-                        print_query_table(&res.domain, &res.rows);
+                        print_query_table(&res);
                         Ok(())
                     }
                 }
@@ -952,8 +977,14 @@ fn print_snapshot_table(s: &HostSnapshot) {
     let _ = table::render_snapshot_table(&mut std::io::stdout(), s);
 }
 
-fn print_query_table(domain: &str, rows: &[serde_json::Value]) {
-    let _ = table::render_query_table(&mut std::io::stdout(), domain, rows);
+fn print_query_table(res: &fabric_query::unified::UnifiedQueryResult) {
+    let columns: Vec<&str> = res
+        .schema
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+    let _ = table::render_query_table(&mut std::io::stdout(), &res.domain, &columns, &res.rows);
 }
 
 fn print_lineage_table(sub: &LineageSubgraph) {
@@ -1372,6 +1403,7 @@ mod tests {
             timestamp_unix_ms: 1234,
             hostname: "node-a".to_owned(),
             processes: vec![Default::default(), Default::default()],
+            processes_total: 900,
             cgroups: vec![Default::default()],
             fs_churn: vec![Default::default(), Default::default(), Default::default()],
             units: vec![
@@ -1387,6 +1419,7 @@ mod tests {
         assert_eq!(summary.timestamp_unix_ms, 1234);
         assert_eq!(summary.hostname, "node-a");
         assert_eq!(summary.counts.processes, 2);
+        assert_eq!(summary.counts.processes_total, 900);
         assert_eq!(summary.counts.cgroups, 1);
         assert_eq!(summary.counts.fs_churn, 3);
         assert_eq!(summary.counts.units, 4);
@@ -1396,6 +1429,6 @@ mod tests {
         assert!(json.get("processes").is_none());
         assert!(json.get("memory").is_none());
         assert!(json.get("self_health").is_none());
-        assert_eq!(json["counts"].as_object().unwrap().len(), 4);
+        assert_eq!(json["counts"].as_object().unwrap().len(), 5);
     }
 }

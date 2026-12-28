@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! The live, read-only source behind `fabric tui`.
+//! The live, read-only source behind `fabric flight-deck`.
 //!
 //! Every file is opened read-only and nothing is created. A reading that can't
 //! be taken stays empty, and the projector shows it as missing.
