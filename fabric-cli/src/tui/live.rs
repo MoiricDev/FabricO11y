@@ -5,9 +5,10 @@
 //! signal nothing collects is marked `no_data` with the reason; it never gets a placeholder value.
 
 use super::world::{self, Facts, Meter, Rates, Unit, World};
-use crate::{fetch_blame, fetch_drift, fetch_snapshot};
+use crate::{facets, fetch_blame, fetch_drift, fetch_snapshot};
 use fabric_app::demo_observability_snapshot;
 use fabric_collect::{DaemonRequest, DaemonResponse, query_running_daemon};
+use fabric_core::facet::{FacetSet, example_facets};
 use fabric_core::{
     AgentSessionRecord, AlertSeverity, BlameReport, BlameResource, ChangeAnnotation, DriftReport,
     GpuDeviceStats, HostGpuRow, HostSnapshot, HostWork, LatencyHistogramQuantiles, MetricPoint,
@@ -177,6 +178,18 @@ impl TuiSource {
         match self {
             Self::Demo => demo_world(),
             Self::Host(host) => build_world(host.read()),
+        }
+        .with_models(self.models(), now_unix_ms())
+    }
+
+    /// Reads what running models say about themselves, which is a few small files.
+    pub fn models(&self) -> Vec<FacetSet> {
+        match self {
+            Self::Demo => vec![demo_model(now_unix_ms())],
+            Self::Host(host) => host.storage.as_ref().map_or_else(
+                |_| Vec::new(),
+                |(layout, _)| facets::read_all(&facets::dir(layout)),
+            ),
         }
     }
 }
@@ -485,6 +498,7 @@ fn build_world(mut inputs: Inputs) -> World {
         meters: host.map_or_else(Vec::new, |h| meters(inputs, h)),
         footprint,
         error: inputs.error.as_deref().map(sanitize_terminal_text),
+        models: Vec::new(),
     }
 }
 
@@ -619,6 +633,26 @@ fn demo_host() -> HostSnapshot {
 }
 
 /// The demo machine, going through the same code as a real one.
+/// A made-up model whose queue backs up for ten seconds out of every thirty.
+fn demo_model(now_ms: i64) -> FacetSet {
+    let mut set = example_facets(now_ms);
+    let t = now_ms.rem_euclid(3_600_000) as f64 / 1_000.0;
+    let rush = (18.0..28.0).contains(&(t % 30.0));
+    for f in &mut set.facets {
+        let wave = 1.0 + 0.06 * (t / 3.0 + f.label.len() as f64).sin();
+        f.value = match f.id.as_str() {
+            "running" if rush => 16.0,
+            "waiting" if rush => 11.0,
+            "first" if rush => 2.9,
+            "cache" if rush => 91.0,
+            "running" => (f.value * wave).round(),
+            "waiting" => f.value,
+            _ => f.value * wave,
+        };
+    }
+    set
+}
+
 fn demo_world() -> World {
     const GIB: f64 = 1_073_741_824.0;
     const MIB: f64 = 1_048_576.0;

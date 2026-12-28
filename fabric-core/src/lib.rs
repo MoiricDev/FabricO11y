@@ -18,6 +18,7 @@ pub mod evidence_manifest {
 pub mod worker_segment {
     pub use fabric_evidence::worker_segment::*;
 }
+pub mod facet;
 pub mod fast_sketch;
 pub mod fleet_engram;
 pub mod guide;

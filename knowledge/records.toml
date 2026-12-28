@@ -788,3 +788,14 @@ date = 2026-12-28
 added_by = "agent"
 human_ratified = false
 related = ["D-0415"]
+
+[[records]]
+id = "D-0417"
+source_path = "knowledge/decisions/D-0417-model-facets.md"
+title = "Model Facets and Solved Layout"
+type = "decision"
+status = "proposed"
+date = 2026-12-28
+added_by = "agent"
+human_ratified = false
+related = ["D-0416"]

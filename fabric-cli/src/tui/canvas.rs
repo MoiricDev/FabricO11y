@@ -29,6 +29,26 @@ fn ink(letter: char) -> Option<Rgb> {
     })
 }
 
+/// Rows of a small digit, three bits each.
+const fn glyph(ch: char) -> [u8; 5] {
+    match ch {
+        '0' => [7, 5, 5, 5, 7],
+        '1' => [2, 6, 2, 2, 7],
+        '2' => [7, 1, 7, 4, 7],
+        '3' => [7, 1, 7, 1, 7],
+        '4' => [5, 5, 7, 1, 1],
+        '5' => [7, 4, 7, 1, 7],
+        '6' => [7, 4, 7, 5, 7],
+        '7' => [7, 1, 1, 1, 1],
+        '8' => [7, 5, 7, 5, 7],
+        '9' => [7, 5, 7, 1, 7],
+        '.' => [0, 0, 0, 0, 2],
+        'k' => [4, 5, 6, 5, 5],
+        '%' => [5, 1, 2, 4, 5],
+        _ => [0; 5],
+    }
+}
+
 impl Canvas {
     #[must_use]
     pub fn new(cols: usize, rows: usize) -> Self {
@@ -64,6 +84,90 @@ impl Canvas {
                 if let Some(color) = ink(letter) {
                     let dx = if mirrored { last - dx } else { dx };
                     self.set(x + dx, y + dy, Some(color));
+                }
+            }
+        }
+    }
+
+    /// Lays `alpha` of a color over what is there.
+    pub fn blend(&mut self, x: i32, y: i32, color: Rgb, alpha: f64) {
+        if let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y))
+            && x < self.width
+            && y < self.height
+            && alpha > 0.0
+        {
+            let pixel = &mut self.pixels[y * self.width + x];
+            *pixel = Some(pixel.unwrap_or(theme::BG_CANVAS).mix(color, alpha));
+        }
+    }
+
+    /// Visits every pixel within `reach` of a point with its offset and distance from it.
+    fn around(
+        &mut self,
+        (cx, cy): (f64, f64),
+        reach: f64,
+        ink: &dyn Fn(f64, f64, f64) -> (Rgb, f64),
+    ) {
+        for y in (cy - reach).floor() as i32..=(cy + reach).ceil() as i32 {
+            for x in (cx - reach).floor() as i32..=(cx + reach).ceil() as i32 {
+                let (dx, dy) = (f64::from(x) + 0.5 - cx, f64::from(y) + 0.5 - cy);
+                let (color, alpha) = ink(dx, dy, dx.hypot(dy));
+                self.blend(x, y, color, alpha);
+            }
+        }
+    }
+
+    /// A filled circle with a soft edge.
+    pub fn disc(&mut self, center: (f64, f64), r: f64, color: Rgb, alpha: f64) {
+        self.around(center, r + 1.0, &|_, _, d| {
+            (color, (r + 0.5 - d).clamp(0.0, 1.0) * alpha)
+        });
+    }
+
+    /// Light that fades out toward `r`.
+    pub fn glow(&mut self, center: (f64, f64), r: f64, color: Rgb, alpha: f64) {
+        self.around(center, r, &|_, _, d| {
+            (color, (1.0 - d / r).max(0.0) * alpha)
+        });
+    }
+
+    /// A soft-edged ring. `lit` gives its strength at each turn, 0 to 1 clockwise from the top.
+    pub fn ring(
+        &mut self,
+        center: (f64, f64),
+        r: f64,
+        thick: f64,
+        color: Rgb,
+        lit: &dyn Fn(f64) -> f64,
+    ) {
+        self.around(center, r + thick, &|dx, dy, d| {
+            let cover = (thick / 2.0 + 0.5 - (d - r).abs()).clamp(0.0, 1.0);
+            if cover == 0.0 {
+                return (color, 0.0);
+            }
+            let turn = (dx.atan2(-dy) / std::f64::consts::TAU).rem_euclid(1.0);
+            (color, cover * lit(turn))
+        });
+    }
+
+    /// One column of a line that goes from one height to the next, with soft ends.
+    pub fn stroke(&mut self, x: i32, (from, to): (f64, f64), color: Rgb) {
+        let (top, bottom) = (from.min(to) - 0.5, from.max(to) + 0.5);
+        for y in top.floor() as i32..=bottom.floor() as i32 {
+            let cover = (bottom.min(f64::from(y) + 1.0) - top.max(f64::from(y))).clamp(0.0, 1.0);
+            self.blend(x, y, color, cover);
+        }
+    }
+
+    /// Digits three by five blocks in size, each block `scale` pixels wide.
+    pub fn digits(&mut self, (x, y): (i32, i32), text: &str, scale: i32, color: Rgb) {
+        for (i, ch) in (0..).zip(text.chars()) {
+            for (row, bits) in (0..).zip(glyph(ch)) {
+                for col in 0..3 {
+                    if bits & (4 >> col) != 0 {
+                        let at = (x + (i * 4 + col) * scale, y + row * scale);
+                        self.rect(at, (scale, scale), color);
+                    }
                 }
             }
         }

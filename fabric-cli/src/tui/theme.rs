@@ -7,6 +7,21 @@ use fabric_core::{AlertSeverity, PanelTelemetry};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
+impl Rgb {
+    /// `share` of the way from this color to `other`.
+    #[must_use]
+    pub fn mix(self, other: Self, share: f64) -> Self {
+        let share = share.clamp(0.0, 1.0);
+        let part =
+            |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * share).round() as u8;
+        Self(
+            part(self.0, other.0),
+            part(self.1, other.1),
+            part(self.2, other.2),
+        )
+    }
+}
+
 // Neutrals cover most of the screen.
 pub const BG_CANVAS: Rgb = Rgb(9, 11, 15); // --canvas
 pub const BG_PANEL: Rgb = Rgb(19, 22, 28); // --surface

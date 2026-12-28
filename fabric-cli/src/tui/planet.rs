@@ -2,7 +2,8 @@
 //! The home view: this machine as a small planet of servers and the gardener who tends them.
 //!
 //! Drawn after the planet on kennedy.mosoti.dev. It is a still picture of one sample. Nothing
-//! moves between samples, so an idle screen costs nothing to keep up.
+//! moves between samples, so an idle screen costs nothing to keep up. The ground is level, because a
+//! gentle curve turns into stairs on a terminal's grid.
 
 use super::canvas::Canvas;
 use super::framebuffer::FrameBuffer;
@@ -140,7 +141,7 @@ pub fn render_planet(fb: &mut FrameBuffer, world: &World, mood: Mood, stage: &St
     let width = cols.saturating_sub(4).min(132);
     let area = ((cols - width) / 2, 1 + scene_h, width, panel_h);
     panel(fb, world, mood, hidden, area);
-    let keys = "←→ pick · enter ask about it · / ask anything · space dashboard · q quit";
+    let keys = "←→ pick · enter ask about it · / ask anything · space the model · q quit";
     let x = (cols.saturating_sub(keys.chars().count())) / 2;
     fb.put_str(
         x,
@@ -185,20 +186,6 @@ fn cast(world: &World, picked: Option<usize>, room: usize) -> (Vec<usize>, usize
     (order, hidden)
 }
 
-/// The planet's outline: a hill that peaks in the middle and falls by `sag` at the edges.
-struct Ground {
-    half: f64,
-    peak: i32,
-    sag: f64,
-}
-
-impl Ground {
-    fn at(&self, x: i32) -> i32 {
-        let far = (f64::from(x) - self.half) / self.half;
-        self.peak + (far * far * self.sag).round() as i32
-    }
-}
-
 fn scene(
     fb: &mut FrameBuffer,
     world: &World,
@@ -214,13 +201,8 @@ fn scene(
     );
     let (width, height) = (cols as i32, rows as i32 * 2);
     let tall = height >= TALL;
-    let sag = (height / 9).min(9) - 1;
-    let ground = Ground {
-        half: f64::from(width) / 2.0,
-        // Two rows of labels go under the lowest point.
-        peak: height - sag - 4 - height / 16,
-        sag: f64::from(sag),
-    };
+    // Two rows of labels go under the ground line.
+    let ground = (height - 4 - height / 12) & !1;
 
     let target = world
         .worst()
@@ -235,18 +217,15 @@ fn scene(
 
     let mut canvas = Canvas::new(cols, rows);
     for (x, y) in STARS {
-        let (x, y) = (x * f64::from(width), y * f64::from(ground.peak));
+        let (x, y) = (x * f64::from(width), y * f64::from(ground));
         canvas.set(x as i32, y as i32, Some(theme::LINE));
     }
     if tall {
         canvas.sprite((width / 8, height / 9), &MOON, false);
         canvas.sprite((width - width / 40 - 21, 2), &DUCK, false);
     }
-    for x in 0..width {
-        let y = ground.at(x);
-        canvas.rect((x, y), (1, height - y), theme::GROUND);
-        canvas.set(x, y, Some(theme::INK_MUTED));
-    }
+    canvas.rect((0, ground), (width, height - ground), theme::GROUND);
+    canvas.rect((0, ground), (width, 1), theme::INK_MUTED);
     let mut placed = Vec::new();
     let model_w = if slot_w < 14 { 11 } else { 13 };
     for (i, &index) in cast.iter().enumerate() {
@@ -256,13 +235,13 @@ fn scene(
             Kind::Collector => world.beat,
             _ => stage.motion.map_or(0, |m| m.phase(&s.name)),
         };
-        models::draw(&mut canvas, (x, ground.at(x)), model_w, tall, s, phase);
+        models::draw(&mut canvas, (x, ground), model_w, tall, s, phase);
         placed.push((x, s, stage.picked == Some(index)));
     }
     let x = center(post);
     gardener(
         &mut canvas,
-        (x, ground.at(x)),
+        (x, ground),
         (mood, world.beat),
         target.is_some_and(|t| t < post),
     );
@@ -274,7 +253,7 @@ fn scene(
     for (x, s, picked) in placed {
         label(
             fb,
-            top + ground.at(x) as usize / 2 + 1,
+            top + ground as usize / 2 + 1,
             x as usize,
             slot_w as usize,
             s,
