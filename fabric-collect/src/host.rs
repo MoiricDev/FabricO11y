@@ -8,6 +8,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Reads host hostname cleanly from `/etc/hostname` or `/proc/sys/kernel/hostname`.
 #[must_use]
@@ -252,14 +255,173 @@ pub fn read_mount_usages() -> Vec<MountUsage> {
     out
 }
 
-/// Reads optional DRM sysfs telemetry without spawning subprocesses.
+/// Reads optional GPU telemetry from DRM sysfs (skipping virtual `simple-framebuffer` cards)
+/// with a 2s-cached `nvidia-smi` fallback when DRM does not report NVIDIA telemetry.
 #[must_use]
 pub fn read_gpu_stats() -> Vec<GpuDeviceStats> {
-    read_gpu_stats_at(Path::new("/sys/class/drm"))
+    merge_drm_and_nvidia_gpus(
+        read_gpu_stats_at(Path::new("/sys/class/drm")),
+        read_nvidia_gpu_stats,
+    )
 }
 
 const MAX_SYSFS_ENTRIES: usize = 128;
 const MAX_SYSFS_VALUE_BYTES: u64 = 128;
+const MAX_NVIDIA_SMI_BYTES: usize = 64 * 1024;
+const NVIDIA_SMI_TTL: Duration = Duration::from_secs(2);
+const NVIDIA_SMI_BINS: [&str; 2] = ["nvidia-smi", "/run/current-system/sw/bin/nvidia-smi"];
+const NVIDIA_SMI_ARGS: [&str; 2] = [
+    "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+    "--format=csv,noheader,nounits",
+];
+
+type NvidiaCache = (Instant, Vec<GpuDeviceStats>);
+
+/// Reads NVIDIA GPU telemetry via `nvidia-smi`, cached for 2 seconds.
+///
+/// Tries `"nvidia-smi"` on `PATH` and then `"/run/current-system/sw/bin/nvidia-smi"` for NixOS
+/// services, returning `Vec::new()` cleanly when absent or failing.
+#[must_use]
+pub fn read_nvidia_gpu_stats() -> Vec<GpuDeviceStats> {
+    static CACHE: OnceLock<Mutex<Option<NvidiaCache>>> = OnceLock::new();
+    let mutex = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    reuse_or_sample_nvidia(&mut guard, Instant::now(), query_nvidia_smi)
+}
+
+fn reuse_or_sample_nvidia(
+    cache: &mut Option<NvidiaCache>,
+    now: Instant,
+    sample: impl FnOnce() -> Vec<GpuDeviceStats>,
+) -> Vec<GpuDeviceStats> {
+    match cache {
+        Some((at, stats)) if now.saturating_duration_since(*at) < NVIDIA_SMI_TTL => stats.clone(),
+        _ => cache.insert((now, sample())).1.clone(),
+    }
+}
+
+fn query_nvidia_smi() -> Vec<GpuDeviceStats> {
+    for bin in NVIDIA_SMI_BINS {
+        let Ok(output) = Command::new(bin)
+            .args(NVIDIA_SMI_ARGS)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if output.status.success() && output.stdout.len() <= MAX_NVIDIA_SMI_BYTES {
+            let text = String::from_utf8_lossy(&output.stdout);
+            return parse_nvidia_smi_csv(&text);
+        }
+        return Vec::new();
+    }
+    Vec::new()
+}
+
+/// Parses `nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits`.
+#[must_use]
+pub fn parse_nvidia_smi_csv(stdout: &str) -> Vec<GpuDeviceStats> {
+    const MIB_BYTES: u64 = 1024 * 1024;
+    let normalize_zero = |v: f64| if v == 0.0 { 0.0 } else { v };
+    let parse_mib = |raw: &str| {
+        raw.trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(|mib| mib.checked_mul(MIB_BYTES))
+    };
+    let parse_busy = |raw: &str| {
+        raw.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+            .map(normalize_zero)
+    };
+    let parse_temp = |raw: &str| {
+        raw.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(normalize_zero)
+    };
+
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        if out.len() >= MAX_SYSFS_ENTRIES {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((idx_raw, rest)) = trimmed.split_once(',') else {
+            continue;
+        };
+        let Ok(idx) = idx_raw.trim().parse::<u32>() else {
+            continue;
+        };
+        let mut tail = rest.rsplitn(5, ',');
+        let (
+            Some(temp_raw),
+            Some(mem_total_raw),
+            Some(mem_used_raw),
+            Some(busy_raw),
+            Some(name_raw),
+        ) = (
+            tail.next(),
+            tail.next(),
+            tail.next(),
+            tail.next(),
+            tail.next(),
+        )
+        else {
+            continue;
+        };
+        if name_raw.trim().is_empty() {
+            continue;
+        }
+        out.push(GpuDeviceStats {
+            card: format!("nvidia{idx}"),
+            vendor: "nvidia".into(),
+            vram_used_bytes: parse_mib(mem_used_raw),
+            vram_total_bytes: parse_mib(mem_total_raw),
+            busy_pct: parse_busy(busy_raw),
+            temperature_c: parse_temp(temp_raw),
+        });
+    }
+    out
+}
+
+fn is_nvidia_vendor(vendor: &str) -> bool {
+    vendor.eq_ignore_ascii_case("0x10de") || vendor.eq_ignore_ascii_case("nvidia")
+}
+
+fn has_gpu_telemetry(g: &GpuDeviceStats) -> bool {
+    g.busy_pct.is_some()
+        || g.vram_used_bytes.is_some()
+        || g.vram_total_bytes.is_some()
+        || g.temperature_c.is_some()
+}
+
+fn merge_drm_and_nvidia_gpus(
+    mut gpus: Vec<GpuDeviceStats>,
+    query_nvidia: impl FnOnce() -> Vec<GpuDeviceStats>,
+) -> Vec<GpuDeviceStats> {
+    if gpus
+        .iter()
+        .any(|g| is_nvidia_vendor(&g.vendor) && has_gpu_telemetry(g))
+    {
+        return gpus;
+    }
+    let nvidia = query_nvidia();
+    if !nvidia.is_empty() {
+        // Drop telemetry-empty NVIDIA DRM stubs (e.g. nvidia-drm exposing only vendor=0x10de)
+        // so discrete NVIDIA cards are neither masked nor double-counted.
+        gpus.retain(|g| !(is_nvidia_vendor(&g.vendor) && !has_gpu_telemetry(g)));
+        gpus.extend(nvidia);
+    }
+    gpus
+}
 
 // Fail closed when the enumeration itself exceeds the bound, so directory
 // iteration order cannot select a different subset of devices or sensors.
@@ -334,6 +496,13 @@ fn read_gpu_stats_at(drm: &Path) -> Vec<GpuDeviceStats> {
         };
         let dev = path.join("device");
         if !dev.exists() {
+            continue;
+        }
+        if fs::read_link(dev.join("driver"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n == "simple-framebuffer"))
+            .unwrap_or(false)
+        {
             continue;
         }
         let vendor = bounded_sysfs_text(&dev.join("vendor")).unwrap_or_else(|| "unknown".into());
@@ -438,5 +607,155 @@ mod gpu_sensor_tests {
             fs::write(root.path().join(format!("extra{i}")), "").unwrap();
         }
         assert!(read_gpu_stats_at(root.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn simple_framebuffer_drm_card_is_skipped_without_affecting_real_cards() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir_in(std::env::var_os("TMPDIR").expect("disk TMPDIR")).unwrap();
+        let fb_dev = root.path().join("card0/device");
+        fs::create_dir_all(&fb_dev).unwrap();
+        symlink(
+            "/sys/bus/platform/drivers/simple-framebuffer",
+            fb_dev.join("driver"),
+        )
+        .unwrap();
+
+        let real_dev = root.path().join("card1/device");
+        fs::create_dir_all(&real_dev).unwrap();
+        symlink("/sys/bus/pci/drivers/amdgpu", real_dev.join("driver")).unwrap();
+        fs::write(real_dev.join("vendor"), "0x1002\n").unwrap();
+        fs::write(real_dev.join("gpu_busy_percent"), "17\n").unwrap();
+
+        let cards = read_gpu_stats_at(root.path());
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].card, "card1");
+        assert_eq!(cards[0].vendor, "0x1002");
+        assert_eq!(cards[0].busy_pct, Some(17.0));
+    }
+
+    #[test]
+    fn parse_nvidia_smi_csv_handles_rtx3050ti_na_multigpu_and_malformed_lines() {
+        let csv = "\
+0, NVIDIA GeForce RTX 3050 Ti Laptop GPU, 0, 0, 4096, 53.28
+1, NVIDIA A100-SXM4-80GB, [N/A], 2048, N/A, [N/A]
+2, NVIDIA L4, 105, -1, 18446744073709551615, NaN
+3, NVIDIA T4, NaN, 512, 15360, inf
+not-an-index, Bad Row, 10, 10, 10, 40
+4, , 10, 10, 10, 40
+5, Short Row, 10, 20
+";
+        let parsed = parse_nvidia_smi_csv(csv);
+        assert_eq!(parsed.len(), 4);
+
+        assert_eq!(
+            parsed[0],
+            GpuDeviceStats {
+                card: "nvidia0".into(),
+                vendor: "nvidia".into(),
+                vram_used_bytes: Some(0),
+                vram_total_bytes: Some(4096 * 1024 * 1024),
+                busy_pct: Some(0.0),
+                temperature_c: Some(53.28),
+            }
+        );
+        assert_eq!(
+            parsed[1],
+            GpuDeviceStats {
+                card: "nvidia1".into(),
+                vendor: "nvidia".into(),
+                vram_used_bytes: Some(2048 * 1024 * 1024),
+                vram_total_bytes: None,
+                busy_pct: None,
+                temperature_c: None,
+            }
+        );
+        assert_eq!(
+            parsed[2],
+            GpuDeviceStats {
+                card: "nvidia2".into(),
+                vendor: "nvidia".into(),
+                vram_used_bytes: None,
+                vram_total_bytes: None,
+                busy_pct: None,
+                temperature_c: None,
+            }
+        );
+        assert_eq!(
+            parsed[3],
+            GpuDeviceStats {
+                card: "nvidia3".into(),
+                vendor: "nvidia".into(),
+                vram_used_bytes: Some(512 * 1024 * 1024),
+                vram_total_bytes: Some(15360 * 1024 * 1024),
+                busy_pct: None,
+                temperature_c: None,
+            }
+        );
+    }
+
+    #[test]
+    fn nvidia_cache_and_drm_merge_prevent_duplicate_discrete_cards() {
+        let start = Instant::now();
+        let mut cache = None;
+        let sample = |card: &str| {
+            vec![GpuDeviceStats {
+                card: card.into(),
+                vendor: "nvidia".into(),
+                busy_pct: Some(33.0),
+                ..GpuDeviceStats::default()
+            }]
+        };
+        let mut calls = 0usize;
+        let first = reuse_or_sample_nvidia(&mut cache, start, || {
+            calls += 1;
+            sample("nvidia0")
+        });
+        let cached = reuse_or_sample_nvidia(&mut cache, start + Duration::from_secs(1), || {
+            calls += 1;
+            sample("nvidia1")
+        });
+        let expired = reuse_or_sample_nvidia(&mut cache, start + NVIDIA_SMI_TTL, || {
+            calls += 1;
+            sample("nvidia1")
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(first[0].card, "nvidia0");
+        assert_eq!(cached[0].card, "nvidia0");
+        assert_eq!(expired[0].card, "nvidia1");
+
+        // DRM stub card (vendor=0x10de, no readings) is replaced by nvidia-smi telemetry, while AMD iGPU stays.
+        let drm = vec![
+            GpuDeviceStats {
+                card: "card1".into(),
+                vendor: "0x1002".into(),
+                busy_pct: Some(5.0),
+                ..GpuDeviceStats::default()
+            },
+            GpuDeviceStats {
+                card: "card2".into(),
+                vendor: "0x10de".into(),
+                ..GpuDeviceStats::default()
+            },
+        ];
+        let merged = merge_drm_and_nvidia_gpus(drm.clone(), || sample("nvidia0"));
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            (merged[0].card.as_str(), merged[1].card.as_str()),
+            ("card1", "nvidia0")
+        );
+
+        // If DRM already reports NVIDIA telemetry, nvidia-smi is not called.
+        let drm_with_nv = vec![GpuDeviceStats {
+            card: "card0".into(),
+            vendor: "0x10de".into(),
+            busy_pct: Some(12.0),
+            ..GpuDeviceStats::default()
+        }];
+        let kept = merge_drm_and_nvidia_gpus(drm_with_nv, || panic!("must not query nvidia-smi"));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].card, "card0");
     }
 }
