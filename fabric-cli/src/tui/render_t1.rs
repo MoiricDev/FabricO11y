@@ -26,7 +26,7 @@ pub fn render_tier1(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, perspect
         snap.region,
         snap.service
     );
-    fb.put_str(0, 0, cols, &h1, theme::ACCENT_CYAN, theme::BG_HEADER, true);
+    fb.put_str(0, 0, cols, &h1, theme::INK_PRIMARY, theme::BG_HEADER, true);
     fb.put_str(
         0,
         1,
@@ -57,7 +57,7 @@ pub fn render_tier1(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, perspect
             top_h,
             &panel.title,
             theme::BORDER_FOCUS,
-            theme::ACCENT_CYAN,
+            theme::INK_PRIMARY,
             theme::BG_PANEL,
         );
         let inner_w = panel_w.saturating_sub(4);
@@ -131,6 +131,7 @@ pub fn render_tier1(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, perspect
                     inner_w,
                     chart_h,
                     &panel.series,
+                    panel.scale_max,
                     &markers,
                     sev_fg,
                     theme::BG_PANEL,
@@ -192,7 +193,7 @@ pub fn render_tier1(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, perspect
                 bot_y + 1,
                 left_w - 4,
                 hdr,
-                theme::ACCENT_AI,
+                theme::INK_PRIMARY,
                 theme::BG_PANEL,
                 true,
             );
@@ -237,7 +238,7 @@ pub fn render_tier1(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, perspect
                 bot_y + 1,
                 left_w - 4,
                 hdr,
-                theme::ACCENT_CYAN,
+                theme::INK_PRIMARY,
                 theme::BG_PANEL,
                 true,
             );
@@ -273,7 +274,7 @@ pub fn render_tier1(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, perspect
                 bot_y + 1,
                 left_w - 4,
                 hdr,
-                theme::ACCENT_CYAN,
+                theme::INK_PRIMARY,
                 theme::BG_PANEL,
                 true,
             );

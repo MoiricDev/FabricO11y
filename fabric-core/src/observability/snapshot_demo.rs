@@ -26,6 +26,7 @@ fn mk_panel(
         subtitle: subtitle.into(),
         severity,
         series: series.to_vec(),
+        scale_max: None,
         heatmap_rows: Vec::new(),
         heatmap_labels: Vec::new(),
         histogram,

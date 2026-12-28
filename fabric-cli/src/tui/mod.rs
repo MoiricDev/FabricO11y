@@ -1,15 +1,18 @@
 #![forbid(unsafe_code)]
-//! `fabric tui` — 3-Tier Progressive Disclosure Unified Observability TUI (`v1.0.0`).
+//! `fabric tui`: a planet of servers at a glance, then three tiers of panels behind it.
 
+mod canvas;
 pub mod framebuffer;
 pub mod interactive;
 pub mod live;
+mod planet;
 pub mod png_export;
 pub mod render_t0;
 pub mod render_t1;
 pub mod render_t2;
 mod render_t2_views;
 pub mod theme;
+mod world;
 
 use clap::Args as ClapArgs;
 use fabric_app::{
@@ -20,6 +23,7 @@ use fabric_core::StorageLayout;
 use fabric_store::ObservabilityBusStore;
 use framebuffer::FrameBuffer;
 use live::TuiSource;
+use planet::render_planet;
 use png_export::encode_framebuffer_png;
 use render_t0::render_tier0;
 use render_t1::render_tier1;
@@ -29,12 +33,14 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
+use world::Gardener;
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
-    /// Progressive disclosure tier: 0 (System Vital Signs), 1 (Perspective), or 2 (Diagnostic).
-    #[arg(long, default_value_t = 0)]
-    pub tier: u8,
+    /// Panel tier: 0 (System Vital Signs), 1 (Perspective), or 2 (Diagnostic). Omit it for the
+    /// home view, where every server on the planet is a part of this machine.
+    #[arg(long)]
+    pub tier: Option<u8>,
     /// Tier 1 perspective: reliability, ai-ml, platform, infra, or o11y.
     #[arg(long, default_value = "reliability")]
     pub perspective: String,
@@ -101,7 +107,7 @@ pub fn run(
         return run_fault_matrix(receipt_path, data_dir);
     }
 
-    if args.tier > 2 {
+    if args.tier.is_some_and(|tier| tier > 2) {
         return emit_json_error("obs-invalid-tier", "tier must be 0, 1, or 2", 2);
     }
     let Some(perspective) = Perspective::parse(&args.perspective) else {
@@ -114,10 +120,10 @@ pub fn run(
     let cols = args.cols.clamp(80, 240);
     let rows = args.rows.clamp(30, 120);
 
-    let source = if args.demo {
+    let mut source = if args.demo {
         TuiSource::Demo
     } else {
-        TuiSource::Host(storage())
+        TuiSource::host(storage())
     };
 
     if args.interactive {
@@ -128,20 +134,19 @@ pub fn run(
             args.selected_row.min(4),
             cols,
             rows,
-            &source,
+            &mut source,
         );
     }
 
-    let snap = source.load();
-
     match args.format.as_str() {
         "json" => {
+            let snap = source.load();
             let envelope = json!({
                 "schema_version": "fabric.cli.v1",
                 "command": "tui",
                 "ok": true,
                 "data": {
-                    "tier": args.tier,
+                    "tier": args.tier.unwrap_or(0),
                     "perspective": perspective.as_str(),
                     "drilldown": args.drilldown,
                     "cols": cols,
@@ -158,10 +163,13 @@ pub fn run(
         "ansi" | "png" => {
             let mut fb = FrameBuffer::new(cols, rows);
             match args.tier {
-                0 => render_tier0(&mut fb, &snap, args.selected_row.min(4)),
-                1 => render_tier1(&mut fb, &snap, perspective),
-                2 => render_tier2(&mut fb, &snap, drilldown),
-                _ => return emit_json_error("obs-invalid-tier", "tier must be 0, 1, or 2", 2),
+                None => {
+                    let world = source.load_world();
+                    render_planet(&mut fb, &world, Gardener::glance(&world));
+                }
+                Some(0) => render_tier0(&mut fb, &source.load(), args.selected_row.min(4)),
+                Some(1) => render_tier1(&mut fb, &source.load(), perspective),
+                Some(_) => render_tier2(&mut fb, &source.load(), drilldown),
             }
             if args.format == "png" {
                 write_output(args.output.as_deref(), &encode_framebuffer_png(&fb))

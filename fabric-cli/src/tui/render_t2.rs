@@ -57,7 +57,7 @@ pub fn render_tier2(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, kind: Dr
         snap.env,
         snap.region
     );
-    fb.put_str(0, 0, cols, &h1, theme::ACCENT_CYAN, theme::BG_HEADER, true);
+    fb.put_str(0, 0, cols, &h1, theme::INK_PRIMARY, theme::BG_HEADER, true);
     fb.put_str(
         0,
         1,
@@ -80,7 +80,7 @@ pub fn render_tier2(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, kind: Dr
         top_h,
         kind.title(),
         theme::BORDER_FOCUS,
-        theme::ACCENT_CYAN,
+        theme::INK_PRIMARY,
         theme::BG_PANEL,
     );
 
@@ -129,7 +129,7 @@ pub fn render_tier2(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, kind: Dr
             snap.env,
             snap.region
         ),
-        theme::ACCENT_CYAN,
+        theme::INK_PRIMARY,
         theme::BG_PANEL,
         true,
     );
@@ -164,7 +164,7 @@ pub fn render_tier2(fb: &mut FrameBuffer, snap: &ObservabilitySnapshot, kind: Dr
         10,
         bot_y + 8,
         '█',
-        theme::ACCENT_CYAN,
+        theme::INK_PRIMARY,
         theme::BG_PANEL,
         false,
     );
