@@ -1,6 +1,8 @@
 //! Kernel PSI, memory/swap/zram0, mount utilization (`statvfs`), and optional GPU sysfs readers.
 
-use fabric_core::{GpuDeviceStats, MemorySnapshot, MountUsage, PsiMetrics, PsiResource, ZramStats};
+use fabric_core::{
+    GpuDeviceStats, HostWork, MemorySnapshot, MountUsage, PsiMetrics, PsiResource, ZramStats,
+};
 use rustix::fs::statvfs;
 use std::collections::BTreeSet;
 use std::fs;
@@ -68,6 +70,58 @@ fn parse_psi_line(line: &str) -> PsiResource {
         }
     }
     res
+}
+
+/// Reads the CPU and physical disk counters. A file that cannot be read leaves zeros.
+#[must_use]
+pub fn read_host_work() -> HostWork {
+    let mut work = fs::read_to_string("/proc/stat")
+        .map(|stat| parse_cpu_ticks(&stat))
+        .unwrap_or_default();
+    if let Ok(stats) = fs::read_to_string("/proc/diskstats") {
+        (work.disk_read_bytes, work.disk_write_bytes) = sum_disk_bytes(&stats, |name| {
+            // Partitions, loop devices, zram, and device-mapper volumes have no `device` link.
+            Path::new("/sys/block").join(name).join("device").exists()
+        });
+    }
+    work
+}
+
+fn parse_cpu_ticks(stat: &str) -> HostWork {
+    let mut work = HostWork::default();
+    for line in stat.lines().take_while(|line| line.starts_with("cpu")) {
+        if !line.starts_with("cpu ") {
+            work.cpus += 1;
+            continue;
+        }
+        // user nice system idle iowait irq softirq steal; guest time is already part of user.
+        for (i, ticks) in line.split_whitespace().skip(1).take(8).enumerate() {
+            let ticks = ticks.parse::<u64>().unwrap_or(0);
+            work.cpu_total_ticks += ticks;
+            if !matches!(i, 3 | 4) {
+                work.cpu_busy_ticks += ticks;
+            }
+        }
+    }
+    work
+}
+
+/// Bytes read and written by the devices `physical` accepts.
+fn sum_disk_bytes(stats: &str, physical: impl Fn(&str) -> bool) -> (u64, u64) {
+    const SECTOR_BYTES: u64 = 512;
+    let (mut read, mut written) = (0, 0);
+    for line in stats.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let sectors = |i: usize| fields.get(i).and_then(|f| f.parse::<u64>().ok());
+        if let (Some(name), Some(r), Some(w)) = (fields.get(2), sectors(5), sectors(9))
+            && r + w > 0
+            && physical(name)
+        {
+            read += r * SECTOR_BYTES;
+            written += w * SECTOR_BYTES;
+        }
+    }
+    (read, written)
 }
 
 /// Reads `/proc/meminfo` and `/sys/block/zram0/mm_stat`.
@@ -323,6 +377,21 @@ pub fn resolve_mount_point(path: &Path, mounts: &[MountUsage]) -> String {
 #[cfg(test)]
 mod gpu_sensor_tests {
     use super::*;
+
+    #[test]
+    fn work_counters_split_busy_from_idle_and_skip_stacked_disks() {
+        let stat = "cpu  10 1 5 80 4 2 3 1 7 0\ncpu0 1 0\ncpu1 1 0\nintr 9\n";
+        let work = parse_cpu_ticks(stat);
+        assert_eq!(
+            (work.cpus, work.cpu_busy_ticks, work.cpu_total_ticks),
+            (2, 22, 106)
+        );
+        let disks = "259 0 nvme0n1 9 0 100 1 9 0 50 1 0\n259 1 nvme0n1p1 9 0 100 1 9 0 50 1 0\n253 0 dm-0 9 0 100 1 9 0 50 1 0\nshort line\n";
+        assert_eq!(
+            sum_disk_bytes(disks, |name| name == "nvme0n1"),
+            (51_200, 25_600)
+        );
+    }
 
     #[test]
     fn bounded_amdgpu_temperature_reports_only_qualified_values() {
