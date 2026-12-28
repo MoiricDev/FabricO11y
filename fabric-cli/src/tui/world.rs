@@ -9,7 +9,7 @@ use fabric_core::{
     AlertSeverity, GpuDeviceStats, HostSnapshot, MountUsage, ProcessSample, SnapshotSource,
     sanitize_terminal_text,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 const MAX_MOUNTS: usize = 4;
 const MAX_FAILED_UNITS: usize = 2;
@@ -37,15 +37,77 @@ pub struct Trouble {
     pub ask: String,
 }
 
+/// What a server stands for, which decides how it looks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// A failed service.
+    #[default]
+    Unit,
+    Gpu,
+    Model,
+    Memory,
+    Cpu,
+    DiskIo,
+    Mount,
+    Agent,
+    /// Fabric's own daemon.
+    Collector,
+}
+
+/// What two samples in a row say about the pace of work.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Rates {
+    /// Busy share of all CPUs, 0 to 100.
+    pub cpu_busy: Option<f64>,
+    /// Bytes per second read from and written to physical disks.
+    pub disk: Option<(f64, f64)>,
+    /// CPUs' worth of work per process: 1.0 is one CPU fully busy.
+    pub cores: HashMap<u32, f64>,
+    /// Change in available memory, in bytes per second.
+    pub memory: f64,
+    /// Bytes per second by which each mount's use grew.
+    pub growth: HashMap<String, f64>,
+}
+
+impl Rates {
+    #[must_use]
+    pub fn cores_of(&self, pids: impl IntoIterator<Item = u32>) -> f64 {
+        pids.into_iter().filter_map(|p| self.cores.get(&p)).sum()
+    }
+}
+
+/// The readings behind the picture, kept to answer questions about it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Facts {
+    pub host: HostSnapshot,
+    pub rates: Rates,
+    /// Bytes per second by which each mount grew across the whole window, when that window is
+    /// long enough to say.
+    pub trends: BTreeMap<String, f64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Server {
+    pub kind: Kind,
     pub name: String,
     pub value: String,
     /// How full or busy it is, 0 to 100. `None` when it has no natural limit.
     pub load: Option<u8>,
+    /// How hard it is working right now, 0 to 100, which sets how fast its model moves.
+    pub motion: u8,
     /// Present, but nothing reports on it.
     pub asleep: bool,
     pub trouble: Option<Trouble>,
+}
+
+/// What a meter counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Unit {
+    /// Hundredths of a percent.
+    #[default]
+    Share,
+    Bytes,
+    BytesPerSecond,
 }
 
 /// One line of recent history on a fixed scale.
@@ -56,9 +118,23 @@ pub struct Meter {
     pub series: Vec<u64>,
     /// The value that fills the meter.
     pub full: u64,
+    pub unit: Unit,
+    /// The lowest and highest of every sample in the window, including ones between two bars.
+    pub range: Option<(u64, u64)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl Meter {
+    #[must_use]
+    pub fn format(&self, value: u64) -> String {
+        match self.unit {
+            Unit::Share => format!("{}%", (value + 50) / 100),
+            Unit::Bytes => bytes(value),
+            Unit::BytesPerSecond => rate(value as f64),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct World {
     pub source: SnapshotSource,
     pub hostname: String,
@@ -69,6 +145,25 @@ pub struct World {
     pub footprint: String,
     /// Why the host could not be read.
     pub error: Option<String>,
+    /// Counts the collector's samples, so its model stops when it does.
+    pub beat: u32,
+    pub facts: Option<Box<Facts>>,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self {
+            source: SnapshotSource::Unavailable,
+            hostname: String::new(),
+            clock: String::new(),
+            servers: Vec::new(),
+            meters: Vec::new(),
+            footprint: String::new(),
+            error: None,
+            beat: 0,
+            facts: None,
+        }
+    }
 }
 
 impl World {
@@ -187,34 +282,50 @@ pub fn advice(world: &World) -> Option<String> {
 
 /// One server for each part of the machine, hardware first.
 #[must_use]
-pub fn servers(host: &HostSnapshot, daemon: bool, now_ms: i64) -> Vec<Server> {
+pub fn servers(host: &HostSnapshot, rates: &Rates, daemon: bool, now_ms: i64) -> Vec<Server> {
     let mut out: Vec<Server> = host
         .gpus
         .iter()
         .map(|g| gpu(g, host.gpus.len() > 1))
         .collect();
-    out.extend(model_servers(&host.processes));
-    out.push(memory(host));
-    out.push(pressure(
+    out.extend(model_servers(&host.processes, rates));
+    out.push(memory(host, rates));
+    let mut cpu = pressure(
+        Kind::Cpu,
         "cpu",
         host.psi.cpu_some.avg10,
         (60.0, 90.0),
         "cpu",
-    ));
-    out.push(pressure(
+    );
+    if let Some(busy) = rates.cpu_busy {
+        cpu.value = format!("{busy:.0}% busy");
+        (cpu.load, cpu.motion) = (Some(whole(busy)), whole(busy));
+    }
+    out.push(cpu);
+    let mut disk = pressure(
+        Kind::DiskIo,
         "disk io",
         host.psi.io_some.avg10,
         (10.0, 40.0),
         "memory",
-    ));
-    out.extend(mounts(&host.mounts));
-    let mut agents: BTreeMap<&str, u64> = BTreeMap::new();
-    for a in host.agents.iter().filter(|a| a.agent_name != "fabric") {
-        *agents.entry(&a.agent_name).or_default() += a.rss_bytes;
+    );
+    if let Some((read, written)) = rates.disk {
+        disk.value = rate(read + written);
+        disk.motion = flow(read + written);
     }
-    out.extend(agents.into_iter().map(|(name, rss)| Server {
+    out.push(disk);
+    out.extend(mounts(&host.mounts, rates));
+    let mut agents: BTreeMap<&str, (u64, f64)> = BTreeMap::new();
+    for a in host.agents.iter().filter(|a| a.agent_name != "fabric") {
+        let sum = agents.entry(&a.agent_name).or_default();
+        sum.0 += a.rss_bytes;
+        sum.1 += rates.cores_of(a.pids.iter().copied());
+    }
+    out.extend(agents.into_iter().map(|(name, (rss, cores))| Server {
+        kind: Kind::Agent,
         name: name.into(),
         value: bytes(rss),
+        motion: whole(cores * 100.0),
         ..Server::default()
     }));
     let failed = host.units.iter().filter(|u| u.active_state == "failed");
@@ -263,6 +374,7 @@ fn gpu(g: &GpuDeviceStats, several: bool) -> Server {
         })
     });
     Server {
+        kind: Kind::Gpu,
         asleep: value.is_empty(),
         value: if value.is_empty() {
             "no readings".into()
@@ -270,13 +382,14 @@ fn gpu(g: &GpuDeviceStats, several: bool) -> Server {
             value.join(" ")
         },
         load: g.busy_pct.map(whole),
+        motion: g.busy_pct.map_or(0, whole),
         trouble: hot,
         name,
     }
 }
 
 /// The model server a process belongs to, from its executable or the script an interpreter runs.
-fn model_server(p: &ProcessSample) -> Option<&'static str> {
+pub fn model_server(p: &ProcessSample) -> Option<&'static str> {
     let base = |arg: &str| {
         arg.rsplit('/')
             .next()
@@ -302,24 +415,30 @@ fn model_server(p: &ProcessSample) -> Option<&'static str> {
         .find(|&known| comm == known || first == known || script.as_deref() == Some(known))
 }
 
-fn model_servers(processes: &[ProcessSample]) -> impl Iterator<Item = Server> {
-    let mut found: BTreeMap<&'static str, u64> = BTreeMap::new();
+fn model_servers(processes: &[ProcessSample], rates: &Rates) -> impl Iterator<Item = Server> {
+    let mut found: BTreeMap<&'static str, (u64, f64)> = BTreeMap::new();
     for p in processes {
         if let Some(name) = model_server(p) {
-            *found.entry(name).or_default() += p.rss_bytes;
+            let sum = found.entry(name).or_default();
+            sum.0 += p.rss_bytes;
+            sum.1 += rates.cores_of([p.pid]);
         }
     }
-    found.into_iter().map(|(name, rss)| Server {
+    found.into_iter().map(|(name, (rss, cores))| Server {
+        kind: Kind::Model,
         name: name.into(),
         value: bytes(rss),
+        // Serving from a GPU still keeps about one CPU busy, so one is full speed.
+        motion: whole(cores * 100.0),
         ..Server::default()
     })
 }
 
-fn memory(host: &HostSnapshot) -> Server {
+fn memory(host: &HostSnapshot, rates: &Rates) -> Server {
     let m = &host.memory;
     if m.mem_total_bytes == 0 {
         return Server {
+            kind: Kind::Memory,
             name: "memory".into(),
             value: "no readings".into(),
             asleep: true,
@@ -331,9 +450,11 @@ fn memory(host: &HostSnapshot) -> Server {
     let stalled = host.psi.memory_some.avg10;
     let severity = above(used, 90.0, 95.0).max(above(stalled, 10.0, 40.0));
     Server {
+        kind: Kind::Memory,
         name: "memory".into(),
         value: format!("{free} free"),
         load: Some(whole(used)),
+        motion: flow(rates.memory.abs()),
         trouble: severity.map(|severity| Trouble {
             severity,
             complaint: if above(used, 90.0, 95.0).is_some() {
@@ -349,11 +470,13 @@ fn memory(host: &HostSnapshot) -> Server {
 }
 
 /// Share of time some program was waiting on a resource.
-fn pressure(name: &str, stalled: f64, limits: (f64, f64), blame: &str) -> Server {
+fn pressure(kind: Kind, name: &str, stalled: f64, limits: (f64, f64), blame: &str) -> Server {
     Server {
+        kind,
         name: name.into(),
         value: format!("{stalled:.0}% wait"),
         load: Some(whole(stalled)),
+        motion: 0,
         trouble: above(stalled, limits.0, limits.1).map(|severity| Trouble {
             severity,
             complaint: format!("Programs spend {stalled:.0}% of their time waiting for {name}."),
@@ -364,7 +487,7 @@ fn pressure(name: &str, stalled: f64, limits: (f64, f64), blame: &str) -> Server
     }
 }
 
-fn mounts(mounts: &[MountUsage]) -> impl Iterator<Item = Server> {
+fn mounts(mounts: &[MountUsage], rates: &Rates) -> impl Iterator<Item = Server> {
     // Subvolumes and bind mounts of one filesystem report the same numbers.
     let mut distinct: Vec<&MountUsage> = Vec::new();
     for m in mounts.iter().filter(|m| m.total_bytes > 0) {
@@ -377,9 +500,11 @@ fn mounts(mounts: &[MountUsage]) -> impl Iterator<Item = Server> {
     }
     distinct.sort_by(|a, b| b.used_pct.total_cmp(&a.used_pct));
     distinct.into_iter().take(MAX_MOUNTS).map(|m| Server {
+        kind: Kind::Mount,
         name: m.mount_point.clone(),
         value: format!("{:.0}% full", m.used_pct),
         load: Some(whole(m.used_pct)),
+        motion: flow(rates.growth.get(&m.mount_point).copied().unwrap_or(0.0)),
         trouble: above(m.used_pct, 90.0, 97.0).map(|severity| Trouble {
             severity,
             complaint: format!(
@@ -398,6 +523,7 @@ fn mounts(mounts: &[MountUsage]) -> impl Iterator<Item = Server> {
 fn collector(host: &HostSnapshot, daemon: bool, now_ms: i64) -> Server {
     let age_s = (now_ms - host.timestamp_unix_ms).max(0) / 1_000;
     Server {
+        kind: Kind::Collector,
         name: "fabric".into(),
         value: if daemon {
             bytes(host.self_health.rss_bytes)
@@ -405,6 +531,7 @@ fn collector(host: &HostSnapshot, daemon: bool, now_ms: i64) -> Server {
             "not running".into()
         },
         load: None,
+        motion: 0,
         asleep: !daemon,
         trouble: above(age_s as f64, 15.0, 60.0)
             .filter(|_| daemon)
@@ -429,6 +556,27 @@ fn above(value: f64, ticket: f64, page: f64) -> Option<AlertSeverity> {
 
 fn whole(pct: f64) -> u8 {
     pct.clamp(0.0, 100.0).round() as u8
+}
+
+/// Pace for a flow of bytes. Rates span many orders of magnitude, so each tenfold step above
+/// 100 kB/s adds a quarter, and less than that counts as rest.
+fn flow(bytes_per_second: f64) -> u8 {
+    if bytes_per_second < 1e5 {
+        0
+    } else {
+        whole((bytes_per_second / 1e5).log10() * 25.0 + 5.0)
+    }
+}
+
+#[must_use]
+pub fn rate(bytes_per_second: f64) -> String {
+    if bytes_per_second < 1024.0 {
+        "idle".into()
+    } else if bytes_per_second < 1024.0 * 1024.0 {
+        format!("{:.0}K/s", bytes_per_second / 1024.0)
+    } else {
+        format!("{}/s", bytes(bytes_per_second as u64))
+    }
 }
 
 #[must_use]
@@ -458,12 +606,8 @@ mod tests {
     fn world(host: &HostSnapshot, source: SnapshotSource) -> World {
         World {
             source,
-            hostname: "box".into(),
-            clock: String::new(),
-            servers: servers(host, source == SnapshotSource::Daemon, 0),
-            meters: Vec::new(),
-            footprint: String::new(),
-            error: None,
+            servers: servers(host, &Rates::default(), source == SnapshotSource::Daemon, 0),
+            ..World::default()
         }
     }
 
@@ -574,6 +718,29 @@ mod tests {
         let mut again = host.mounts[0].clone();
         again.mount_point = "/home".into();
         host.mounts.push(again);
-        assert_eq!(mounts(&host.mounts).count(), 1);
+        assert_eq!(mounts(&host.mounts, &Rates::default()).count(), 1);
+    }
+
+    #[test]
+    fn models_move_with_their_own_reading() {
+        let mut host = full_disk();
+        host.agents = vec![fabric_core::AgentSessionRecord {
+            agent_name: "codex".into(),
+            pids: vec![7],
+            ..Default::default()
+        }];
+        let rates = Rates {
+            cpu_busy: Some(37.0),
+            disk: Some((0.0, 1e8)),
+            cores: HashMap::from([(7, 0.5)]),
+            ..Rates::default()
+        };
+        let motion = |rates: &Rates, name: &str| {
+            let all = servers(&host, rates, true, 0);
+            all.iter().find(|s| s.name == name).unwrap().motion
+        };
+        let names = ["cpu", "disk io", "codex", "/data", "memory"];
+        assert_eq!(names.map(|n| motion(&rates, n)), [37, 80, 50, 0, 0]);
+        assert_eq!(names.map(|n| motion(&Rates::default(), n)), [0; 5]);
     }
 }

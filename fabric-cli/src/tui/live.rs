@@ -4,20 +4,21 @@
 //! Every value comes from the collector daemon, an on-demand host sample, or stored Parquet. A
 //! signal nothing collects is marked `no_data` with the reason; it never gets a placeholder value.
 
-use super::world::{self, Meter, World};
-use crate::{fetch_drift, fetch_snapshot};
+use super::world::{self, Facts, Meter, Rates, Unit, World};
+use crate::{fetch_blame, fetch_drift, fetch_snapshot};
 use fabric_app::demo_observability_snapshot;
 use fabric_collect::{DaemonRequest, DaemonResponse, query_running_daemon};
 use fabric_core::{
-    AgentSessionRecord, AlertSeverity, ChangeAnnotation, DriftReport, GpuDeviceStats, HostGpuRow,
-    HostSnapshot, LatencyHistogramQuantiles, MetricPoint, MountUsage, ObservabilitySnapshot,
-    PanelTelemetry, Perspective, ProcessSample, SERIES_GAP, SnapshotSource, StorageLayout,
-    TraceSpanRow, format_rfc3339_ns, sanitize_terminal_text,
+    AgentSessionRecord, AlertSeverity, BlameReport, BlameResource, ChangeAnnotation, DriftReport,
+    GpuDeviceStats, HostGpuRow, HostSnapshot, HostWork, LatencyHistogramQuantiles, MetricPoint,
+    MountUsage, ObservabilitySnapshot, PanelTelemetry, Perspective, ProcessSample, SERIES_GAP,
+    SnapshotSource, StorageLayout, TraceSpanRow, format_rfc3339_ns, sanitize_terminal_text,
 };
+use fabric_graph::CausalGraph;
 use fabric_query::unified::{QueryDomain, UnifiedQuerySpec, execute_unified_query_sync};
 use fabric_store::{ObservabilityBusStore, now_unix_ms};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 const WINDOW_MS: i64 = 15 * 60 * 1_000;
@@ -34,7 +35,24 @@ const MOUNT_USED: &str = "host.mount.used_bytes";
 const SLICE_MEMORY: &str = "cgroup.slice.memory_current_bytes";
 const GPU_BUSY: &str = "gpu.busy";
 const COLLECT_DURATION: &str = "fabric.collect.duration_ms";
-const HISTORY_METRICS: [&str; 6] = [
+const CPU_BUSY_TICKS: &str = "host.cpu.busy_ticks";
+const CPU_TOTAL_TICKS: &str = "host.cpu.total_ticks";
+const DISK_READ: &str = "host.disk.read_bytes";
+const DISK_WRITTEN: &str = "host.disk.write_bytes";
+/// Counters whose rates the home view shows.
+const COUNTERS: [&str; 4] = [CPU_BUSY_TICKS, CPU_TOTAL_TICKS, DISK_READ, DISK_WRITTEN];
+/// Rates worked out here from pairs of counter points. They are never stored.
+const CPU_BUSY: &str = "derived.cpu.busy_pct";
+const DISK_RATE: &str = "derived.disk.bytes_per_second";
+/// Growth over less time than this says little about where a disk is heading.
+const MIN_TREND_MS: i64 = 5 * 60 * 1_000;
+/// Disk charts never zoom in further than this, so background noise looks like noise.
+const MIN_DISK_SCALE: u64 = 10 << 20;
+const HISTORY_METRICS: [&str; 10] = [
+    CPU_BUSY_TICKS,
+    CPU_TOTAL_TICKS,
+    DISK_READ,
+    DISK_WRITTEN,
     MEM_AVAILABLE,
     MEM_PRESSURE,
     MOUNT_USED,
@@ -54,6 +72,79 @@ pub struct HostSource {
     /// Resolved storage layout and temporary directory, or why they could not be resolved.
     storage: Result<(StorageLayout, PathBuf), String>,
     history: Vec<MetricPoint>,
+    before: Option<Sample>,
+    rates: Rates,
+}
+
+/// The counters of one host sample.
+struct Sample {
+    at_ms: i64,
+    host: HostWork,
+    memory: u64,
+    ticks: HashMap<u32, u64>,
+    mounts: HashMap<String, u64>,
+}
+
+impl Sample {
+    fn of(h: &HostSnapshot) -> Self {
+        Self {
+            at_ms: h.timestamp_unix_ms,
+            host: h.work,
+            memory: h.memory.mem_available_bytes,
+            ticks: h
+                .processes
+                .iter()
+                .map(|p| (p.pid, p.cpu_time_ticks))
+                .collect(),
+            mounts: h
+                .mounts
+                .iter()
+                .map(|m| (m.mount_point.clone(), m.used_bytes))
+                .collect(),
+        }
+    }
+
+    /// What happened between `self` and the later sample `now`.
+    fn rates_until(&self, now: &Self) -> Rates {
+        let seconds = (now.at_ms - self.at_ms) as f64 / 1_000.0;
+        if seconds <= 0.0 {
+            return Rates::default();
+        }
+        let total = now
+            .host
+            .cpu_total_ticks
+            .saturating_sub(self.host.cpu_total_ticks) as f64;
+        // A counter that went backwards belongs to another boot or a reused process id.
+        let since = |after: u64, before: u64| after.checked_sub(before).map(|d| d as f64);
+        let share = |ticks: f64| ticks / total;
+        Rates {
+            cpu_busy: since(now.host.cpu_busy_ticks, self.host.cpu_busy_ticks)
+                .filter(|_| total > 0.0)
+                .map(|d| share(d) * 100.0),
+            disk: since(now.host.disk_read_bytes, self.host.disk_read_bytes)
+                .zip(since(now.host.disk_write_bytes, self.host.disk_write_bytes))
+                .filter(|_| now.host.cpus > 0)
+                .map(|(r, w)| (r / seconds, w / seconds)),
+            cores: now
+                .ticks
+                .iter()
+                .filter(|_| total > 0.0)
+                .filter_map(|(pid, after)| {
+                    let ticks = since(*after, *self.ticks.get(pid)?)?;
+                    Some((*pid, share(ticks) * f64::from(now.host.cpus)))
+                })
+                .collect(),
+            memory: (now.memory as f64 - self.memory as f64) / seconds,
+            growth: now
+                .mounts
+                .iter()
+                .filter_map(|(mount, after)| {
+                    let grown = *after as f64 - *self.mounts.get(mount)? as f64;
+                    Some((mount.clone(), (grown / seconds).max(0.0)))
+                })
+                .collect(),
+        }
+    }
 }
 
 impl TuiSource {
@@ -62,6 +153,8 @@ impl TuiSource {
         Self::Host(Box::new(HostSource {
             storage,
             history: Vec::new(),
+            before: None,
+            rates: Rates::default(),
         }))
     }
 
@@ -83,7 +176,23 @@ impl TuiSource {
     pub fn load_world(&mut self) -> World {
         match self {
             Self::Demo => demo_world(),
-            Self::Host(host) => build_world(&host.read()),
+            Self::Host(host) => build_world(host.read()),
+        }
+    }
+}
+
+impl TuiSource {
+    /// Ranks who uses a resource, as `fabric blame` does.
+    pub fn blame(&self, resource: &BlameResource) -> Result<BlameReport, String> {
+        match self {
+            Self::Demo => {
+                let host = demo_host();
+                Ok(CausalGraph::from_snapshot(&host, &[]).blame(resource, &host))
+            }
+            Self::Host(host) => {
+                let (layout, tmp_dir) = host.storage.as_ref().map_err(Clone::clone)?;
+                fetch_blame(layout, tmp_dir, resource)
+            }
         }
     }
 }
@@ -133,12 +242,25 @@ impl HostSource {
             Ok(host) => (Some(host), None),
             Err(err) => (None, Some(err)),
         };
+        if let Some(h) = &host {
+            let now = Sample::of(h);
+            match &self.before {
+                // The same sample again says nothing new about the pace.
+                Some(before) if before.at_ms == now.at_ms => {}
+                Some(before) => {
+                    self.rates = before.rates_until(&now);
+                    self.before = Some(now);
+                }
+                None => self.before = Some(now),
+            }
+        }
         Inputs {
             now_ms,
             daemon,
             host,
             error,
             metrics: self.history.clone(),
+            rates: self.rates.clone(),
             ..Inputs::default()
         }
     }
@@ -176,6 +298,7 @@ struct Inputs {
     drift: Option<DriftReport>,
     error: Option<String>,
     metrics: Vec<MetricPoint>,
+    rates: Rates,
     spans: Vec<Span>,
     latest_log: Option<String>,
     annotations: Vec<ChangeAnnotation>,
@@ -253,7 +376,77 @@ fn int(row: &Value, key: &str) -> i64 {
     row[key].as_i64().unwrap_or_default()
 }
 
-fn build_world(inputs: &Inputs) -> World {
+/// Turns pairs of neighboring counter points into rates over time.
+fn derived_rates(metrics: &[MetricPoint]) -> Vec<MetricPoint> {
+    let mut samples: BTreeMap<i64, [Option<f64>; COUNTERS.len()]> = BTreeMap::new();
+    for p in metrics {
+        if let Some(i) = COUNTERS.iter().position(|name| *name == p.name) {
+            samples.entry(p.timestamp_ms).or_default()[i] = Some(p.value);
+        }
+    }
+    let samples: Vec<_> = samples.into_iter().collect();
+    let mut out = Vec::new();
+    for pair in samples.windows(2) {
+        let [(from_ms, before), (at_ms, after)] = pair else {
+            continue;
+        };
+        let since = |i: usize| Some(after[i]? - before[i]?).filter(|d: &f64| *d >= 0.0);
+        let mut push = |name: &str, value: f64| {
+            out.push(MetricPoint {
+                timestamp_ms: *at_ms,
+                name: name.into(),
+                value,
+                ..MetricPoint::default()
+            });
+        };
+        if let (Some(busy), Some(total)) = (since(0), since(1))
+            && total > 0.0
+        {
+            push(CPU_BUSY, busy / total * 100.0);
+        }
+        if let (Some(read), Some(written)) = (since(2), since(3)) {
+            push(
+                DISK_RATE,
+                (read + written) * 1_000.0 / (at_ms - from_ms) as f64,
+            );
+        }
+    }
+    out
+}
+
+/// How fast each mount grew across the window, for mounts watched long enough.
+fn mount_trends(metrics: &[MetricPoint]) -> BTreeMap<String, f64> {
+    let mut ends: BTreeMap<&str, [(i64, f64); 2]> = BTreeMap::new();
+    for p in metrics.iter().filter(|p| p.name == MOUNT_USED) {
+        let at = (p.timestamp_ms, p.value);
+        let [first, last] = ends.entry(&p.unit).or_insert([at, at]);
+        if at.0 < first.0 {
+            *first = at;
+        }
+        if at.0 > last.0 {
+            *last = at;
+        }
+    }
+    ends.into_iter()
+        .filter(|(_, [first, last])| last.0 - first.0 >= MIN_TREND_MS)
+        .map(|(mount, [first, last])| {
+            let seconds = (last.0 - first.0) as f64 / 1_000.0;
+            (mount.to_owned(), (last.1 - first.1) / seconds)
+        })
+        .collect()
+}
+
+fn build_world(mut inputs: Inputs) -> World {
+    let rates = derived_rates(&inputs.metrics);
+    let latest = |name: &str| rates.iter().rfind(|p| p.name == name).map(|p| p.value);
+    // A single picture has no earlier sample of its own, but the daemon's history does.
+    inputs.rates.cpu_busy = inputs.rates.cpu_busy.or_else(|| latest(CPU_BUSY));
+    inputs.rates.disk = inputs
+        .rates
+        .disk
+        .or_else(|| latest(DISK_RATE).map(|total| (total, 0.0)));
+    inputs.metrics.extend(rates);
+    let inputs = &inputs;
     let host = inputs.host.as_ref();
     let clock = format_rfc3339_ns(inputs.now_ms.saturating_mul(1_000_000))
         .and_then(|t| t.get(11..16).map(|hm| format!("{hm} UTC")))
@@ -276,10 +469,18 @@ fn build_world(inputs: &Inputs) -> World {
     };
     World {
         source: source(inputs),
+        beat: host.map_or(0, |h| (h.timestamp_unix_ms / 1_000) as u32),
+        facts: host.map(|h| {
+            Box::new(Facts {
+                host: h.clone(),
+                rates: inputs.rates.clone(),
+                trends: mount_trends(&inputs.metrics),
+            })
+        }),
         hostname: host.map_or_else(String::new, |h| sanitize_terminal_text(&h.hostname)),
         clock,
         servers: host.map_or_else(Vec::new, |h| {
-            world::servers(h, inputs.daemon, inputs.now_ms)
+            world::servers(h, &inputs.rates, inputs.daemon, inputs.now_ms)
         }),
         meters: host.map_or_else(Vec::new, |h| meters(inputs, h)),
         footprint,
@@ -289,44 +490,81 @@ fn build_world(inputs: &Inputs) -> World {
 
 /// History for the home view. Each meter has a fixed full scale, so a small change looks small.
 fn meters(inputs: &Inputs, h: &HostSnapshot) -> Vec<Meter> {
+    let start = inputs.now_ms - WINDOW_MS;
+    let meter = |label, metric: &str, now: String, scale: f64, full, unit| {
+        let seen = || {
+            inputs
+                .metrics
+                .iter()
+                .filter(|p| p.name == metric)
+                .filter(|p| (start..=inputs.now_ms).contains(&p.timestamp_ms))
+                .map(|p| (p.value * scale).max(0.0) as u64)
+        };
+        Meter {
+            label,
+            now,
+            // The highest value per bar, so a short burst still shows.
+            series: bucketed(inputs, metric, scale, |_| true, |kept, new| new.1 > kept.1),
+            full,
+            unit,
+            range: seen().min().zip(seen().max()),
+        }
+    };
     let mut out = Vec::new();
     // Several cards share one metric name, so only a single card has an unambiguous history.
     if let [g] = h.gpus.as_slice()
         && let Some(busy) = g.busy_pct
     {
-        out.push(Meter {
-            label: "gpu",
-            now: format!("{busy:.0}%"),
-            series: series(inputs, GPU_BUSY, 1.0, |_| true),
-            full: 100,
-        });
+        let now = format!("{busy:.0}%");
+        out.push(meter("gpu", GPU_BUSY, now, 100.0, 10_000, Unit::Share));
+    }
+    if let Some(busy) = inputs.rates.cpu_busy {
+        let now = format!("{busy:.0}%");
+        out.push(meter("cpu", CPU_BUSY, now, 100.0, 10_000, Unit::Share));
     }
     let total = h.memory.mem_total_bytes;
     if total > 0 {
         let used = |available: u64| total.saturating_sub(available);
-        out.push(Meter {
-            label: "memory",
-            now: format!("{:.0}%", percent(used(h.memory.mem_available_bytes), total)),
-            series: series(inputs, MEM_AVAILABLE, 1.0, |_| true)
-                .into_iter()
-                .map(|v| if v == SERIES_GAP { v } else { used(v) })
-                .collect(),
-            full: total,
-        });
+        let now = format!("{:.0}%", percent(used(h.memory.mem_available_bytes), total));
+        let mut memory = meter("memory", MEM_AVAILABLE, now, 1.0, total, Unit::Bytes);
+        // Read as memory in use, whose peak is the lowest amount available.
+        memory.series = bucketed(
+            inputs,
+            MEM_AVAILABLE,
+            1.0,
+            |_| true,
+            |kept, new| new.1 < kept.1,
+        );
+        for v in memory.series.iter_mut().filter(|v| **v != SERIES_GAP) {
+            *v = used(*v);
+        }
+        memory.range = memory.range.map(|(low, high)| (used(high), used(low)));
+        out.push(memory);
     }
-    out.push(Meter {
-        label: "mem wait",
-        now: format!("{:.0}%", h.psi.memory_some.avg10),
-        series: series(inputs, MEM_PRESSURE, 100.0, |_| true),
-        full: 10_000,
-    });
+    if let Some((read, written)) = inputs.rates.disk {
+        let now = world::rate(read + written);
+        let mut disk = meter("disk io", DISK_RATE, now, 1.0, 0, Unit::BytesPerSecond);
+        disk.full = disk.range.map_or(0, |(_, high)| high).max(MIN_DISK_SCALE);
+        out.push(disk);
+    }
+    let now = format!("{:.0}%", h.psi.memory_some.avg10);
+    let full = 10_000;
+    out.push(meter(
+        "mem wait",
+        MEM_PRESSURE,
+        now,
+        100.0,
+        full,
+        Unit::Share,
+    ));
     out
 }
 
-/// A made-up machine for `--demo`, going through the same code as a real one.
-fn demo_world() -> World {
+const DEMO_NOW_MS: i64 = 1_797_528_000_000;
+
+/// A made-up machine for `--demo`.
+fn demo_host() -> HostSnapshot {
     const GIB: u64 = 1 << 30;
-    let now_ms = 1_797_528_000_000;
     let mount = |mount_point: &str, total: u64, used: u64| MountUsage {
         mount_point: mount_point.into(),
         total_bytes: total * GIB,
@@ -335,8 +573,16 @@ fn demo_world() -> World {
         used_pct: percent(used, total),
         ..MountUsage::default()
     };
+    let process = |pid: u32, comm: &str, mib: u64| ProcessSample {
+        pid,
+        comm: comm.into(),
+        cmdline: comm.into(),
+        slice: "app.slice".into(),
+        rss_bytes: mib << 20,
+        ..ProcessSample::default()
+    };
     let mut host = HostSnapshot {
-        timestamp_unix_ms: now_ms - 1_000,
+        timestamp_unix_ms: DEMO_NOW_MS - 1_000,
         hostname: "demo-box".into(),
         gpus: vec![GpuDeviceStats {
             card: "card0".into(),
@@ -346,14 +592,18 @@ fn demo_world() -> World {
             temperature_c: Some(71.0),
             ..GpuDeviceStats::default()
         }],
-        processes: vec![ProcessSample {
-            comm: "llama-server".into(),
-            cmdline: "llama-server".into(),
-            rss_bytes: 6 * GIB,
-            ..ProcessSample::default()
-        }],
+        processes: vec![
+            process(4_101, "llama-server", 6_144),
+            process(5_220, "firefox", 4_710),
+            process(6_034, "rust-analyzer", 3_280),
+            process(6_120, "codex", 1_024),
+            process(1_702, "postgres", 890),
+            process(2_044, "gnome-shell", 612),
+        ],
+        processes_total: 6,
         agents: vec![AgentSessionRecord {
             agent_name: "codex".into(),
+            pids: vec![6_120],
             rss_bytes: GIB,
             ..AgentSessionRecord::default()
         }],
@@ -362,32 +612,70 @@ fn demo_world() -> World {
     };
     host.memory.mem_total_bytes = 64 * GIB;
     host.memory.mem_available_bytes = 38 * GIB;
-    host.psi.cpu_some.avg10 = 12.0;
+    host.work.cpus = 16;
+    host.psi.cpu_some.avg10 = 2.0;
     host.self_health.rss_bytes = 11 << 20;
-    let metrics = (0..SERIES_BUCKETS as i64)
-        .flat_map(|i| {
-            let wave = ((i as f64) / 6.0).sin();
+    host
+}
+
+/// The demo machine, going through the same code as a real one.
+fn demo_world() -> World {
+    const GIB: f64 = 1_073_741_824.0;
+    const MIB: f64 = 1_048_576.0;
+    const STEP_MS: i64 = 15_000;
+    let points = SERIES_BUCKETS as i64;
+    let (mut busy, mut read) = (0.0, 0.0);
+    let mut metrics = Vec::new();
+    for i in 0..points {
+        let wave = (i as f64 / 6.0).sin();
+        busy += 0.31 + 0.12 * wave;
+        read += (70.0 + 55.0 * (i as f64 / 3.0).cos()) * MIB * 15.0;
+        metrics.extend(
             [
                 (GPU_BUSY, 70.0 + wave * 25.0),
-                (MEM_AVAILABLE, (38.0 - wave * 3.0) * GIB as f64),
+                (MEM_AVAILABLE, (38.0 - wave * 3.0) * GIB),
                 (MEM_PRESSURE, 0.0),
                 (COLLECT_DURATION, 6.0),
+                (CPU_BUSY_TICKS, busy),
+                (CPU_TOTAL_TICKS, (i + 1) as f64),
+                (DISK_READ, read),
+                (DISK_WRITTEN, 0.0),
             ]
             .map(|(name, value)| MetricPoint {
-                timestamp_ms: now_ms - i * 15_000,
+                timestamp_ms: DEMO_NOW_MS - (points - 1 - i) * STEP_MS,
                 name: name.into(),
                 value,
                 ..MetricPoint::default()
-            })
-        })
-        .collect();
+            }),
+        );
+        // The download that is filling /models.
+        metrics.push(MetricPoint {
+            timestamp_ms: DEMO_NOW_MS - (points - 1 - i) * STEP_MS,
+            name: MOUNT_USED.into(),
+            unit: "/models".into(),
+            value: 1_960.0 * GIB - (points - 1 - i) as f64 * 15.0 * 60.0 * MIB,
+            ..MetricPoint::default()
+        });
+    }
     World {
         source: SnapshotSource::Demo,
-        ..build_world(&Inputs {
-            now_ms,
+        ..build_world(Inputs {
+            now_ms: DEMO_NOW_MS,
             daemon: true,
-            host: Some(host),
+            host: Some(demo_host()),
             metrics,
+            rates: Rates {
+                cores: HashMap::from([
+                    (4_101, 1.0),
+                    (5_220, 0.6),
+                    (6_034, 2.4),
+                    (6_120, 0.35),
+                    (1_702, 0.1),
+                ]),
+                memory: 2e6,
+                growth: HashMap::from([("/models".into(), 60.0 * MIB)]),
+                ..Rates::default()
+            },
             ..Inputs::default()
         })
     }
@@ -546,6 +834,18 @@ fn series(
     scale: f64,
     keep: impl Fn(&MetricPoint) -> bool,
 ) -> Vec<u64> {
+    bucketed(inputs, name, scale, keep, |kept, new| new.0 >= kept.0)
+}
+
+/// Splits the window into equal buckets and keeps one `(time, value)` in each: the first, unless
+/// `prefer` picks the newer one over the one kept so far.
+fn bucketed(
+    inputs: &Inputs,
+    name: &str,
+    scale: f64,
+    keep: impl Fn(&MetricPoint) -> bool,
+    prefer: impl Fn((i64, u64), (i64, u64)) -> bool,
+) -> Vec<u64> {
     let start = inputs.now_ms - WINDOW_MS;
     let mut buckets: Vec<Option<(i64, u64)>> = vec![None; SERIES_BUCKETS];
     for p in &inputs.metrics {
@@ -554,8 +854,9 @@ fn series(
         }
         let idx = ((p.timestamp_ms - start) as usize * SERIES_BUCKETS / WINDOW_MS as usize)
             .min(SERIES_BUCKETS - 1);
-        if buckets[idx].is_none_or(|(at, _)| p.timestamp_ms >= at) {
-            buckets[idx] = Some((p.timestamp_ms, (p.value * scale).max(0.0) as u64));
+        let new = (p.timestamp_ms, (p.value * scale).max(0.0) as u64);
+        if buckets[idx].is_none_or(|kept| prefer(kept, new)) {
+            buckets[idx] = Some(new);
         }
     }
     if buckets.iter().all(Option::is_none) {
@@ -1115,6 +1416,86 @@ mod tests {
         assert_eq!((out[0], out[SERIES_BUCKETS - 1]), (5, 9));
         assert!(out[1..SERIES_BUCKETS - 1].iter().all(|v| *v == SERIES_GAP));
         assert!(series(&inputs, GPU_BUSY, 1.0, |_| true).is_empty());
+    }
+
+    #[test]
+    fn rates_come_from_two_samples_and_survive_a_counter_reset() {
+        let sample = |at_ms, busy, total, read, ticks| Sample {
+            at_ms,
+            host: HostWork {
+                cpus: 4,
+                cpu_busy_ticks: busy,
+                cpu_total_ticks: total,
+                disk_read_bytes: read,
+                disk_write_bytes: 0,
+            },
+            memory: 0,
+            ticks: HashMap::from([(1, ticks), (2, 5)]),
+            mounts: HashMap::from([("/".into(), read)]),
+        };
+        let first = sample(0, 100, 1_000, 0, 10);
+        let rates = first.rates_until(&sample(2_000, 300, 1_800, 4_000, 210));
+        assert_eq!(rates.cpu_busy, Some(25.0));
+        assert_eq!(rates.disk, Some((2_000.0, 0.0)));
+        assert_eq!((rates.cores[&1], rates.cores[&2]), (1.0, 0.0));
+        assert_eq!(rates.growth["/"], 2_000.0);
+        // Another boot, or the same sample twice, claims nothing.
+        let reset = sample(1, 100, 1_000, 9, 10).rates_until(&sample(2_000, 1, 10, 1, 0));
+        assert_eq!((reset.cpu_busy, reset.disk), (None, None));
+        assert!(reset.cores.is_empty());
+        assert_eq!(first.rates_until(&first), Rates::default());
+    }
+
+    #[test]
+    fn counter_history_becomes_rates_and_disks_need_time_for_a_trend() {
+        let point = |at_ms, name: &str, value| MetricPoint {
+            timestamp_ms: at_ms,
+            name: name.into(),
+            unit: "/data".into(),
+            value,
+            ..MetricPoint::default()
+        };
+        let metrics = [
+            point(0, CPU_BUSY_TICKS, 0.0),
+            point(0, CPU_TOTAL_TICKS, 0.0),
+            point(2_000, CPU_BUSY_TICKS, 50.0),
+            point(2_000, CPU_TOTAL_TICKS, 200.0),
+        ];
+        let rates = derived_rates(&metrics);
+        assert_eq!(rates.len(), 1);
+        assert_eq!((rates[0].name.as_str(), rates[0].value), (CPU_BUSY, 25.0));
+        let used = [
+            point(MIN_TREND_MS, MOUNT_USED, 600.0),
+            point(0, MOUNT_USED, 0.0),
+        ];
+        assert_eq!(mount_trends(&used)["/data"], 2.0);
+        assert!(mount_trends(&used[..1]).is_empty());
+    }
+
+    #[test]
+    fn a_burst_between_two_bars_still_shows() {
+        // Eight seconds of samples, all in one bar: quiet, a burst, and quiet again.
+        let metrics = [(8_000, 0.0), (6_000, 0.0), (4_000, 2e9), (2_000, 2e9)]
+            .iter()
+            .flat_map(|&(age_ms, value)| {
+                [(DISK_READ, value), (DISK_WRITTEN, 0.0)].map(|(name, value)| MetricPoint {
+                    timestamp_ms: NOW_MS - age_ms,
+                    name: name.into(),
+                    value,
+                    ..MetricPoint::default()
+                })
+            })
+            .collect();
+        let world = build_world(Inputs {
+            now_ms: NOW_MS,
+            host: Some(host()),
+            metrics,
+            ..Inputs::default()
+        });
+        let disk = world.meters.iter().find(|m| m.label == "disk io").unwrap();
+        assert_eq!(disk.now, "idle");
+        assert_eq!(disk.range, Some((0, 1_000_000_000)));
+        assert_eq!(disk.series.last(), Some(&1_000_000_000));
     }
 
     #[test]
