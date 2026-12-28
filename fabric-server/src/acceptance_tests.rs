@@ -1050,8 +1050,12 @@ fn first_cursor_page_detects_missing_chain_and_allows_sparse_scopes() {
         matches!(exchange(&address, OTHER, &page("other")), Response::PlanPage { page } if page.decisions.len() == 1)
     );
     let db = rusqlite::Connection::open(config.storage.join("canonical.sqlite")).unwrap();
-    db.execute_batch("CREATE TEMP TABLE saved_decisions AS SELECT * FROM plan_decision;")
-        .unwrap();
+    // The running server waits 100 ms for the ledger. A synced commit here can hold
+    // the exclusive lock longer than that on a slow disk and stop the server.
+    db.execute_batch(
+        "PRAGMA synchronous=OFF; CREATE TEMP TABLE saved_decisions AS SELECT * FROM plan_decision;",
+    )
+    .unwrap();
     for id in ids {
         db.execute("DELETE FROM plan_decision WHERE id=?1", [id])
             .unwrap();
