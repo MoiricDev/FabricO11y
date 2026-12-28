@@ -3479,4 +3479,25 @@ mod tests {
             2
         );
     }
+
+    #[test]
+    fn catalog_commit_gate_matches_60s_cadence_and_pressure_overrides() {
+        let min_interval = Duration::from_secs(60);
+        // Tick 1 always commits.
+        assert!(should_commit_catalog_cycle(1, false, false, Duration::ZERO, min_interval));
+        // Ticks 2..29 at 2s intervals without scheduled flush or pressure must not commit.
+        for tick in 2..30u64 {
+            assert!(!should_commit_catalog_cycle(
+                tick,
+                false,
+                false,
+                Duration::from_secs(tick * 2),
+                min_interval,
+            ));
+        }
+        // Scheduled OLAP flush, cgroup pressure, or >= 60s elapsed commits.
+        assert!(should_commit_catalog_cycle(5, true, false, Duration::from_secs(2), min_interval));
+        assert!(should_commit_catalog_cycle(5, false, true, Duration::from_secs(2), min_interval));
+        assert!(should_commit_catalog_cycle(31, false, false, min_interval, min_interval));
+    }
 }

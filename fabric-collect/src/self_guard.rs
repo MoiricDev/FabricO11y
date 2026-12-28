@@ -238,4 +238,12 @@ mod tests {
         let _dir = fs::read_dir("/tmp").ok();
         assert_eq!(inspect_self_fds().1, 0);
     }
+
+    #[test]
+    fn parses_proc_self_io_write_bytes_cleanly() {
+        let sample = "rchar: 12345\nwchar: 67890\nread_bytes: 4096\nwrite_bytes: 256160000\ncancelled_write_bytes: 0\n";
+        assert_eq!(parse_proc_io_write_bytes(sample), Some(256_160_000));
+        assert_eq!(parse_proc_io_write_bytes("rchar: 1\n"), None);
+        assert_eq!(parse_proc_io_write_bytes("write_bytes: not_a_num\n"), None);
+    }
 }
