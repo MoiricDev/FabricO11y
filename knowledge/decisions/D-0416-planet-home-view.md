@@ -20,6 +20,7 @@ The owner runs FabricO11y on a personal inference server and asked for a dashboa
 ## Alternatives Considered
 
 - **Animate the scene continuously, as the site does:** Rejected. Decorative motion would cost CPU on a machine whose job is inference, and it would say nothing about the machine.
+- **Curve the planet's ground:** Superseded by [D-0417](D-0417-model-facets.md). A gentle curve turns into stairs on a terminal's grid.
 - **Terminal image protocols:** Rejected. They draw smoother art, but only in some terminals, and each frame would resend whole images.
 - **Answer questions with a local model:** Deferred. It would add load to the inference server being watched.
 - **Stop refreshing when unfocused:** Rejected. A dashboard on a second monitor is visible without focus.

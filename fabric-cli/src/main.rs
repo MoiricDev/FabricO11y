@@ -39,6 +39,7 @@ mod alert_inbox;
 mod capabilities;
 mod corpus;
 mod device_memory;
+mod facets;
 mod guide;
 mod ingest_receipt;
 mod live_cursor;
@@ -106,6 +107,8 @@ enum Commands {
     AnalyzeInterference(ablation::AnalyzeArgs),
     /// Launch or export the 3-Tier Unified Observability TUI (v1.0.0) and Dashboard-as-Code validator.
     Tui(tui::Args),
+    /// Let a model runtime describe itself, and the model page draws it.
+    Facets(facets::Args),
     /// Evaluate candidate vs. incumbent promotion ratchet, UI responsiveness, and escalation Pareto ranking.
     EvaluateRatchet(moiric_ratchet::Args),
     /// Compare caller-selected dependencies in two portable research views.
@@ -354,6 +357,13 @@ fn run() -> Result<(), String> {
             Ok((validated_storage_layout(&data_dir)?, tmp_dir))
         }));
     }
+    if let Commands::Facets(args) = &cli.command {
+        std::process::exit(facets::run(args, || {
+            let (_, profile) = settings::load_profile(cli.config.as_deref())?;
+            let (data_dir, _) = settings::data_dir(&cli, &matches, &profile);
+            validated_storage_layout(&data_dir)
+        }));
+    }
     if let Commands::EvaluateRatchet(args) = &cli.command {
         std::process::exit(moiric_ratchet::run(args, format, format_flags));
     }
@@ -404,6 +414,7 @@ fn run() -> Result<(), String> {
         | Commands::IngestAblation(_)
         | Commands::AnalyzeInterference(_)
         | Commands::Tui(_)
+        | Commands::Facets(_)
         | Commands::EvaluateRatchet(_)
         | Commands::Guide(_)
         | Commands::AlertInbox(_)

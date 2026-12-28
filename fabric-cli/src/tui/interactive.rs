@@ -9,6 +9,7 @@ use super::deck::render_deck;
 use super::framebuffer::FrameBuffer;
 use super::keys::{Key, parse};
 use super::live::TuiSource;
+use super::model_page::{Models, render_model};
 use super::motion::{Motion, TICK};
 use super::planet::{Stage, render_planet};
 use super::render_t0::render_tier0;
@@ -17,19 +18,24 @@ use super::render_t2::{DrilldownKind, render_tier2};
 use super::world::{Gardener, Mood, World};
 use fabric_app::Perspective;
 use fabric_core::ObservabilitySnapshot;
+use fabric_store::now_unix_ms;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::io::{self, Write};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 const REFRESH: Duration = Duration::from_secs(2);
+/// How often the model page reads the model's facets.
+const MODEL_REFRESH: Duration = Duration::from_millis(500);
 /// Refresh while the terminal says another window has the focus.
 const REFRESH_UNFOCUSED: Duration = Duration::from_secs(10);
 
 /// The view on screen. Going back leads home.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum View {
+pub enum View {
     Home,
+    /// The running model, from the facets its runtime describes.
+    Model,
     /// Large charts of what this host measured.
     Deck,
     Tier(u8),
@@ -38,7 +44,7 @@ enum View {
 impl View {
     const fn back(self) -> Self {
         match self {
-            Self::Home | Self::Deck | Self::Tier(0) => Self::Home,
+            Self::Home | Self::Model | Self::Deck | Self::Tier(0) => Self::Home,
             Self::Tier(tier) => Self::Tier(tier - 1),
         }
     }
@@ -116,7 +122,7 @@ fn drilldown_for_perspective(p: Perspective) -> DrilldownKind {
 
 /// Runs the live interactive raw-mode TUI until `q` or `Ctrl-C`.
 pub fn run_interactive(
-    initial_tier: Option<u8>,
+    first: Option<View>,
     initial_perspective: Perspective,
     initial_drilldown: DrilldownKind,
     initial_row: usize,
@@ -127,7 +133,8 @@ pub fn run_interactive(
     let _guard = RawTtyGuard::enter();
     let started = Instant::now();
     let mut screen = Screen {
-        view: initial_tier.map_or(View::Home, |tier| View::Tier(tier.min(2))),
+        view: first.unwrap_or(View::Home),
+        models: Models::default(),
         perspective: initial_perspective,
         drilldown: initial_drilldown,
         selected_row: initial_row.min(4),
@@ -140,6 +147,8 @@ pub fn run_interactive(
     let mut motion = Motion::default();
     let mut loaded: Option<Loaded> = None;
     let mut last_refresh = started;
+    let mut last_models = started;
+    let mut last_step = started;
     let mut shown: Option<FrameBuffer> = None;
     let mut dirty = true;
     let mut stdout = io::stdout();
@@ -150,8 +159,10 @@ pub fn run_interactive(
         let tick = (started.elapsed().as_millis() / TICK.as_millis()) as u64;
         let fits = matches!(
             (&loaded, screen.view),
-            (Some(Loaded::World(..)), View::Home | View::Deck)
-                | (Some(Loaded::Panels(_)), View::Tier(_))
+            (
+                Some(Loaded::World(..)),
+                View::Home | View::Model | View::Deck
+            ) | (Some(Loaded::Panels(_)), View::Tier(_))
         );
         if !fits || last_refresh.elapsed() >= every {
             loaded = Some(if matches!(screen.view, View::Tier(_)) {
@@ -160,15 +171,33 @@ pub fn run_interactive(
                 let world = source.load_world();
                 let mood = gardener.look(&world);
                 motion.retune(&world, tick);
+                screen.models.observe(world.models.clone(), now_unix_ms());
+                last_models = Instant::now();
                 Loaded::World(Box::new(world), mood)
             });
             last_refresh = Instant::now();
             dirty = true;
         }
-        // Nothing moves while the planet is out of view, unfocused, or told to hold still.
-        let moving = focused && !screen.still && screen.view == View::Home;
+        // Between host samples the model's own readings are cheap to follow.
+        let watching = screen.view == View::Model;
+        if watching && focused && last_models.elapsed() >= MODEL_REFRESH {
+            screen.models.observe(source.models(), now_unix_ms());
+            last_models = Instant::now();
+            dirty = true;
+        }
+        // Nothing moves while it is out of view, unfocused, or told to hold still.
+        let lively = focused && !screen.still;
+        let moving = lively && screen.view == View::Home;
         if moving && motion.advance(tick) {
             dirty = true;
+        }
+        let mut gliding = lively && watching;
+        if gliding && last_step.elapsed() >= TICK {
+            // After a pause the picture picks up where it was instead of catching up.
+            let dt = last_step.elapsed().min(TICK * 2).as_secs_f64();
+            gliding = screen.models.step(dt);
+            dirty |= gliding;
+            last_step = Instant::now();
         }
         if dirty {
             let (cols, rows) = query_tty_size(fallback_cols, fallback_rows);
@@ -186,6 +215,12 @@ pub fn run_interactive(
         if moving && let Some(due) = motion.next() {
             let due = TICK.saturating_mul(u32::try_from(due).unwrap_or(u32::MAX));
             wait = wait.min(due.saturating_sub(started.elapsed()));
+        }
+        if watching && focused {
+            wait = wait.min(MODEL_REFRESH.saturating_sub(last_models.elapsed()));
+        }
+        if gliding {
+            wait = wait.min(TICK.saturating_sub(last_step.elapsed()));
         }
         let Some(n) = wait_for_input(wait, &mut key_buf) else {
             return 0;
@@ -213,6 +248,14 @@ pub fn run_interactive(
                     if let Some(Loaded::World(world, _)) = &loaded {
                         let picked = screen.picked.or_else(|| world.worst());
                         let about = picked.and_then(|i| world.servers.get(i));
+                        // A model that describes itself has a page of its own.
+                        if let Some(s) = about
+                            && world.models.iter().any(|m| m.model == s.name)
+                        {
+                            screen.models.show(&s.name);
+                            screen.view = View::Model;
+                            continue;
+                        }
                         let question = about.map_or("status", |s| s.name.as_str());
                         screen.ask(question, world, source);
                     }
@@ -221,6 +264,9 @@ pub fn run_interactive(
                     if let Some(Loaded::World(world, _)) = &loaded {
                         screen.pick(key == Key::Right, world.servers.len());
                     }
+                }
+                Key::Left | Key::Right if screen.view == View::Model => {
+                    screen.models.turn(key == Key::Right);
                 }
                 key => screen.navigate(key),
             }
@@ -256,6 +302,7 @@ struct Screen {
     /// Holds every model still.
     still: bool,
     console: Console,
+    models: Models,
 }
 
 impl Screen {
@@ -270,6 +317,9 @@ impl Screen {
         let mut fb = FrameBuffer::new(cols.max(80), rows.max(24));
         match (loaded, self.view) {
             (Some(Loaded::World(world, _)), View::Deck) => render_deck(&mut fb, world),
+            (Some(Loaded::World(world, _)), View::Model) => {
+                render_model(&mut fb, world, &self.models);
+            }
             (Some(Loaded::World(world, mood)), _) => {
                 let stage = Stage {
                     motion: Some(motion),
@@ -298,6 +348,7 @@ impl Screen {
         self.console.open = reply.open.is_none();
         match reply.open {
             Some(Page::Dashboard) => self.view = View::Deck,
+            Some(Page::Model) => self.view = View::Model,
             Some(Page::Panels) => self.view = View::Tier(0),
             Some(Page::Host) => self.drill(DrilldownKind::HostGpu),
             Some(Page::Traces) => self.drill(DrilldownKind::Trace),
@@ -342,19 +393,20 @@ impl Screen {
     fn navigate(&mut self, key: Key) {
         match key {
             Key::Char('/' | '?' | ':') => {
-                // Questions are about the live readings, which only these two views hold.
+                // Questions are about the live readings, which the panels do not hold.
                 if matches!(self.view, View::Tier(_)) {
                     self.view = View::Home;
                 }
                 self.console.open = true;
             }
             Key::Char(' ') => {
-                self.view = if self.view == View::Deck {
-                    View::Home
-                } else {
-                    View::Deck
+                self.view = match self.view {
+                    View::Home if !self.models.is_empty() => View::Model,
+                    View::Deck => View::Home,
+                    _ => View::Deck,
                 };
             }
+            Key::Char('m' | 'M') => self.view = View::Model,
             Key::Char('p' | 'P') => self.still = !self.still,
             Key::Char('0') => self.view = View::Tier(0),
             Key::Char(c @ '1'..='5') => self.area(c as usize - '1' as usize),

@@ -5,6 +5,7 @@
 //! lists what can be asked, because a guess would look just like a measurement.
 
 use super::world::{Facts, Kind, Meter, World, bytes, model_server, rate};
+use fabric_core::facet::Facet;
 use fabric_core::{BlameReport, BlameResource, MountUsage};
 use std::collections::BTreeMap;
 
@@ -34,6 +35,7 @@ pub enum Line {
 pub enum Page {
     Dashboard,
     Panels,
+    Model,
     Host,
     Traces,
 }
@@ -65,6 +67,11 @@ pub fn answer(question: &str, world: &World, blame: Blame<'_>) -> Reply {
     }
     if any(&["help", "commands"]) {
         return say(help());
+    }
+    // What a model says about itself comes first, since it needs no host reading.
+    let about = facets_asked(&words, world);
+    if !about.is_empty() {
+        return say(about);
     }
     let Some(facts) = world.facts.as_deref() else {
         return say(vec![
@@ -162,6 +169,8 @@ fn say(lines: Vec<Line>) -> Reply {
 fn page(any: &dyn Fn(&[&str]) -> bool) -> Option<Page> {
     if any(&["dashboard", "charts", "graphs"]) {
         Some(Page::Dashboard)
+    } else if any(&["open", "show"]) && any(&["model", "models"]) {
+        Some(Page::Model)
     } else if any(&["panels"]) {
         Some(Page::Panels)
     } else if any(&["traces", "trace"]) {
@@ -177,7 +186,7 @@ fn help() -> Vec<Line> {
     vec![
         Line::Text("Ask about gpu, cpu, memory, swap, disks, io, models, agents,".into()),
         Line::Text("services, or fabric. Naming a mount or an agent works too.".into()),
-        Line::Text("To open a page: open dashboard, panels, traces, or host.".into()),
+        Line::Text("To open a page: open model, dashboard, panels, traces, or host.".into()),
     ]
 }
 
@@ -192,13 +201,64 @@ fn history(world: &World, label: &str) -> Option<Line> {
     )))
 }
 
+fn facet_line(f: &Facet) -> Line {
+    let share = f.fraction().map(|full| (full * 100.0).round() as u8);
+    Line::Item(f.label.clone(), f.text(), share)
+}
+
+/// Facets whose whole label is in the question. One-word labels are left to the topics below,
+/// because a word like "memory" more often means the machine.
+fn facets_asked(words: &[&str], world: &World) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for set in &world.models {
+        for f in &set.facets {
+            let label = f.label.to_lowercase();
+            let parts: Vec<&str> = label.split_whitespace().collect();
+            if parts.len() < 2 || !parts.iter().all(|p| words.contains(p)) {
+                continue;
+            }
+            lines.push(Line::Lead(format!(
+                "{}: {} is {}.",
+                set.model,
+                f.label,
+                f.text()
+            )));
+            if let Some(value) = f.usual {
+                let usual = Facet {
+                    value,
+                    max: None,
+                    ..f.clone()
+                };
+                lines.push(Line::Text(format!("It is usually {}.", usual.text())));
+            }
+            if !f.note.is_empty() {
+                lines.push(Line::Text(f.note.clone()));
+            }
+        }
+    }
+    lines
+}
+
+/// What each model says about itself, the most urgent thing first.
+fn described(world: &World) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for set in &world.models {
+        let (headline, detail) = set.headline(&BTreeMap::new());
+        lines.push(Line::Lead(headline));
+        if !detail.is_empty() {
+            lines.push(Line::Text(detail));
+        }
+    }
+    lines
+}
+
 fn overview(world: &World, facts: &Facts) -> Vec<Line> {
     let troubled: Vec<_> = world
         .servers
         .iter()
         .filter_map(|s| s.trouble.as_ref())
         .collect();
-    let mut lines = Vec::new();
+    let mut lines = described(world);
     if troubled.is_empty() {
         lines.push(Line::Lead("Nothing has crossed a limit.".into()));
     }
@@ -371,6 +431,12 @@ fn disk_io(world: &World, facts: &Facts) -> Vec<Line> {
 }
 
 fn models(world: &World, facts: &Facts) -> Vec<Line> {
+    if !world.models.is_empty() {
+        let mut lines = described(world);
+        lines.extend(world.models.iter().flat_map(|m| &m.facets).map(facet_line));
+        lines.push(Line::Hint("open model".into()));
+        return lines;
+    }
     let mut lines: Vec<Line> = facts
         .host
         .processes
@@ -398,7 +464,7 @@ fn models(world: &World, facts: &Facts) -> Vec<Line> {
         lines.extend(history(world, "gpu"));
     }
     lines.push(Line::Text(
-        "Tokens per second and queue length are not measured yet.".into(),
+        "No runtime has described its model yet, so its speed and queue are unknown.".into(),
     ));
     lines
 }
@@ -547,10 +613,16 @@ fn share(part: u64, whole: u64) -> Option<u8> {
 mod tests {
     use super::*;
     use crate::tui::live::TuiSource;
+    use fabric_core::facet::example_facets;
 
     fn ask(question: &str) -> Reply {
         let mut source = TuiSource::Demo;
-        let world = source.load_world();
+        let mut world = source.load_world();
+        // The demo model changes with the clock.
+        let models = std::mem::take(&mut world.models);
+        world
+            .servers
+            .retain(|s| models.iter().all(|m| m.model != s.name));
         answer(question, &world, &|r| source.blame(r))
     }
 
@@ -559,6 +631,26 @@ mod tests {
             Some(Line::Lead(text)) => text,
             other => panic!("{question}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_model_answers_for_itself_even_when_the_host_cannot_be_read() {
+        let mut set = example_facets(0);
+        set.facets[2].value = 2.9;
+        let world = World::default().with_models(vec![set], 0);
+        let blame = |_: &BlameResource| Err(String::new());
+        let reply = answer("why is the first token slow?", &world, &blame);
+        assert_eq!(
+            reply.lines,
+            [
+                Line::Lead("example-32b: first token is 2.9 s.".into()),
+                Line::Text("It is usually 400 ms.".into()),
+            ]
+        );
+        assert_eq!(
+            answer("open the model", &world, &blame).open,
+            Some(Page::Model)
+        );
     }
 
     #[test]

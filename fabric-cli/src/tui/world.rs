@@ -5,6 +5,7 @@
 //! The gardener comes from kennedy.mosoti.dev. Here its mood is a health summary, so it only naps
 //! when every reading is fine and the collector is watching.
 
+use fabric_core::facet::{FacetSet, State};
 use fabric_core::{
     AlertSeverity, GpuDeviceStats, HostSnapshot, MountUsage, ProcessSample, SnapshotSource,
     sanitize_terminal_text,
@@ -148,6 +149,8 @@ pub struct World {
     /// Counts the collector's samples, so its model stops when it does.
     pub beat: u32,
     pub facts: Option<Box<Facts>>,
+    /// What running models say about themselves.
+    pub models: Vec<FacetSet>,
 }
 
 impl Default for World {
@@ -162,11 +165,26 @@ impl Default for World {
             error: None,
             beat: 0,
             facts: None,
+            models: Vec::new(),
         }
     }
 }
 
 impl World {
+    /// Puts each model that describes itself on the planet, next to the hardware.
+    #[must_use]
+    pub fn with_models(mut self, sets: Vec<FacetSet>, now_ms: i64) -> Self {
+        let after = self
+            .servers
+            .iter()
+            .take_while(|s| s.kind == Kind::Gpu)
+            .count();
+        let described = sets.iter().map(|set| described(set, now_ms));
+        self.servers.splice(after..after, described);
+        self.models = sets;
+        self
+    }
+
     /// The server in the most trouble; ties go to the first.
     #[must_use]
     pub fn worst(&self) -> Option<usize> {
@@ -277,6 +295,43 @@ pub fn advice(world: &World) -> Option<String> {
         None if world.source == SnapshotSource::Sampled => Some("fabric daemon".into()),
         None if world.source == SnapshotSource::Unavailable => Some("fabric doctor".into()),
         None => None,
+    }
+}
+
+fn described(set: &FacetSet, now_ms: i64) -> Server {
+    let asleep = set.is_silent(now_ms);
+    let core = &set.facets[set.hero()];
+    let worst = set
+        .facets
+        .iter()
+        .map(|f| (f.heat(None), f))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .filter(|(heat, _)| *heat >= 0.5 && !asleep);
+    Server {
+        kind: Kind::Model,
+        name: set.model.clone(),
+        value: if asleep {
+            "gone quiet".into()
+        } else {
+            core.text()
+        },
+        motion: if asleep {
+            0
+        } else {
+            whole(core.pace(None) * 100.0)
+        },
+        load: core.fraction().map(|f| whole(f * 100.0)),
+        asleep,
+        trouble: worst.map(|(_, f)| Trouble {
+            severity: if f.state == State::Bad {
+                AlertSeverity::Page
+            } else {
+                AlertSeverity::Ticket
+            },
+            complaint: format!("{}: {} is {}.", set.model, f.label, f.text()),
+            remedy: "Looking over its shoulder.",
+            ask: "fabric tui --model".into(),
+        }),
     }
 }
 

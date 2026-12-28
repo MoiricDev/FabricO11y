@@ -9,6 +9,7 @@ pub mod framebuffer;
 pub mod interactive;
 mod keys;
 pub mod live;
+mod model_page;
 mod models;
 mod motion;
 mod planet;
@@ -26,9 +27,11 @@ use fabric_app::{
     demo_observability_snapshot, run_fault_injection_matrix,
 };
 use fabric_core::StorageLayout;
-use fabric_store::ObservabilityBusStore;
+use fabric_store::{ObservabilityBusStore, now_unix_ms};
 use framebuffer::FrameBuffer;
+use interactive::View;
 use live::TuiSource;
+use model_page::{Models, render_model};
 use planet::{Stage, render_planet};
 use png_export::encode_framebuffer_png;
 use render_t0::render_tier0;
@@ -47,6 +50,9 @@ pub struct Args {
     /// home view, where every server on the planet is a part of this machine.
     #[arg(long)]
     pub tier: Option<u8>,
+    /// Open the page of the running model, built from the facets its runtime describes.
+    #[arg(long, conflicts_with = "tier")]
+    pub model: bool,
     /// Tier 1 perspective: reliability, ai-ml, platform, infra, or o11y.
     #[arg(long, default_value = "reliability")]
     pub perspective: String,
@@ -134,7 +140,9 @@ pub fn run(
 
     if args.interactive {
         return interactive::run_interactive(
-            args.tier,
+            args.model
+                .then_some(View::Model)
+                .or(args.tier.map(View::Tier)),
             perspective,
             drilldown,
             args.selected_row.min(4),
@@ -169,6 +177,12 @@ pub fn run(
         "ansi" | "png" => {
             let mut fb = FrameBuffer::new(cols, rows);
             match args.tier {
+                None if args.model => {
+                    let world = source.load_world();
+                    let mut models = Models::default();
+                    models.observe(world.models.clone(), now_unix_ms());
+                    render_model(&mut fb, &world, &models);
+                }
                 None => {
                     let world = source.load_world();
                     render_planet(&mut fb, &world, Gardener::glance(&world), &Stage::default());
