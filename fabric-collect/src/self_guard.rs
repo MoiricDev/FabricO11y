@@ -229,6 +229,24 @@ fn read_self_cgroup_path() -> String {
         .to_owned()
 }
 
+/// Parses physical `write_bytes` from Linux `/proc/<pid>/io` output (`O(B)`).
+#[must_use]
+pub fn parse_proc_io_write_bytes(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        if let Some(val) = line.strip_prefix("write_bytes:") {
+            return val.trim().parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Reads this collector process's cumulative physical `write_bytes` from `/proc/self/io`.
+#[must_use]
+pub fn read_self_io_write_bytes() -> Option<u64> {
+    let raw = fs::read_to_string("/proc/self/io").ok()?;
+    parse_proc_io_write_bytes(&raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
