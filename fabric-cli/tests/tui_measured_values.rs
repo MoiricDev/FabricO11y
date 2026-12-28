@@ -22,9 +22,12 @@ fn tui_shows_this_host_and_labels_the_demo() {
     let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/data/tmp".into());
     let dir = Path::new(&base).join(format!("fabric-tui-measured-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let host = fabric_collect::host::read_hostname();
     let demo_only = [
         "us-central1",
         "g15-01",
+        "spot-02",
+        "nvidia-uvm: 1350MHz nominal",
         "tr-9f4a21c8",
         "rel-4821",
         "demo-box",
@@ -43,7 +46,7 @@ fn tui_shows_this_host_and_labels_the_demo() {
     ];
     for view in views {
         let live = tui(&dir, view);
-        for fake in demo_only {
+        for fake in demo_only.into_iter().filter(|&fake| fake != host) {
             assert!(!live.contains(fake), "{view:?} shows demo value {fake}");
         }
         assert!(!live.contains("DEMO DATA"), "{view:?}");
