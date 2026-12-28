@@ -62,92 +62,41 @@ fn capabilities_cli_reports_unified_observability_tui_and_no_edge_hud() {
 }
 
 #[test]
-fn tui_renders_tier0_160x45_zero_scroll_tier1_tier2_and_png() {
+fn tui_exports_ansi_json_and_png_at_the_size_it_was_given() {
     let dir = non_tmp_dir("render");
+    let run = |args: &[&str]| {
+        let out = Command::new(fabric_bin())
+            .args(["tui", "--demo"])
+            .args(args)
+            .output()
+            .expect("run fabric tui");
+        assert!(out.status.success(), "{args:?}");
+        assert!(out.stderr.is_empty(), "{args:?}");
+        out.stdout
+    };
 
-    // Tier 0 ANSI at exact 160x45 (0 vertical scroll)
-    let out_t0 = Command::new(fabric_bin())
-        .args([
-            "tui", "--tier", "0", "--format", "ansi", "--cols", "160", "--rows", "45",
-        ])
-        .output()
-        .expect("run tier 0 ansi");
-    assert!(
-        out_t0.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out_t0.stderr)
-    );
-    assert!(out_t0.stderr.is_empty());
-    let ansi = String::from_utf8(out_t0.stdout).expect("utf8 ansi");
-    let lines: Vec<&str> = ansi.lines().collect();
+    let ansi = String::from_utf8(run(&["--cols", "160", "--rows", "45"])).expect("utf8 ansi");
+    assert_eq!(ansi.lines().count(), 45, "the overview never scrolls");
+    for title in ["Silicon", "Memory", "Inference", "Custody", "Collector"] {
+        assert!(ansi.contains(title), "missing {title}");
+    }
+
+    let titles = ["Silicon", "Memory", "Inference", "Custody", "Collector"];
+    for (index, title) in titles.iter().enumerate() {
+        let detail = run(&["--section", &(index + 1).to_string()]);
+        let detail = String::from_utf8(detail).expect("utf8 detail");
+        assert!(detail.contains(title) && detail.contains("esc back"));
+    }
+
+    let json: Value = serde_json::from_slice(&run(&["--format", "json"])).expect("json");
+    assert_eq!(json["data"]["demo"], true);
     assert_eq!(
-        lines.len(),
-        45,
-        "Tier 0 must fit exact 45 rows with 0 scroll"
+        json["data"]["view"]["sections"].as_array().unwrap().len(),
+        5
     );
-    assert!(ansi.contains("SYSTEM VITAL SIGNS"));
-    assert!(ansi.contains("RELIABILITY"));
-    assert!(ansi.contains("AI/ML"));
-    assert!(ansi.contains("PLATFORM"));
-    assert!(ansi.contains("INFRA"));
-    assert!(ansi.contains("OBSERVABILITY"));
 
-    // Tier 1 & Tier 2 JSON/ANSI
-    for perspective in ["reliability", "ai-ml", "platform", "infra", "o11y"] {
-        let out_t1 = Command::new(fabric_bin())
-            .args([
-                "tui",
-                "--tier",
-                "1",
-                "--perspective",
-                perspective,
-                "--format",
-                "json",
-            ])
-            .output()
-            .expect("run tier 1 json");
-        assert!(out_t1.status.success());
-        assert!(out_t1.stderr.is_empty());
-        let v: Value = serde_json::from_slice(&out_t1.stdout).expect("tier 1 json");
-        assert_eq!(v["data"]["tier"], 1);
-    }
-
-    for drill in ["trace", "ai-trajectory", "host-gpu", "release-diff"] {
-        let out_t2 = Command::new(fabric_bin())
-            .args([
-                "tui",
-                "--tier",
-                "2",
-                "--drilldown",
-                drill,
-                "--format",
-                "ansi",
-            ])
-            .output()
-            .expect("run tier 2 ansi");
-        assert!(out_t2.status.success());
-        assert!(out_t2.stderr.is_empty());
-    }
-
-    // PNG export
-    let png_path = dir.join("tier0.png");
-    let out_png = Command::new(fabric_bin())
-        .args([
-            "tui",
-            "--tier",
-            "0",
-            "--format",
-            "png",
-            "--output",
-            png_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run tier 0 png");
-    assert!(
-        out_png.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out_png.stderr)
-    );
+    let png_path = dir.join("deck.png");
+    run(&["--format", "png", "--output", png_path.to_str().unwrap()]);
     let png_bytes = fs::read(&png_path).expect("read png");
     assert!(png_bytes.len() > 1024);
     assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n", "valid PNG signature");
