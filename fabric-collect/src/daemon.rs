@@ -1198,6 +1198,24 @@ pub async fn run_spindle_only_daemon(config: DaemonConfig) -> Result<(), String>
     run_daemon_mode(config, true).await
 }
 
+/// Minimum interval between `catalog.redb` CoW commits under nominal idle operation (`BH-02`).
+/// Cuts `g15-01` idle NVMe writes from `32.1 GB/day` (`2 s` loop) to `< 1 GB/day` (`60 s`).
+pub(crate) const CATALOG_COMMIT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Pure gate deciding whether `runtime.catalog.commit_cycle` should persist on the current tick.
+pub(crate) fn should_commit_catalog_cycle(
+    tick_count: u64,
+    scheduled_olap_flush: bool,
+    cgroup_pressure: bool,
+    last_commit_elapsed: Duration,
+    min_interval: Duration,
+) -> bool {
+    tick_count == 1
+        || scheduled_olap_flush
+        || cgroup_pressure
+        || last_commit_elapsed >= min_interval
+}
+
 fn fast_spindle_cadence(
     cursor_enabled: bool,
     socket_configured: bool,
@@ -1496,6 +1514,7 @@ async fn run_daemon_mode(mut config: DaemonConfig, spindle_only: bool) -> Result
     let mut vol_detector = EwmaMadDetector::default();
     let mut sketch = FastDDSketch::<512>::default();
     let mut last_flush = std::time::Instant::now();
+    let mut last_catalog_commit = std::time::Instant::now();
     let mut tick_count = 0u64;
     let interval = Duration::from_millis(config.interval_ms.max(250));
     let mut ticker = tokio::time::interval(interval);
@@ -1561,7 +1580,22 @@ async fn run_daemon_mode(mut config: DaemonConfig, spindle_only: bool) -> Result
                         }
                     }
 
-                    let _ = runtime.catalog.commit_cycle(&state.snapshot, &state.drift, &state.graph);
+                    let should_commit_early = tick_count == 1
+                        || cgroup_pressure
+                        || spindle_backpressure
+                        || runtime.guard.is_shedding();
+                    if should_commit_catalog_cycle(
+                        tick_count,
+                        should_commit_early,
+                        cgroup_pressure,
+                        last_catalog_commit.elapsed(),
+                        CATALOG_COMMIT_INTERVAL,
+                    ) {
+                        let _ = runtime
+                            .catalog
+                            .commit_cycle(&state.snapshot, &state.drift, &state.graph);
+                        last_catalog_commit = std::time::Instant::now();
+                    }
                     *runtime.latest.write() = Some(state);
                 } else if !extra_metrics.is_empty() {
                     runtime.ring.write().push_unflushed_batch(&extra_metrics);
@@ -3478,5 +3512,26 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn catalog_commit_gate_matches_60s_cadence_and_pressure_overrides() {
+        let min_interval = Duration::from_secs(60);
+        // Tick 1 always commits.
+        assert!(should_commit_catalog_cycle(1, false, false, Duration::ZERO, min_interval));
+        // Ticks 2..29 at 2s intervals without scheduled flush or pressure must not commit.
+        for tick in 2..30u64 {
+            assert!(!should_commit_catalog_cycle(
+                tick,
+                false,
+                false,
+                Duration::from_secs(tick * 2),
+                min_interval,
+            ));
+        }
+        // Scheduled OLAP flush, cgroup pressure, or >= 60s elapsed commits.
+        assert!(should_commit_catalog_cycle(5, true, false, Duration::from_secs(2), min_interval));
+        assert!(should_commit_catalog_cycle(5, false, true, Duration::from_secs(2), min_interval));
+        assert!(should_commit_catalog_cycle(31, false, false, min_interval, min_interval));
     }
 }
