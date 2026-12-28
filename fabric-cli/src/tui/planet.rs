@@ -4,45 +4,143 @@
 //! Drawn after the planet on kennedy.mosoti.dev. It is a still picture of one sample. Nothing
 //! moves between samples, so an idle screen costs nothing to keep up.
 
-use super::canvas::{Canvas, DOTS, Place, Point, ellipse};
+use super::canvas::Canvas;
 use super::framebuffer::FrameBuffer;
+use super::models;
+use super::motion::Motion;
 use super::theme::{self, Rgb};
-use super::world::{self, Meter, Mood, Server, World};
+use super::world::{self, Kind, Meter, Mood, Server, World};
 use fabric_core::{AlertSeverity, SERIES_GAP, SnapshotSource};
 
 /// Narrowest slot, in cells, that still fits a server and its label.
-const MIN_SLOT: usize = 12;
-/// Server bodies, width by height, in dots at full size.
-const BODIES: [(f64, f64); 5] = [
-    (24.0, 32.0),
-    (20.0, 46.0),
-    (26.0, 38.0),
-    (20.0, 52.0),
-    (24.0, 28.0),
-];
+const MIN_SLOT: usize = 13;
+/// Scenes at least this many pixels tall have a sky worth decorating.
+const TALL: i32 = 44;
 /// Stars, as shares of the width and of the sky.
-const STARS: [(f64, f64); 9] = [
-    (0.05, 0.55),
-    (0.13, 0.12),
-    (0.27, 0.42),
+const STARS: [(f64, f64); 10] = [
+    (0.04, 0.34),
+    (0.09, 0.16),
+    (0.28, 0.3),
     (0.36, 0.08),
-    (0.44, 0.3),
-    (0.58, 0.1),
-    (0.67, 0.38),
-    (0.77, 0.16),
-    (0.95, 0.62),
+    (0.45, 0.24),
+    (0.57, 0.1),
+    (0.68, 0.32),
+    (0.76, 0.12),
+    (0.8, 0.44),
+    (0.97, 0.55),
 ];
 
-pub fn render_planet(fb: &mut FrameBuffer, world: &World, mood: Mood) {
+const MOON: [&str; 9] = [
+    "......ffff......",
+    "....ffffffff....",
+    "...ffrfffffff.mm",
+    "...ffffffffffmm.",
+    "...fffffffmmmf..",
+    "...fmmmmmmffff..",
+    ".mmmffffffrfff..",
+    "mm..ffffffff....",
+    "......ffff......",
+];
+const DUCK: [&str; 17] = [
+    "......ooooooo......",
+    "....oo.......oo....",
+    "...o...........o...",
+    "..o.......yyy...o..",
+    ".o.......yyyyy...o.",
+    ".o.......yykyyaa.o.",
+    "o........yyyyyaa..o",
+    "o..y.....yyyyy....o",
+    "o..yy...yyyyy.....o",
+    "o..yyyyyyyyyyy....o",
+    "o..yyyllyyyyyy....o",
+    ".o.yyyylllyyyy...o.",
+    ".o..yyyyyyyyy....o.",
+    "..o..yyyyyyy....o..",
+    "...o...........o...",
+    "....oo.......oo....",
+    "......ooooooo......",
+];
+/// The gardener's helmet, eyes open and shut.
+const HEAD: [&str; 8] = [
+    "...ooooo.......",
+    "..ooooooo......",
+    ".ooookkkko.....",
+    ".oookkgkgk.....",
+    ".oookkgkgk.....",
+    ".ooookkkko.....",
+    "..ooooooo......",
+    "...mmmmm.......",
+];
+const HEAD_ASLEEP: [&str; 8] = [
+    "...ooooo.......",
+    "..ooooooo......",
+    ".ooookkkko.....",
+    ".oookkkkkk.....",
+    ".oookggkgg.....",
+    ".ooookkkko.....",
+    "..ooooooo......",
+    "...mmmmm.......",
+];
+const STANDING: [&str; 12] = [
+    "..ooooooo......",
+    ".ooooooooo.....",
+    ".omooooooomm...",
+    ".omooooo.mllll.",
+    ".omooooo..lmmll",
+    ".omooooo..llll.",
+    "..mmmmm........",
+    "..ooooo........",
+    "..oo.oo........",
+    "..oo.oo........",
+    "..oo.oo........",
+    ".mmm.mmm.......",
+];
+const CHEERING: [&str; 12] = [
+    "oo.ooooo.oo....",
+    ".ooooooooo.....",
+    "..ooooooo......",
+    "..ooooooo......",
+    "..ooooooo......",
+    "..ooooooo......",
+    "..mmmmmmm......",
+    "..ooooo........",
+    "..oo.oo........",
+    "..oo.oo........",
+    ".mm...mm.......",
+    "...............",
+];
+/// Sitting down, legs out, with the watering can beside it.
+const SITTING: [&str; 8] = [
+    "..ooooooo......",
+    ".ooooooooo.....",
+    ".omooooooo.....",
+    ".omooooooo.....",
+    ".ommmmoooo.....",
+    "..ooooooooooo.m",
+    "..ooooooooooomm",
+    "..mmmmmmmmmmmmm",
+];
+const SMALL_Z: [&str; 4] = ["mmmm", "..m.", ".m..", "mmmm"];
+const BIG_Z: [&str; 5] = ["ooooo", "...o.", "..o..", ".o...", "ooooo"];
+
+/// What moves or is picked, apart from the readings themselves.
+#[derive(Default)]
+pub struct Stage<'a> {
+    pub motion: Option<&'a Motion>,
+    /// Index of the picked server.
+    pub picked: Option<usize>,
+}
+
+pub fn render_planet(fb: &mut FrameBuffer, world: &World, mood: Mood, stage: &Stage<'_>) {
     let (cols, rows) = (fb.cols, fb.rows);
     let panel_h = if rows >= 40 { 11 } else { 8 };
     let scene_h = rows.saturating_sub(panel_h + 3);
     header(fb, world);
-    let hidden = scene(fb, world, mood, 1, scene_h);
+    let hidden = scene(fb, world, mood, stage, (1, scene_h));
     let width = cols.saturating_sub(4).min(132);
     let area = ((cols - width) / 2, 1 + scene_h, width, panel_h);
     panel(fb, world, mood, hidden, area);
-    let keys = "[enter] look closer   [0] every panel   [1-5] by area   [h] host   [q] quit";
+    let keys = "←→ pick · enter ask about it · / ask anything · space dashboard · q quit";
     let x = (cols.saturating_sub(keys.chars().count())) / 2;
     fb.put_str(
         x,
@@ -50,12 +148,12 @@ pub fn render_planet(fb: &mut FrameBuffer, world: &World, mood: Mood) {
         cols - x,
         keys,
         theme::INK_MUTED,
-        theme::BG_CANVAS,
+        theme::GROUND,
         false,
     );
 }
 
-fn header(fb: &mut FrameBuffer, world: &World) {
+pub fn header(fb: &mut FrameBuffer, world: &World) {
     let bg = theme::BG_CANVAS;
     fb.put_str(2, 0, 6, "Fabric", theme::INK_PRIMARY, bg, true);
     fb.put_str(10, 0, 30, &world.hostname, theme::INK_MUTED, bg, false);
@@ -75,11 +173,11 @@ fn header(fb: &mut FrameBuffer, world: &World) {
 }
 
 /// Picks who fits, troubled servers first, keeping the usual order. Returns who was left out too.
-fn cast(world: &World, room: usize) -> (Vec<usize>, usize) {
+fn cast(world: &World, picked: Option<usize>, room: usize) -> (Vec<usize>, usize) {
     let mut order: Vec<usize> = (0..world.servers.len()).collect();
     order.sort_by_key(|&i| {
         let s = &world.servers[i];
-        std::cmp::Reverse(s.trouble.as_ref().map(|t| t.severity))
+        std::cmp::Reverse((picked == Some(i), s.trouble.as_ref().map(|t| t.severity)))
     });
     order.truncate(room);
     order.sort_unstable();
@@ -87,10 +185,43 @@ fn cast(world: &World, room: usize) -> (Vec<usize>, usize) {
     (order, hidden)
 }
 
-fn scene(fb: &mut FrameBuffer, world: &World, mood: Mood, top: usize, rows: usize) -> usize {
+/// The planet's outline: a hill that peaks in the middle and falls by `sag` at the edges.
+struct Ground {
+    half: f64,
+    peak: i32,
+    sag: f64,
+}
+
+impl Ground {
+    fn at(&self, x: i32) -> i32 {
+        let far = (f64::from(x) - self.half) / self.half;
+        self.peak + (far * far * self.sag).round() as i32
+    }
+}
+
+fn scene(
+    fb: &mut FrameBuffer,
+    world: &World,
+    mood: Mood,
+    stage: &Stage<'_>,
+    (top, rows): (usize, usize),
+) -> usize {
     let cols = fb.cols;
-    let (cast, hidden) = cast(world, (cols / MIN_SLOT).saturating_sub(1).max(1));
-    let (w, h) = ((cols * DOTS.0) as f64, (rows * DOTS.1) as f64);
+    let (cast, hidden) = cast(
+        world,
+        stage.picked,
+        (cols / MIN_SLOT).saturating_sub(1).max(1),
+    );
+    let (width, height) = (cols as i32, rows as i32 * 2);
+    let tall = height >= TALL;
+    let sag = (height / 9).min(9) - 1;
+    let ground = Ground {
+        half: f64::from(width) / 2.0,
+        // Two rows of labels go under the lowest point.
+        peak: height - sag - 4 - height / 16,
+        sag: f64::from(sag),
+    };
+
     let target = world
         .worst()
         .and_then(|t| cast.iter().position(|&i| i == t));
@@ -98,95 +229,57 @@ fn scene(fb: &mut FrameBuffer, world: &World, mood: Mood, top: usize, rows: usiz
     let post = target.map_or(cast.len().div_ceil(2), |t| {
         if t < cast.len() / 2 { t + 1 } else { t }
     });
-    let slots = cast.len() + 1;
-    // Outer servers lean away from the middle, so the row stops short of the edges.
-    let margin = w * 0.04;
-    let slot_w = (w - margin * 2.0) / slots as f64;
-    let peak = h * 0.66;
-    let sag = h * 0.17;
-    let radius = ((w / 2.0).powi(2) + sag * sag) / (2.0 * sag);
-    let core = (w / 2.0, peak + radius);
-    let scale = (h / 124.0).clamp(0.55, 1.25).min(slot_w / 26.0);
-    let place = |slot: usize| {
-        let turn = ((margin + (slot as f64 + 0.5) * slot_w - w / 2.0) / radius).asin();
-        Place {
-            origin: (core.0 + turn.sin() * radius, core.1 - turn.cos() * radius),
-            turn,
-            scale,
-        }
-    };
+    let slots = cast.len() as i32 + 1;
+    let slot_w = width / slots;
+    let center = |slot: usize| (2 * slot as i32 + 1) * width / (2 * slots);
 
-    for (x, y) in STARS {
-        let (x, y) = ((x * cols as f64) as usize, (y * rows as f64 * 0.5) as usize);
-        fb.set(x, top + y, '+', theme::LINE, theme::BG_CANVAS, false);
-    }
     let mut canvas = Canvas::new(cols, rows);
-    let ground: Vec<Point> = (0..=cols)
-        .map(|c| {
-            let x = (c * DOTS.0) as f64;
-            (x, core.1 - (radius.powi(2) - (x - core.0).powi(2)).sqrt())
-        })
-        .collect();
-    canvas.line(&ground, theme::INK_PRIMARY);
-    if rows >= 24 {
-        moon(&mut canvas, (w * 0.16, h * 0.17), scale);
+    for (x, y) in STARS {
+        let (x, y) = (x * f64::from(width), y * f64::from(ground.peak));
+        canvas.set(x as i32, y as i32, Some(theme::LINE));
     }
-    let duck_scale = if rows >= 24 { scale * 0.9 } else { scale * 0.7 };
-    duck(&mut canvas, (w * 0.88, 21.0 * duck_scale + 1.0), duck_scale);
-
-    let mut slot = 0;
-    let mut signs = Vec::new();
+    if tall {
+        canvas.sprite((width / 8, height / 9), &MOON, false);
+        canvas.sprite((width - width / 40 - 21, 2), &DUCK, false);
+    }
+    for x in 0..width {
+        let y = ground.at(x);
+        canvas.rect((x, y), (1, height - y), theme::GROUND);
+        canvas.set(x, y, Some(theme::INK_MUTED));
+    }
+    let mut placed = Vec::new();
+    let model_w = if slot_w < 14 { 11 } else { 13 };
     for (i, &index) in cast.iter().enumerate() {
-        if slot == post {
-            slot += 1;
-        }
-        let at = place(slot);
+        let x = center(if i < post { i } else { i + 1 });
         let s = &world.servers[index];
-        let (bw, bh) = BODIES[i % BODIES.len()];
-        server(&mut canvas, at, (bw, bh), s);
-        if let Some(t) = &s.trouble {
-            signs.push((at.at((0.0, bh + 6.0)), severity_color(t.severity)));
-        }
-        label(fb, top, at.origin, slot_w, s);
-        slot += 1;
+        let phase = match s.kind {
+            Kind::Collector => world.beat,
+            _ => stage.motion.map_or(0, |m| m.phase(&s.name)),
+        };
+        models::draw(&mut canvas, (x, ground.at(x)), model_w, tall, s, phase);
+        placed.push((x, s, stage.picked == Some(index)));
     }
-    let at = place(post);
-    gardener(&mut canvas, at, mood, target.is_some_and(|t| t < post));
-    canvas.paint(fb, top, theme::BG_CANVAS);
+    let x = center(post);
+    gardener(
+        &mut canvas,
+        (x, ground.at(x)),
+        (mood, world.beat),
+        target.is_some_and(|t| t < post),
+    );
+    canvas.paint(fb, top);
 
-    // Letters stay upright and sit on top of the drawing.
-    let cell = |(x, y): Point| {
-        (
-            (x / 2.0).max(0.0) as usize,
-            top + (y / 4.0).max(0.0) as usize,
-        )
-    };
-    for (p, color) in signs {
-        let (x, y) = cell(p);
-        fb.put_str(
-            x.saturating_sub(1),
-            y,
-            3,
-            " ! ",
-            theme::INK_DARK,
-            color,
-            true,
+    // Everything below the scene is still the planet.
+    let below = top + rows;
+    fb.fill_rect(0, below, cols, fb.rows - below, theme::GROUND);
+    for (x, s, picked) in placed {
+        label(
+            fb,
+            top + ground.at(x) as usize / 2 + 1,
+            x as usize,
+            slot_w as usize,
+            s,
+            picked,
         );
-    }
-    match mood {
-        Mood::Nap => {
-            for (i, z) in ['z', 'z', 'Z'].into_iter().enumerate() {
-                let (x, y) = cell(at.at((11.0 + i as f64 * 5.0, 50.0 + i as f64 * 5.0)));
-                let ink = [theme::INK_PRIMARY, theme::INK_MUTED, theme::LINE][i];
-                fb.set(x, y, z, ink, theme::BG_CANVAS, true);
-            }
-        }
-        Mood::Notice | Mood::Dizzy => {
-            let (x, y) = cell(at.at((0.0, 54.0)));
-            let sign = if mood == Mood::Notice { '!' } else { '?' };
-            fb.set(x, y, sign, theme::ACCENT, theme::BG_CANVAS, true);
-        }
-        _ => {}
     }
     hidden
 }
@@ -199,9 +292,8 @@ fn severity_color(severity: AlertSeverity) -> Rgb {
     }
 }
 
-fn label(fb: &mut FrameBuffer, top: usize, ground: Point, slot_w: f64, s: &Server) {
-    let room = (slot_w as usize / DOTS.0).saturating_sub(1);
-    let row = top + (ground.1 / 4.0) as usize + 2;
+fn label(fb: &mut FrameBuffer, row: usize, center: usize, slot_w: usize, s: &Server, picked: bool) {
+    let room = slot_w.saturating_sub(1);
     let value = match &s.trouble {
         Some(t) => severity_color(t.severity),
         None if s.asleep => theme::LINE,
@@ -212,12 +304,17 @@ fn label(fb: &mut FrameBuffer, top: usize, ground: Point, slot_w: f64, s: &Serve
         .enumerate()
     {
         let text = clip(text, room);
-        let x = ((ground.0 / 2.0) as usize).saturating_sub(text.chars().count() / 2);
-        fb.put_str(x, row + i, room, &text, ink, theme::BG_CANVAS, i == 0);
+        let x = center.saturating_sub(text.chars().count() / 2);
+        let (ink, bg) = if picked && i == 0 {
+            (theme::INK_DARK, theme::ACCENT)
+        } else {
+            (ink, theme::GROUND)
+        };
+        fb.put_str(x, row + i, room, &text, ink, bg, i == 0);
     }
 }
 
-fn clip(text: &str, room: usize) -> String {
+pub fn clip(text: &str, room: usize) -> String {
     if text.chars().count() <= room {
         return text.to_owned();
     }
@@ -226,161 +323,43 @@ fn clip(text: &str, room: usize) -> String {
     out
 }
 
-fn rect(at: Place, x: f64, y: f64, w: f64, h: f64) -> [Point; 4] {
-    [
-        at.at((x, y)),
-        at.at((x + w, y)),
-        at.at((x + w, y + h)),
-        at.at((x, y + h)),
-    ]
-}
-
-/// A server standing on the ground. The lamps are a gauge: they fill from the bottom.
-fn server(canvas: &mut Canvas, at: Place, (w, h): (f64, f64), s: &Server) {
-    let ink = if s.asleep {
-        theme::LINE
-    } else {
-        theme::INK_PRIMARY
+fn gardener(
+    canvas: &mut Canvas,
+    (x, ground): (i32, i32),
+    (mood, beat): (Mood, u32),
+    faces_left: bool,
+) {
+    let asleep = mood == Mood::Nap;
+    let (head, body): (_, &[&str]) = match mood {
+        Mood::Nap => (&HEAD_ASLEEP, &SITTING),
+        Mood::Celebrate => (&HEAD, &CHEERING),
+        _ => (&HEAD, &STANDING),
     };
-    canvas.shape(&rect(at, -w / 2.0, 0.0, w, h), ink);
-    let shelves: Vec<f64> = (0..)
-        .map(|i| 4.0 + f64::from(i) * 5.0)
-        .take_while(|y| *y < h - 15.0)
-        .collect();
-    let lit = match s.load {
-        _ if s.asleep => 0,
-        None => shelves.len(),
-        Some(load) => (usize::from(load) * shelves.len()).div_ceil(100).max(1),
-    };
-    let lamp = s
-        .trouble
-        .as_ref()
-        .map_or(theme::ACCENT_OK, |t| severity_color(t.severity));
-    for (i, &y) in shelves.iter().enumerate() {
-        canvas.line(
-            &[at.at((-w / 2.0 + 4.0, y)), at.at((w / 2.0 - 9.0, y))],
-            if s.asleep { theme::FILL } else { theme::LINE },
-        );
-        let color = if i < lit { lamp } else { theme::FILL };
-        canvas.block(at.at((w / 2.0 - 5.0, y)), (2, 2), color);
+    let top = ground - (head.len() + body.len()) as i32;
+    // The figure is drawn around its helmet, not around the arm it holds out.
+    let left = if faces_left { x - 9 } else { x - 5 };
+    canvas.sprite((left, top), head, faces_left);
+    canvas.sprite((left, top + head.len() as i32), body, faces_left);
+    let way = if faces_left { -1 } else { 1 };
+    if asleep {
+        // It breathes, and pours, once per sample, when the screen is redrawn anyway.
+        let up = (beat / 2 % 2) as i32;
+        canvas.sprite((x + 6, top - 4 - up), &SMALL_Z, false);
+        canvas.sprite((x + 11, top - 11 - up), &BIG_Z, false);
     }
-    let eyes = h - 7.0;
-    for side in [-4.0, 4.0] {
-        if s.asleep {
-            canvas.line(&[at.at((side - 1.5, eyes)), at.at((side + 1.5, eyes))], ink);
-        } else {
-            canvas.block(at.at((side, eyes)), (2, 2), ink);
-        }
-    }
-    let mouth = h - 11.0;
-    let bend = match (&s.trouble, s.asleep) {
-        (Some(_), _) => 2.5,
-        (None, true) => 0.0,
-        (None, false) => -2.5,
-    };
-    canvas.line(
-        &[
-            at.at((-4.5, mouth)),
-            at.at((-2.0, mouth + bend)),
-            at.at((2.0, mouth + bend)),
-            at.at((4.5, mouth)),
-        ],
-        ink,
-    );
-}
-
-fn gardener(canvas: &mut Canvas, at: Place, mood: Mood, faces_left: bool) {
-    let ink = theme::INK_PRIMARY;
-    let way = if faces_left { -1.0 } else { 1.0 };
-    let lift = if mood == Mood::Celebrate { 6.0 } else { 0.0 };
-    let at = Place {
-        origin: at.at((0.0, lift)),
-        turn: at.turn + if mood == Mood::Nap { 0.1 } else { 0.0 },
-        ..at
-    };
-    for side in [-4.0, 4.0] {
-        canvas.shape(&rect(at, side - 2.0, 0.0, 4.0, 10.0), ink);
-    }
-    canvas.shape(&rect(at, -9.0, 9.0, 18.0, 16.0), ink);
-    canvas.shape(
-        &ellipse(at.at((0.0, 34.0)), 10.0 * at.scale, 10.0 * at.scale),
-        ink,
-    );
-    let visor = rect(at, if faces_left { -8.0 } else { -3.0 }, 31.0, 11.0, 7.0);
-    canvas.line(&[visor[0], visor[1], visor[2], visor[3], visor[0]], ink);
-    let eye = way * 2.5;
-    if mood == Mood::Nap {
-        canvas.line(&[at.at((eye - 2.5, 34.0)), at.at((eye + 2.5, 34.0))], ink);
-    } else {
-        canvas.block(at.at((eye, 34.5)), (2, 2), ink);
-    }
-    let reach = match mood {
-        Mood::Celebrate => 34.0,
-        Mood::Notice => 26.0,
-        Mood::Help => 21.0,
-        _ => 16.0,
-    };
-    let hand = (way * 17.0, reach);
-    canvas.line(&[at.at((way * 9.0, 21.0)), at.at(hand)], ink);
-    canvas.line(
-        &[at.at((way * 9.0, 18.0)), at.at((hand.0, reach - 3.0))],
-        ink,
-    );
-    // The watering can, spout first.
-    let can = rect(at, hand.0 - 3.0, reach - 9.0, 7.0, 7.0);
-    canvas.shape(&can, theme::INK_MUTED);
-    let spout = [
-        at.at((way * 20.0, reach - 6.0)),
-        at.at((way * 25.0, reach - 1.0)),
-    ];
-    canvas.line(&spout, theme::INK_MUTED);
     if mood == Mood::Help {
-        for i in 0..3 {
-            let (x, y) = (
-                way * (26.0 + f64::from(i)),
-                reach - 4.0 - f64::from(i) * 5.0,
+        for (dx, dy) in [(10, 12), (11, 14), (10, 16), (11, 18)] {
+            canvas.set(
+                x + way * dx,
+                top + dy + (beat / 2 % 2) as i32,
+                Some(theme::WATER),
             );
-            canvas.line(&[at.at((x, y)), at.at((x, y - 2.0))], theme::ACCENT_OK);
         }
     }
-}
-
-fn moon(canvas: &mut Canvas, c: Point, scale: f64) {
-    let r = 11.0 * scale;
-    let ring: Vec<Point> = ellipse((0.0, 0.0), 23.0 * scale, 6.0 * scale)
-        .into_iter()
-        .map(|(x, y)| (c.0 + x, c.1 + y - x * 0.25))
-        .collect();
-    canvas.shape(&ring, theme::INK_MUTED);
-    canvas.fill(&ellipse(c, r, r), None);
-    canvas.fill(&ellipse(c, r - 1.0, r - 1.0), Some(theme::FILL));
-    // The near half of the ring passes in front.
-    canvas.line(&ring[1..18], theme::INK_MUTED);
-}
-
-/// The rubber duck, in its helmet. It gives advice.
-fn duck(canvas: &mut Canvas, c: Point, scale: f64) {
-    let at = |x: f64, y: f64| (c.0 + x * scale, c.1 + y * scale);
-    let r = 21.0 * scale;
-    let helmet = ellipse(c, r, r);
-    canvas.shape(&helmet, theme::INK_PRIMARY);
-    canvas.fill(
-        &[at(-14.0, 0.0), at(-5.0, 4.0), at(-9.0, 10.0)],
-        Some(theme::DUCK),
-    );
-    canvas.fill(
-        &ellipse(at(-2.0, 8.0), 11.0 * scale, 6.0 * scale),
-        Some(theme::DUCK),
-    );
-    canvas.fill(
-        &ellipse(at(4.0, -4.0), 7.0 * scale, 7.0 * scale),
-        Some(theme::DUCK),
-    );
-    canvas.fill(
-        &[at(11.0, -6.0), at(17.0, -4.0), at(11.0, -1.0)],
-        Some(theme::INK_MUTED),
-    );
-    canvas.fill(&ellipse(at(6.0, -5.0), 1.2, 1.2), None);
+    if matches!(mood, Mood::Notice | Mood::Dizzy) {
+        canvas.rect((x - 1, top - 7), (2, 3), theme::ACCENT);
+        canvas.rect((x - 1, top - 3), (2, 1), theme::ACCENT);
+    }
 }
 
 fn panel(
@@ -468,7 +447,7 @@ fn panel(
 }
 
 /// A one-line history on the meter's own fixed scale, so small changes look small.
-fn strip(fb: &mut FrameBuffer, x: usize, y: usize, w: usize, m: &Meter, bg: Rgb) {
+pub fn strip(fb: &mut FrameBuffer, x: usize, y: usize, w: usize, m: &Meter, bg: Rgb) {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     for col in 0..w {
         let from = col * m.series.len() / w;
@@ -491,7 +470,7 @@ fn strip(fb: &mut FrameBuffer, x: usize, y: usize, w: usize, m: &Meter, bg: Rgb)
     }
 }
 
-fn wrap(text: &str, room: usize) -> Vec<String> {
+pub fn wrap(text: &str, room: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
     for word in text.split_whitespace() {
         let line = lines.last_mut().expect("starts with one line");
@@ -526,9 +505,9 @@ mod tests {
         let mood = Gardener::glance(&world);
         for (cols, rows) in [(80, 24), (80, 30), (100, 39), (160, 45), (240, 120)] {
             let mut fb = FrameBuffer::new(cols, rows);
-            render_planet(&mut fb, &world, mood);
+            render_planet(&mut fb, &world, mood, &Stage::default());
             let text = text(&fb);
-            for expected in ["DEMO DATA", "/models", "98% full", " ! ", "[q] quit"] {
+            for expected in ["DEMO DATA", "/models", "98% full", "q quit"] {
                 assert!(text.contains(expected), "{cols}x{rows} lacks {expected}");
             }
         }
@@ -537,16 +516,11 @@ mod tests {
     #[test]
     fn a_machine_that_cannot_be_read_still_draws() {
         let world = World {
-            source: SnapshotSource::Unavailable,
-            hostname: String::new(),
-            clock: String::new(),
-            servers: Vec::new(),
-            meters: Vec::new(),
-            footprint: "collector off".into(),
             error: Some("permission denied".into()),
+            ..World::default()
         };
         let mut fb = FrameBuffer::new(80, 30);
-        render_planet(&mut fb, &world, Gardener::glance(&world));
+        render_planet(&mut fb, &world, Gardener::glance(&world), &Stage::default());
         let text = text(&fb);
         assert!(text.contains("permission denied") && text.contains("NO DATA"));
     }

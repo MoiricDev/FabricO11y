@@ -1,10 +1,16 @@
 #![forbid(unsafe_code)]
 //! `fabric tui`: a planet of servers at a glance, then three tiers of panels behind it.
 
+mod ask;
 mod canvas;
+mod console;
+mod deck;
 pub mod framebuffer;
 pub mod interactive;
+mod keys;
 pub mod live;
+mod models;
+mod motion;
 mod planet;
 pub mod png_export;
 pub mod render_t0;
@@ -23,7 +29,7 @@ use fabric_core::StorageLayout;
 use fabric_store::ObservabilityBusStore;
 use framebuffer::FrameBuffer;
 use live::TuiSource;
-use planet::render_planet;
+use planet::{Stage, render_planet};
 use png_export::encode_framebuffer_png;
 use render_t0::render_tier0;
 use render_t1::render_tier1;
@@ -165,7 +171,7 @@ pub fn run(
             match args.tier {
                 None => {
                     let world = source.load_world();
-                    render_planet(&mut fb, &world, Gardener::glance(&world));
+                    render_planet(&mut fb, &world, Gardener::glance(&world), &Stage::default());
                 }
                 Some(0) => render_tier0(&mut fb, &source.load(), args.selected_row.min(4)),
                 Some(1) => render_tier1(&mut fb, &source.load(), perspective),

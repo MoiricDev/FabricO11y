@@ -29,6 +29,9 @@ pub const ACCENT_OK: Rgb = Rgb(135, 192, 161); // --ok
 pub const ACCENT_TICKET: Rgb = ACCENT;
 pub const ACCENT_PAGE: Rgb = Rgb(214, 133, 127); // --bad
 pub const ACCENT_MARKER: Rgb = LINE;
+/// The planet, between the sky and the panel that floats over it.
+pub const GROUND: Rgb = Rgb(14, 16, 21);
+pub const WATER: Rgb = Rgb(124, 168, 200);
 pub const DUCK: Rgb = Rgb(215, 195, 136); // --duck
 
 /// Maps alert severity to semantic foreground color.

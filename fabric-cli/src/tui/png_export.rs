@@ -129,10 +129,19 @@ fn rasterize_cell(
                 }
             }
         }
+        '▀' => {
+            for dy in 0..CELL_H / 2 {
+                for dx in 0..CELL_W {
+                    plot(dx, dy);
+                }
+            }
+        }
         '▁'..='▇' => {
             let filled = (ch as usize - '▁' as usize + 1) * 2;
+            // Half blocks are pixels of a picture, so they meet; bars keep a gap.
+            let width = if ch == '▄' { CELL_W } else { CELL_W - 1 };
             for dy in CELL_H - filled..CELL_H {
-                for dx in 0..CELL_W - 1 {
+                for dx in 0..width {
                     plot(dx, dy);
                 }
             }
