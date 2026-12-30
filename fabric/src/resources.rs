@@ -17,6 +17,46 @@ pub struct MemoryPressure {
     pub pressured: bool,
 }
 
+impl MemoryPressure {
+    pub fn working_set_bytes(&self) -> Option<u64> {
+        self.sample.as_ref().map(|s| s.working_set_bytes)
+    }
+
+    pub fn pressure_threshold_bytes(&self) -> Option<u64> {
+        self.sample.as_ref().map(|s| s.pressure_threshold_bytes)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescriptorStats {
+    pub soft_limit: u64,
+    pub spendable: u64,
+    pub open_descriptors: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PsiMetrics {
+    pub mem_some_avg10_bps: u32,
+    pub mem_full_avg10_bps: u32,
+    pub io_some_avg10_bps: u32,
+    pub io_full_avg10_bps: u32,
+    pub cpu_some_avg10_bps: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsSpace {
+    pub total_bytes: u64,
+    pub avail_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockStorageTier {
+    #[default]
+    Unknown,
+    RotationalOrStandardPd,
+    SolidStateOrNvme,
+}
+
 #[derive(Serialize)]
 struct WorkingSet {
     working_set_bytes: u64,
@@ -201,6 +241,177 @@ pub fn is_resource_error(error: &io::Error) -> bool {
         .any(|errno| error.raw_os_error() == Some(errno.raw_os_error()))
 }
 
+pub fn descriptor_stats() -> io::Result<Option<DescriptorStats>> {
+    Ok(descriptor_budget()?.map(|b| DescriptorStats {
+        soft_limit: b.soft_limit,
+        spendable: b.spendable,
+        open_descriptors: b.open_descriptors,
+    }))
+}
+
+fn parse_cpu_max(text: &str) -> Option<u32> {
+    let mut parts = text.split_whitespace();
+    let quota_str = parts.next()?;
+    let period_str = parts.next()?;
+    if quota_str == "max" {
+        return None;
+    }
+    let quota: u128 = quota_str.parse().ok()?;
+    let period: u128 = period_str.parse().ok()?;
+    if quota == 0 || period == 0 {
+        return None;
+    }
+    let millicores = (quota.saturating_mul(1_000) / period).max(1);
+    Some(u32::try_from(millicores.min(u128::from(u32::MAX))).unwrap_or(u32::MAX))
+}
+
+fn cpu_millicores_from_cgroup(root: &Path, membership: &str) -> Option<u32> {
+    let path = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?;
+    let relative = Path::new(path).strip_prefix("/").ok()?;
+    if relative
+        .components()
+        .any(|part| part == Component::ParentDir)
+    {
+        return None;
+    }
+    let mut limit: Option<u32> = None;
+    for directory in relative.ancestors() {
+        let Ok(raw) = fs::read_to_string(root.join(directory).join("cpu.max")) else {
+            continue;
+        };
+        if let Some(mcpu) = parse_cpu_max(&raw) {
+            limit = Some(limit.map_or(mcpu, |prior| prior.min(mcpu)));
+        }
+    }
+    limit
+}
+
+pub fn effective_cpu_millicores() -> Option<u32> {
+    let host = std::thread::available_parallelism()
+        .ok()
+        .map(|n| u32::try_from(n.get().saturating_mul(1_000)).unwrap_or(u32::MAX));
+    let membership = fs::read_to_string(PROCESS_CGROUP).unwrap_or_default();
+    let cgroup = cpu_millicores_from_cgroup(Path::new(CGROUP_ROOT), &membership);
+    match (cgroup, host) {
+        (Some(c), Some(h)) => Some(c.min(h)),
+        (Some(c), None) => Some(c),
+        (None, Some(h)) => Some(h),
+        (None, None) => None,
+    }
+}
+
+fn parse_meminfo_total_bytes(text: &str) -> Option<u64> {
+    let line = text.lines().find(|line| line.starts_with("MemTotal:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    kb.checked_mul(1_024)
+}
+
+pub fn host_memory_total_bytes() -> Option<u64> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    parse_meminfo_total_bytes(&text)
+}
+
+fn parse_pct_to_bps(value: &str) -> Option<u32> {
+    let (whole_str, frac_str) = match value.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (value, ""),
+    };
+    let whole: u32 = whole_str.parse().ok()?;
+    let mut frac_digits = frac_str.bytes().take(2);
+    let tens = match frac_digits.next() {
+        Some(b) if b.is_ascii_digit() => u32::from(b - b'0'),
+        Some(_) => return None,
+        None => 0,
+    };
+    let ones = match frac_digits.next() {
+        Some(b) if b.is_ascii_digit() => u32::from(b - b'0'),
+        Some(_) => return None,
+        None => 0,
+    };
+    let bps = whole
+        .saturating_mul(100)
+        .saturating_add(tens * 10 + ones)
+        .min(10_000);
+    Some(bps)
+}
+
+fn parse_psi_avg10_bps(text: &str) -> (u32, u32) {
+    let mut some = 0u32;
+    let mut full = 0u32;
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let kind = fields.next();
+        let avg10 = fields
+            .find_map(|field| field.strip_prefix("avg10="))
+            .and_then(parse_pct_to_bps);
+        if let Some(bps) = avg10 {
+            match kind {
+                Some("some") => some = bps,
+                Some("full") => full = bps,
+                _ => {}
+            }
+        }
+    }
+    (some, full)
+}
+
+pub fn psi_metrics() -> PsiMetrics {
+    let (mem_some_avg10_bps, mem_full_avg10_bps) = fs::read_to_string("/proc/pressure/memory")
+        .ok()
+        .map(|s| parse_psi_avg10_bps(&s))
+        .unwrap_or((0, 0));
+    let (io_some_avg10_bps, io_full_avg10_bps) = fs::read_to_string("/proc/pressure/io")
+        .ok()
+        .map(|s| parse_psi_avg10_bps(&s))
+        .unwrap_or((0, 0));
+    let (cpu_some_avg10_bps, _) = fs::read_to_string("/proc/pressure/cpu")
+        .ok()
+        .map(|s| parse_psi_avg10_bps(&s))
+        .unwrap_or((0, 0));
+    PsiMetrics {
+        mem_some_avg10_bps,
+        mem_full_avg10_bps,
+        io_some_avg10_bps,
+        io_full_avg10_bps,
+        cpu_some_avg10_bps,
+    }
+}
+
+pub fn fs_space(path: &Path) -> Option<FsSpace> {
+    let stats = rustix::fs::statvfs(path).ok()?;
+    let block = stats.f_frsize.max(stats.f_bsize);
+    Some(FsSpace {
+        total_bytes: stats.f_blocks.saturating_mul(block),
+        avail_bytes: stats.f_bavail.saturating_mul(block),
+    })
+}
+
+pub fn storage_tier(path: &Path) -> BlockStorageTier {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::metadata(path) else {
+        return BlockStorageTier::Unknown;
+    };
+    let dev = meta.dev();
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    let base = Path::new("/sys/dev/block").join(format!("{major}:{minor}"));
+    for candidate in [
+        base.join("queue/rotational"),
+        base.join("../queue/rotational"),
+    ] {
+        if let Ok(text) = fs::read_to_string(candidate) {
+            return match text.trim() {
+                "1" => BlockStorageTier::RotationalOrStandardPd,
+                "0" => BlockStorageTier::SolidStateOrNvme,
+                _ => BlockStorageTier::Unknown,
+            };
+        }
+    }
+    BlockStorageTier::Unknown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +469,26 @@ mod tests {
         .unwrap();
         assert!(!memory_inputs(root, "0::/slice/service").pressured);
         assert_eq!(memory_inputs(root, "0::/../slice").limit_bytes, None);
+    }
+
+    #[test]
+    fn parses_cpu_max_meminfo_and_psi_without_floats() {
+        assert_eq!(parse_cpu_max("50000 100000\n"), Some(500));
+        assert_eq!(parse_cpu_max("200000 100000\n"), Some(2_000));
+        assert_eq!(parse_cpu_max("max 100000\n"), None);
+        assert_eq!(parse_cpu_max("0 100000\n"), None);
+        assert_eq!(parse_cpu_max("100 0\n"), None);
+
+        let meminfo = "MemTotal:       974848 kB\nMemFree:        123456 kB\n";
+        assert_eq!(parse_meminfo_total_bytes(meminfo), Some(974_848 * 1_024));
+        assert_eq!(parse_meminfo_total_bytes("MemFree: 123 kB\n"), None);
+
+        let psi = "some avg10=12.34 avg60=1.20 avg300=0.00 total=999\nfull avg10=3.05 avg60=0.00 avg300=0.00 total=12\n";
+        assert_eq!(parse_psi_avg10_bps(psi), (1_234, 305));
+        assert_eq!(
+            parse_psi_avg10_bps("some avg10=100.00\nfull avg10=0.5\n"),
+            (10_000, 50)
+        );
+        assert_eq!(parse_psi_avg10_bps("malformed"), (0, 0));
     }
 }

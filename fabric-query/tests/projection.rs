@@ -622,3 +622,81 @@ fn grouped_receipt_expired_budget_does_not_open_segments() {
     assert!(answers.iter().all(Result::is_err));
     assert_eq!(scans, 0);
 }
+
+#[test]
+fn projection_tuning_enables_zstd_reports_pool_and_tracks_stats() {
+    use fabric_core::scaling::{HostEnvelope, ResourceBudget, StorageTier};
+    use fabric_query::ProjectionTuning;
+
+    let rows: Vec<CanonicalRow> = (1..=64u64)
+        .map(|seq| {
+            let pad = "repeated-payload-".repeat(32);
+            CanonicalRow {
+                canonical_id: seq,
+                origin: "zstd-origin".into(),
+                source_id: seq,
+                raw: format!(
+                    r#"{{"version":2,"registry":"fabrico11y/2","identity":{{"producer":"bench","generation":"g","sequence":{seq}}},"timestamp_ns":{},"resource":"svc","data":{{"kind":"log","level":"info","message":"{pad}"}}}}"#,
+                    seq * 1_000
+                ),
+            }
+        })
+        .collect();
+
+    let dir_plain = private_tempdir();
+    let mut plain = Projection::open(dir_plain.path(), 32 * 1024 * 1024).unwrap();
+    plain.apply(&rows).unwrap();
+    let plain_stats = plain.stats();
+
+    let budget = ResourceBudget::derive(&HostEnvelope {
+        cgroup_memory_limit_bytes: Some(540 * 1024 * 1024),
+        host_memory_total_bytes: Some(952 * 1024 * 1024),
+        effective_cpu_millicores: Some(2_000),
+        storage_tier: StorageTier::RotationalOrStandardPd,
+        ..HostEnvelope::default()
+    });
+    let tuning = ProjectionTuning::from_budget(&budget);
+
+    let dir_zstd = private_tempdir();
+    let mut zstd = Projection::open(dir_zstd.path(), 32 * 1024 * 1024).unwrap();
+    zstd.set_tuning(tuning);
+    zstd.apply(&rows).unwrap();
+    let zstd_stats = zstd.stats();
+
+    assert_eq!(zstd_stats.segment_count, 1);
+    assert!(zstd_stats.manifest_bytes > 0);
+    assert!(
+        zstd_stats.total_segment_bytes < plain_stats.total_segment_bytes,
+        "expected ZSTD segment ({}) < uncompressed ({})",
+        zstd_stats.total_segment_bytes,
+        plain_stats.total_segment_bytes
+    );
+
+    let caps = zstd
+        .query(QueryRequest {
+            version: API_VERSION,
+            query_id: "zstd-caps".into(),
+            authority: None,
+            scope: vec!["zstd-origin".into()],
+            snapshot: Snapshot::new(),
+            operation: Operation::Capabilities,
+            filter: Filter::default(),
+            budgets: Budgets::default(),
+            cursor: None,
+        })
+        .unwrap();
+    assert_eq!(
+        caps.rows[0]["pool_bytes"].as_str(),
+        Some(budget.query_pool_bytes.to_string().as_str())
+    );
+    drop(zstd);
+
+    // Reopen validates SHA-256 checksums and keeps manifest_bytes populated.
+    let reopened = Projection::open(dir_zstd.path(), 32 * 1024 * 1024).unwrap();
+    assert_eq!(reopened.stats().segment_count, 1);
+    assert_eq!(
+        reopened.stats().total_segment_bytes,
+        zstd_stats.total_segment_bytes
+    );
+    assert_eq!(reopened.stats().manifest_bytes, zstd_stats.manifest_bytes);
+}

@@ -33,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -116,12 +116,52 @@ impl Drop for ExclusiveLock {
     }
 }
 
+/// Runtime tuning applied to Parquet projection writes and query memory pools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectionTuning {
+    pub pool_bytes: usize,
+    pub row_group_rows: usize,
+    pub zstd_level: Option<i32>,
+}
+
+impl Default for ProjectionTuning {
+    fn default() -> Self {
+        Self {
+            pool_bytes: POOL,
+            row_group_rows: 512,
+            zstd_level: None,
+        }
+    }
+}
+
+impl ProjectionTuning {
+    pub fn from_budget(budget: &fabric_core::scaling::ResourceBudget) -> Self {
+        Self {
+            pool_bytes: budget.query_pool_bytes,
+            row_group_rows: budget.parquet_row_group_rows,
+            zstd_level: Some(budget.parquet_compression.zstd_level()),
+        }
+    }
+}
+
+/// Snapshot of live projection storage usage for scaling calculus checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectionStats {
+    pub segment_count: usize,
+    pub total_segment_bytes: u64,
+    pub manifest_bytes: u64,
+    pub max_manifest_bytes: usize,
+    pub quota_bytes: u64,
+}
+
 pub struct Projection {
     dir: PathBuf,
     quota: u64,
     origin_quotas: BTreeMap<String, u64>,
     default_origin_quota: Option<u64>,
     manifest: Manifest,
+    manifest_bytes: AtomicU64,
+    tuning: ProjectionTuning,
     _lock: ExclusiveLock,
     active: AtomicBool,
     poisoned: bool,
@@ -212,12 +252,19 @@ impl Projection {
             };
             (manifest, None)
         };
+        let initial_manifest_bytes = if persisted.is_some() {
+            regular_metadata(&manifest_path)?.map_or(0, |m| m.len())
+        } else {
+            0
+        };
         let projection = Self {
             dir,
             quota: quota_bytes,
             origin_quotas,
             default_origin_quota,
             manifest,
+            manifest_bytes: AtomicU64::new(initial_manifest_bytes),
+            tuning: ProjectionTuning::default(),
             _lock: lock,
             active: AtomicBool::new(false),
             poisoned: false,
@@ -292,6 +339,29 @@ impl Projection {
     }
     pub fn progress(&self) -> ProjectionProgress {
         self.manifest.progress.clone()
+    }
+
+    pub fn set_tuning(&mut self, tuning: ProjectionTuning) {
+        self.tuning = ProjectionTuning {
+            pool_bytes: tuning.pool_bytes.max(1),
+            row_group_rows: tuning.row_group_rows.max(1),
+            zstd_level: tuning.zstd_level,
+        };
+    }
+
+    pub fn stats(&self) -> ProjectionStats {
+        let total_segment_bytes = self
+            .manifest
+            .segments
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.bytes));
+        ProjectionStats {
+            segment_count: self.manifest.segments.len(),
+            total_segment_bytes,
+            manifest_bytes: self.manifest_bytes.load(Ordering::Relaxed),
+            max_manifest_bytes: MAX_MANIFEST_BYTES,
+            quota_bytes: self.quota,
+        }
     }
     fn scoped_progress(&self, scope: &[String]) -> ProjectionProgress {
         let mut progress = self.progress();
@@ -698,17 +768,17 @@ impl Projection {
                         file: &mut output,
                         remaining,
                     };
-                    let mut writer = ArrowWriter::try_new(
-                        limited,
-                        batch.schema(),
-                        Some(
-                            WriterProperties::builder()
-                                .set_max_row_group_row_count(Some(512))
-                                .set_column_bloom_filter_enabled(ColumnPath::from("run_key"), true)
-                                .build(),
-                        ),
-                    )
-                    .map_err(err)?;
+                    let mut props = WriterProperties::builder()
+                        .set_max_row_group_row_count(Some(self.tuning.row_group_rows.max(1)))
+                        .set_column_bloom_filter_enabled(ColumnPath::from("run_key"), true);
+                    if let Some(level) = self.tuning.zstd_level {
+                        props = props.set_compression(parquet::basic::Compression::ZSTD(
+                            parquet::basic::ZstdLevel::try_new(level).map_err(err)?,
+                        ));
+                    }
+                    let mut writer =
+                        ArrowWriter::try_new(limited, batch.schema(), Some(props.build()))
+                            .map_err(err)?;
                     writer.write(&batch).map_err(err)?;
                     writer.close().map_err(err)?;
                 }
@@ -849,6 +919,8 @@ impl Projection {
             let _ = fs::remove_file(&temp);
             (err(e), false)
         })?;
+        self.manifest_bytes
+            .store(bytes.len() as u64, Ordering::Relaxed);
         dir_file.sync_all().map_err(|e| (err(e), true))
     }
     fn resolve(&self, mut request: QueryRequest) -> Result<(QueryRequest, u64, Option<CursorKey>)> {
@@ -1105,7 +1177,7 @@ impl Projection {
         if matches!(r.operation, Operation::Capabilities) {
             return Ok((
                 vec![
-                    serde_json::json!({"api_version":API_VERSION,"operations":["capabilities","list_runs","run_summary","tool_summary","service_summary","activity","evidence"],"free_sql":false,"integer_encoding":"unsigned decimal strings","pool_bytes":POOL.to_string(),"spill_bytes":SPILL.to_string()}),
+                    serde_json::json!({"api_version":API_VERSION,"operations":["capabilities","list_runs","run_summary","tool_summary","service_summary","activity","evidence"],"free_sql":false,"integer_encoding":"unsigned decimal strings","pool_bytes":self.tuning.pool_bytes.to_string(),"spill_bytes":SPILL.to_string()}),
                 ],
                 vec![],
                 vec![],
@@ -1154,7 +1226,7 @@ impl Projection {
         let want = usize::try_from(r.budgets.rows).unwrap_or(usize::MAX);
         let heap_cap = skip.saturating_add(want).saturating_add(1);
 
-        let pool = Arc::new(memory_pool::GreedyMemoryPool::new(POOL));
+        let pool = Arc::new(memory_pool::GreedyMemoryPool::new(self.tuning.pool_bytes));
         let mem_res = memory_pool::MemoryConsumer::new("ProjectionQuery").register(&pool);
 
         let mut gaps: BTreeSet<String> = BTreeSet::new();
