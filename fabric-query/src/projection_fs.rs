@@ -56,17 +56,7 @@ pub(crate) fn err(e: impl std::fmt::Display) -> String {
 }
 
 pub(crate) fn file_digest(path: &Path) -> Result<String> {
-    let mut file = File::open(path).map_err(err)?;
-    let mut hash = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buf).map_err(err)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
-    }
-    Ok(private_fs::hex_encode(&hash.finalize()))
+    private_fs::sha256_file_dontcache(path)
 }
 
 pub(crate) fn valid_segment_name(s: &str) -> bool {
@@ -100,7 +90,13 @@ impl Write for LimitedFile<'_> {
 
 pub(crate) fn ensure_private_directory(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(_) => {}
+        Ok(metadata) => {
+            if !private_fs::is_private_dir_metadata(&metadata, rustix::process::geteuid().as_raw())
+            {
+                return Err("projection directory must be owned, private and nonsymlink".into());
+            }
+            return Ok(());
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             private_fs::create_private_dir_0700(path, true, false)?;
         }

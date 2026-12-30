@@ -67,12 +67,7 @@ pub struct HostEnvelope {
     pub cgroup_memory_limit_bytes: Option<u64>,
     pub host_memory_total_bytes: Option<u64>,
     pub effective_cpu_millicores: Option<u32>,
-    pub canonical_fs_total_bytes: Option<u64>,
-    pub canonical_fs_avail_bytes: Option<u64>,
-    pub projection_fs_total_bytes: Option<u64>,
-    pub projection_fs_avail_bytes: Option<u64>,
     pub storage_tier: StorageTier,
-    pub nofile_soft_limit: Option<u64>,
 }
 
 /// Runtime resource budgets derived deterministically from a [`HostEnvelope`].
@@ -85,7 +80,7 @@ pub struct ResourceBudget {
     pub sqlite_cache_kib: u32,
     pub parquet_compression: ParquetCompressionProfile,
     pub parquet_row_group_rows: usize,
-    pub projector_quiet_ms: u64,
+    pub projector_flush_interval_ms: u64,
     pub worker_threads: usize,
 }
 
@@ -113,18 +108,17 @@ impl ResourceBudget {
             } else {
                 ParquetCompressionProfile::ZstdFast
             };
+        // Capped at MAX_APPLY_ROWS (8_192) so every derived row-group target is reachable.
         let parquet_row_group_rows = if effective_memory_bytes < GIB {
             2_048
         } else if effective_memory_bytes < 4 * GIB {
             4_096
-        } else if effective_memory_bytes < 16 * GIB {
-            8_192
         } else {
-            16_384
+            8_192
         };
-        let projector_quiet_ms = match envelope.storage_tier {
-            StorageTier::RotationalOrStandardPd => 500,
-            StorageTier::SolidStateOrNvme | StorageTier::Unknown => 25,
+        let projector_flush_interval_ms = match envelope.storage_tier {
+            StorageTier::RotationalOrStandardPd => 2_000,
+            StorageTier::SolidStateOrNvme | StorageTier::Unknown => 1_000,
         };
         let whole_cpus = usize::try_from((effective_cpu_millicores / 1_000).max(1)).unwrap_or(1);
         let worker_threads = whole_cpus.saturating_mul(2).clamp(2, 16);
@@ -136,14 +130,14 @@ impl ResourceBudget {
             sqlite_cache_kib,
             parquet_compression,
             parquet_row_group_rows,
-            projector_quiet_ms,
+            projector_flush_interval_ms,
             worker_threads,
         }
     }
 
     pub fn format_log_line(&self) -> String {
         format!(
-            "fabric-server: scaling-budget eff_mem_bytes={} eff_cpu_m={} storage_tier={} query_pool_bytes={} sqlite_cache_kib={} parquet_codec={} parquet_zstd_level={} parquet_row_group_rows={} projector_quiet_ms={} worker_threads={}",
+            "fabric-server: scaling-budget eff_mem_bytes={} eff_cpu_m={} storage_tier={} query_pool_bytes={} sqlite_cache_kib={} parquet_codec={} parquet_zstd_level={} parquet_row_group_rows={} projector_flush_interval_ms={} worker_threads={}",
             self.effective_memory_bytes,
             self.effective_cpu_millicores,
             self.storage_tier.as_str(),
@@ -152,7 +146,7 @@ impl ResourceBudget {
             self.parquet_compression.as_str(),
             self.parquet_compression.zstd_level(),
             self.parquet_row_group_rows,
-            self.projector_quiet_ms,
+            self.projector_flush_interval_ms,
             self.worker_threads,
         )
     }
@@ -169,6 +163,8 @@ pub struct RuntimeSample {
     pub psi_io_some_avg10_bps: u32,
     pub psi_io_full_avg10_bps: u32,
     pub psi_cpu_some_avg10_bps: u32,
+    #[serde(default)]
+    pub cpu_steal_bps: Option<u32>,
     pub open_descriptors: Option<u64>,
     pub nofile_soft_limit: Option<u64>,
     pub canonical_used_bytes: Option<u64>,
@@ -182,6 +178,8 @@ pub struct RuntimeSample {
     pub canonical_fs_avail_bytes: Option<u64>,
     pub projection_fs_total_bytes: Option<u64>,
     pub projection_fs_avail_bytes: Option<u64>,
+    #[serde(default)]
+    pub same_backing_fs: bool,
     pub projection_lag_rows: Option<u64>,
     pub active_connections: usize,
     pub connection_limit: usize,
@@ -318,7 +316,7 @@ impl ScalingAdvisory {
             self.severity.as_str(),
             self.issue.as_str(),
             self.measure.as_str(),
-            escape_log_field(&self.metric_name),
+            sanitize_log_token(&self.metric_name),
             self.measured,
             self.ceiling,
             escape_log_field(&self.summary),
@@ -367,13 +365,25 @@ impl Default for CalculusConfig {
 }
 
 fn escape_log_field(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
+    let sanitized = crate::terminal::sanitize_terminal_text(raw);
+    let mut out = String::with_capacity(sanitized.len());
+    for ch in sanitized.chars() {
         match ch {
             '"' => out.push('\''),
-            '\n' | '\r' => out.push(' '),
             c => out.push(c),
         }
     }
     out
+}
+
+fn sanitize_log_token(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }

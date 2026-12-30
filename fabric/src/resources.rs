@@ -47,6 +47,7 @@ pub struct PsiMetrics {
 pub struct FsSpace {
     pub total_bytes: u64,
     pub avail_bytes: u64,
+    pub dev_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,8 +94,21 @@ fn cgroup_v2_relative_path(membership: &str) -> Option<&Path> {
     Some(relative)
 }
 
+fn cgroup_start_relative<'a>(root: &Path, membership: &'a str) -> Option<&'a Path> {
+    let relative = cgroup_v2_relative_path(membership)?;
+    if root.join(relative).exists() {
+        Some(relative)
+    } else if root.exists() {
+        // Containerized host-cgroupns view: /proc/self/cgroup names a host path
+        // absent from the container's /sys/fs/cgroup mount root.
+        Some(Path::new(""))
+    } else {
+        None
+    }
+}
+
 fn memory_inputs(root: &Path, membership: &str) -> MemoryPressure {
-    let Some(relative) = cgroup_v2_relative_path(membership) else {
+    let Some(relative) = cgroup_start_relative(root, membership) else {
         return MemoryPressure::default();
     };
     let mut inputs = MemoryPressure::default();
@@ -148,12 +162,30 @@ impl DescriptorBudget {
 }
 
 fn descriptor_budget() -> io::Result<Option<DescriptorBudget>> {
+    use rustix::fs::{Mode, OFlags, RawDir, open};
     use rustix::process::{Resource, getrlimit};
+    use std::mem::MaybeUninit;
+
     let Some(soft_limit) = getrlimit(Resource::Nofile).current else {
         return Ok(None);
     };
-    let open_descriptors = fs::read_dir("/proc/self/fd")?
-        .try_fold(0_u64, |open, entry| entry.map(|_| open.saturating_add(1)))?;
+    let dir_fd = open(
+        "/proc/self/fd",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+    let mut iter = RawDir::new(&dir_fd, &mut buf);
+    let mut open_descriptors = 0_u64;
+    while let Some(entry) = iter.next() {
+        let entry = entry.map_err(io::Error::from)?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        open_descriptors = open_descriptors.saturating_add(1);
+    }
     Ok(Some(DescriptorBudget {
         soft_limit,
         spendable: elastic_spendable(soft_limit),
@@ -270,7 +302,7 @@ fn parse_cpu_max(text: &str) -> Option<u32> {
 }
 
 fn cpu_millicores_from_cgroup(root: &Path, membership: &str) -> Option<u32> {
-    let relative = cgroup_v2_relative_path(membership)?;
+    let relative = cgroup_start_relative(root, membership)?;
     let mut limit: Option<u32> = None;
     for directory in relative.ancestors() {
         let Ok(raw) = fs::read_to_string(root.join(directory).join("cpu.max")) else {
@@ -281,6 +313,27 @@ fn cpu_millicores_from_cgroup(root: &Path, membership: &str) -> Option<u32> {
         }
     }
     limit
+}
+
+/// Parses aggregate `(steal_ticks, total_ticks)` from `/proc/stat` (`cpu ` line).
+/// Sums the first 8 columns (`user..=steal`); `guest`/`guest_nice` are already included in `user`/`nice`.
+pub fn parse_proc_stat_cpu_steal(text: &str) -> Option<(u64, u64)> {
+    let line = text.lines().find(|line| line.starts_with("cpu "))?;
+    let mut total = 0u64;
+    let mut steal = None;
+    for (idx, field) in line.split_whitespace().skip(1).take(8).enumerate() {
+        let ticks: u64 = field.parse().ok()?;
+        total = total.checked_add(ticks)?;
+        if idx == 7 {
+            steal = Some(ticks);
+        }
+    }
+    Some((steal?, total))
+}
+
+pub fn cpu_steal_ticks() -> Option<(u64, u64)> {
+    let text = fs::read_to_string("/proc/stat").ok()?;
+    parse_proc_stat_cpu_steal(&text)
 }
 
 pub fn effective_cpu_millicores() -> Option<u32> {
@@ -375,17 +428,29 @@ pub fn psi_metrics() -> PsiMetrics {
 }
 
 pub fn fs_space(path: &Path) -> Option<FsSpace> {
-    let stats = rustix::fs::statvfs(path).ok()?;
-    let block = stats.f_frsize.max(stats.f_bsize);
+    use std::os::unix::fs::MetadataExt;
+    let resolved = path.ancestors().find(|p| p.exists())?;
+    let stats = rustix::fs::statvfs(resolved).ok()?;
+    // Per POSIX statvfs, f_frsize is the fundamental block unit for f_blocks/f_bavail.
+    let block = if stats.f_frsize > 0 {
+        stats.f_frsize
+    } else {
+        stats.f_bsize
+    };
+    let dev_id = fs::metadata(resolved).ok().map(|m| m.dev()).unwrap_or(0);
     Some(FsSpace {
         total_bytes: stats.f_blocks.saturating_mul(block),
         avail_bytes: stats.f_bavail.saturating_mul(block),
+        dev_id,
     })
 }
 
 pub fn storage_tier(path: &Path) -> BlockStorageTier {
     use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = fs::metadata(path) else {
+    let Some(resolved) = path.ancestors().find(|p| p.exists()) else {
+        return BlockStorageTier::Unknown;
+    };
+    let Ok(meta) = fs::metadata(resolved) else {
         return BlockStorageTier::Unknown;
     };
     let dev = meta.dev();
@@ -485,5 +550,39 @@ mod tests {
             (10_000, 50)
         );
         assert_eq!(parse_psi_avg10_bps("malformed"), (0, 0));
+    }
+
+    #[test]
+    fn falls_back_to_cgroup_root_when_host_cgroupns_path_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("memory.max"), "536870912").unwrap();
+        fs::write(root.join("memory.current"), "450000000").unwrap();
+        fs::write(root.join("cpu.max"), "150000 100000\n").unwrap();
+        let membership = "0::/system.slice/docker-missing.scope\n";
+        let inputs = memory_inputs(root, membership);
+        assert_eq!(inputs.limit_bytes, Some(536_870_912));
+        assert!(inputs.pressured);
+        assert_eq!(cpu_millicores_from_cgroup(root, membership), Some(1_500));
+        assert_eq!(memory_inputs(root, "0::/../escape").limit_bytes, None);
+    }
+
+    #[test]
+    fn parses_proc_stat_cpu_steal_without_double_counting_guest() {
+        let stat = "cpu  100 10 40 800 20 5 5 20 50 7\ncpu0 50 5 20 400 10 2 3 10 25 3\n";
+        assert_eq!(parse_proc_stat_cpu_steal(stat), Some((20, 1_000)));
+        assert_eq!(
+            parse_proc_stat_cpu_steal("cpu  10 0 10 70 0 0 0 10\n"),
+            Some((10, 100))
+        );
+        assert_eq!(parse_proc_stat_cpu_steal("cpu  10 0 10 70\n"), None);
+        assert_eq!(parse_proc_stat_cpu_steal("intr 0 1 2\n"), None);
+    }
+
+    #[test]
+    fn descriptor_budget_raw_dir_matches_positive_count() {
+        let budget = descriptor_budget().unwrap().unwrap();
+        assert!(budget.open_descriptors >= 1);
+        assert!(budget.soft_limit >= 1);
     }
 }

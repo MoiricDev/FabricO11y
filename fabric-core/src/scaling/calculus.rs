@@ -13,6 +13,7 @@ const BPS_SCALE: u128 = 10_000;
 #[derive(Clone, Copy, Debug, Default)]
 struct IssueState {
     consecutive_breach: u32,
+    consecutive_critical: u32,
     consecutive_healthy: u32,
     active_severity: Option<AdvisorySeverity>,
     last_emit_secs: Option<u64>,
@@ -59,28 +60,40 @@ impl CalculusTracker {
         for (issue, advisory) in &by_issue {
             let state = self.issues.entry(*issue).or_default();
             state.consecutive_breach = state.consecutive_breach.saturating_add(1);
+            if advisory.severity == AdvisorySeverity::Critical {
+                state.consecutive_critical = state.consecutive_critical.saturating_add(1);
+            } else {
+                state.consecutive_critical = 0;
+            }
             state.consecutive_healthy = 0;
 
-            let required = if advisory.severity == AdvisorySeverity::Critical
+            let required_for_severity = if advisory.severity == AdvisorySeverity::Critical
                 && issue.immediate_on_critical()
             {
                 1
             } else {
                 confirm_needed
             };
-            if state.consecutive_breach < required {
+            if state.consecutive_breach < required_for_severity {
                 continue;
             }
 
             let escalated = matches!(
                 (state.active_severity, advisory.severity),
                 (Some(AdvisorySeverity::Warn), AdvisorySeverity::Critical)
-            );
+            ) && state.consecutive_critical >= required_for_severity;
+            let unconfirmed_escalation = matches!(
+                (state.active_severity, advisory.severity),
+                (Some(AdvisorySeverity::Warn), AdvisorySeverity::Critical)
+            ) && state.consecutive_critical < required_for_severity;
             let cooldown_elapsed = state.last_emit_secs.is_none_or(|last| {
                 elapsed_secs >= last && elapsed_secs - last >= self.config.cooldown_secs
             });
 
-            if state.active_severity.is_none() || escalated || cooldown_elapsed {
+            if state.active_severity.is_none()
+                || escalated
+                || (cooldown_elapsed && !unconfirmed_escalation)
+            {
                 state.active_severity = Some(advisory.severity);
                 state.last_emit_secs = Some(elapsed_secs);
                 events.push(CalculusEvent::Advisory(advisory.clone()));
@@ -97,6 +110,7 @@ impl CalculusTracker {
                 continue;
             };
             state.consecutive_breach = 0;
+            state.consecutive_critical = 0;
             state.consecutive_healthy = state.consecutive_healthy.saturating_add(1);
             if state.active_severity.is_some() {
                 if state.consecutive_healthy >= confirm_needed {
@@ -262,7 +276,7 @@ pub fn evaluate_snapshot(
                     "working set {working_set} B against spendable ceiling {spendable} B (psi_mem_some_bps={}, psi_mem_full_bps={})",
                     sample.psi_mem_some_avg10_bps, sample.psi_mem_full_avg10_bps
                 ),
-                recommendation: "raise cgroup MemoryHigh/MemoryMax or move up a vertical RAM tier (for example e2-micro to e2-small or e2-medium)".into(),
+                recommendation: "raise cgroup memory limit or add RAM capacity".into(),
             });
         }
     } else if sample.psi_mem_full_avg10_bps >= 200 || sample.psi_mem_some_avg10_bps >= 500 {
@@ -272,17 +286,15 @@ pub fn evaluate_snapshot(
             AdvisorySeverity::Warn
         };
         memory_severity = Some(sev);
-        let (metric, measured, ceiling) = if sample.psi_mem_full_avg10_bps >= 200 {
+        let (metric, measured) = if sample.psi_mem_full_avg10_bps >= 200 {
             (
                 "psi_mem_full_avg10_bps",
                 u64::from(sample.psi_mem_full_avg10_bps),
-                200,
             )
         } else {
             (
                 "psi_mem_some_avg10_bps",
                 u64::from(sample.psi_mem_some_avg10_bps),
-                500,
             )
         };
         advisories.push(ScalingAdvisory {
@@ -291,15 +303,14 @@ pub fn evaluate_snapshot(
             measure: ScalingMeasure::VerticalRam,
             metric_name: metric.into(),
             measured,
-            ceiling,
+            ceiling: 10_000,
             utilization_bps: ratio_bps(measured, 10_000),
             eta_seconds: None,
             summary: format!(
                 "kernel memory stall detected (psi_mem_some_bps={}, psi_mem_full_bps={})",
                 sample.psi_mem_some_avg10_bps, sample.psi_mem_full_avg10_bps
             ),
-            recommendation: "raise cgroup MemoryHigh/MemoryMax or move up a vertical RAM tier"
-                .into(),
+            recommendation: "raise cgroup memory limit or add RAM capacity".into(),
         });
     }
 
@@ -320,13 +331,13 @@ pub fn evaluate_snapshot(
             summary: format!(
                 "{open} open descriptors against spendable ceiling {spendable} (soft_limit={soft_limit})"
             ),
-            recommendation: "raise LimitNOFILE in the systemd unit or inspect unclosed client/Spindle descriptors",
+            recommendation: "raise the process open-file descriptor limit or inspect unclosed client/Spindle descriptors",
         }) {
             advisories.push(adv);
         }
     }
 
-    // 3. CPU saturation/throttling -> VerticalCpu
+    // 3. CPU saturation/throttling (with hypervisor steal attribution) -> VerticalCpu
     let mut cpu_pressured = false;
     if sample.psi_cpu_some_avg10_bps >= 1_500 {
         cpu_pressured = true;
@@ -334,6 +345,24 @@ pub fn evaluate_snapshot(
             AdvisorySeverity::Critical
         } else {
             AdvisorySeverity::Warn
+        };
+        let steal_bps = sample.cpu_steal_bps.unwrap_or(0);
+        let (summary, recommendation) = if steal_bps >= 1_000 {
+            (
+                format!(
+                    "CPU stall at {} bps against effective budget {} mCPU with hypervisor steal_bps={steal_bps}",
+                    sample.psi_cpu_some_avg10_bps, budget.effective_cpu_millicores
+                ),
+                "hypervisor CPU steal is consuming guest cycles; reduce noisy-neighbor contention or move to dedicated vCPU capacity",
+            )
+        } else {
+            (
+                format!(
+                    "CPU stall/throttling at {} bps against effective budget {} mCPU",
+                    sample.psi_cpu_some_avg10_bps, budget.effective_cpu_millicores
+                ),
+                "raise cgroup CPU quota or add vCPU headroom while keeping zstd level 1 compression",
+            )
         };
         advisories.push(ScalingAdvisory {
             severity: sev,
@@ -344,13 +373,8 @@ pub fn evaluate_snapshot(
             ceiling: 10_000,
             utilization_bps: sample.psi_cpu_some_avg10_bps,
             eta_seconds: None,
-            summary: format!(
-                "CPU stall/throttling at {} bps against effective budget {} mCPU",
-                sample.psi_cpu_some_avg10_bps, budget.effective_cpu_millicores
-            ),
-            recommendation:
-                "raise cgroup CPUQuota or move up a vCPU tier while keeping zstd level 1 compression"
-                    .into(),
+            summary,
+            recommendation: recommendation.into(),
         });
     }
 
@@ -375,13 +399,13 @@ pub fn evaluate_snapshot(
         };
         let recommendation = match sample.storage_tier {
             StorageTier::RotationalOrStandardPd => {
-                "standard persistent/rotational disk hit write-IOPS latency (pd-standard sustains roughly 33 write IOPS); widen projector coalescing, compact small segments, or upgrade to pd-balanced or NVMe"
+                "rotational or standard network block storage hit I/O latency; widen projector flush intervals or upgrade to SSD/NVMe"
             }
             StorageTier::SolidStateOrNvme => {
                 "isolate noisy origins or check competing host I/O on the backing NVMe/SSD volume"
             }
             StorageTier::Unknown => {
-                "check backing disk IOPS limits, widen projector coalescing, or move canonical/projection directories to faster SSD/NVMe storage"
+                "check backing disk IOPS limits, widen projector flush intervals, or move canonical/projection directories to SSD/NVMe storage"
             }
         };
         advisories.push(ScalingAdvisory {
@@ -423,7 +447,7 @@ pub fn evaluate_snapshot(
                 "canonical ledger uses {used} B of {} B quota",
                 sample.canonical_quota_bytes
             ),
-            recommendation: "raise quota_bytes on a larger volume or enable snapshot-gated rolling TTL pruning so canonical custody stays bounded",
+            recommendation: "raise quota_bytes on a larger volume or archive older records off-host before rotating the ledger",
         })
     {
         advisories.push(adv);
@@ -446,7 +470,7 @@ pub fn evaluate_snapshot(
                 "projection segments use {used} B of {} B quota",
                 sample.projection_quota_bytes
             ),
-            recommendation: "compact projection segments, raise projection_quota_bytes, or enable snapshot-gated rolling TTL pruning",
+            recommendation: "raise projection_quota_bytes on a larger volume or rebuild projection state from retained canonical records",
         })
     {
         advisories.push(adv);
@@ -469,7 +493,7 @@ pub fn evaluate_snapshot(
                 "manifest.json is {manifest_bytes} B against {} B limit",
                 sample.projection_max_manifest_bytes
             ),
-            recommendation: "compact small Parquet segments into larger files and prune expired entries to shrink manifest.json",
+            recommendation: "reduce retained projection scope or plan offline compaction; server-side compaction is not yet automated",
         })
     {
         advisories.push(adv);
@@ -505,29 +529,51 @@ pub fn evaluate_snapshot(
                 summary: format!(
                     "{seg_count} projection segments with mean size {mean_bytes} B (<256 KiB) inflate startup SHA-256 verification and manifest.json"
                 ),
-                recommendation: "compact small segment-*.parquet files into larger row groups and widen projector coalescing".into(),
+                recommendation: "widen projector flush intervals on slow disks or reduce small-batch churn; server-side compaction is not yet automated".into(),
             });
         }
     }
 
     // 9. Backing volume free space & overcommit -> ExpandBackingVolume
     let mut best_fs_advisory: Option<ScalingAdvisory> = None;
-    for (label, total_opt, avail_opt, quota, used_opt) in [
-        (
-            "canonical_fs_avail_bytes",
-            sample.canonical_fs_total_bytes,
-            sample.canonical_fs_avail_bytes,
-            sample.canonical_quota_bytes,
-            sample.canonical_used_bytes,
-        ),
-        (
-            "projection_fs_avail_bytes",
-            sample.projection_fs_total_bytes,
-            sample.projection_fs_avail_bytes,
-            sample.projection_quota_bytes,
-            sample.projection_used_bytes,
-        ),
-    ] {
+    let fs_checks: Vec<(&str, Option<u64>, Option<u64>, u64)> = if sample.same_backing_fs {
+        let canonical_remaining = sample
+            .canonical_quota_bytes
+            .saturating_sub(sample.canonical_used_bytes.unwrap_or(0));
+        let projection_remaining = sample
+            .projection_quota_bytes
+            .saturating_sub(sample.projection_used_bytes.unwrap_or(0));
+        vec![(
+            "shared_fs_avail_bytes",
+            sample
+                .canonical_fs_total_bytes
+                .or(sample.projection_fs_total_bytes),
+            sample
+                .canonical_fs_avail_bytes
+                .or(sample.projection_fs_avail_bytes),
+            canonical_remaining.saturating_add(projection_remaining),
+        )]
+    } else {
+        vec![
+            (
+                "canonical_fs_avail_bytes",
+                sample.canonical_fs_total_bytes,
+                sample.canonical_fs_avail_bytes,
+                sample
+                    .canonical_quota_bytes
+                    .saturating_sub(sample.canonical_used_bytes.unwrap_or(0)),
+            ),
+            (
+                "projection_fs_avail_bytes",
+                sample.projection_fs_total_bytes,
+                sample.projection_fs_avail_bytes,
+                sample
+                    .projection_quota_bytes
+                    .saturating_sub(sample.projection_used_bytes.unwrap_or(0)),
+            ),
+        ]
+    };
+    for (label, total_opt, avail_opt, remaining_quota) in fs_checks {
         let (Some(total), Some(avail)) = (total_opt, avail_opt) else {
             continue;
         };
@@ -536,7 +582,6 @@ pub fn evaluate_snapshot(
         }
         let avail_bps = ratio_bps(avail, total);
         let used_bps = 10_000u32.saturating_sub(avail_bps);
-        let remaining_quota = quota.saturating_sub(used_opt.unwrap_or(0));
         let overcommitted = remaining_quota > 0 && avail < remaining_quota;
         let severity = if avail_bps <= 700 {
             Some(AdvisorySeverity::Critical)
@@ -627,7 +672,7 @@ pub fn evaluate_snapshot(
         dt_secs,
         track_eta: false,
         summary: format!("{active_u64} active connections of {limit_u64} allowed"),
-        recommendation: "raise max_connections (up to 32) and LimitNOFILE, or coalesce callers through a local Spindle socket",
+        recommendation: "raise max_connections (up to 32) and process open-file limits, or coalesce callers through a local Spindle socket",
     }) {
         advisories.push(adv);
     }

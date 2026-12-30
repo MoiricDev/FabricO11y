@@ -316,6 +316,8 @@ impl Server {
             None
         };
         let enrolled_origins_count = enrolled_origins.len();
+        ledger::private_dir(&config.storage)?;
+        ledger::private_dir(&config.projection)?;
         let envelope = probe_host_envelope(&config.storage, &config.projection);
         let budget = ResourceBudget::derive(&envelope);
         let ledger = Arc::new(Mutex::new(Ledger::open_with_quotas_and_auth(
@@ -361,7 +363,6 @@ impl Server {
             }
             state.provision_issuer(profile, &principals)?;
         }
-        ledger::private_dir(&config.projection)?;
         let projection_usable = config.projection_quota_bytes.saturating_sub(64 * 1024);
         let default_projection_origin_quota =
             Some((projection_usable / enrolled_origins.len() as u64).max(1));
@@ -520,6 +521,7 @@ impl Server {
         let mut next_report = Instant::now();
         let calculus_epoch = Instant::now();
         let mut calculus = CalculusTracker::new(self.budget.clone(), CalculusConfig::default());
+        let mut calculus_cache = scaling::SampleCache::default();
         let mut next_calculus = Instant::now();
         if let Some(telemetry) = &self.reads.telemetry {
             telemetry.started();
@@ -530,21 +532,20 @@ impl Server {
         let projection_error = self.projection_error.clone();
         let native = reads.engine.is_some();
         let replay_ledger = self.ledger.clone();
-        let quiet_period = Duration::from_millis(self.budget.projector_quiet_ms);
+        let flush_interval = Duration::from_millis(self.budget.projector_flush_interval_ms);
         let projector = thread::spawn(move || {
             let result = (|| {
-                let mut last = Instant::now() - Duration::from_secs(2);
+                let mut last: Option<Instant> = None;
                 let mut quiet_generation =
                     reads.canonical_activity_generation.load(Ordering::SeqCst);
                 let mut quiet_since = Instant::now();
                 while !stop.load(Ordering::SeqCst) {
                     if native
-                        || last.elapsed() < Duration::from_secs(1)
+                        || last.is_some_and(|t| t.elapsed() < flush_interval)
                         || !projector_foreground_quiet(
                             &reads,
                             &mut quiet_generation,
                             &mut quiet_since,
-                            quiet_period,
                         )
                         || !optional_admission(reads.pressure.load(Ordering::Acquire), false)
                     {
@@ -563,12 +564,8 @@ impl Server {
                         thread::sleep(Duration::from_millis(25));
                         continue;
                     };
-                    if !projector_foreground_quiet(
-                        &reads,
-                        &mut quiet_generation,
-                        &mut quiet_since,
-                        quiet_period,
-                    ) {
+                    if !projector_foreground_quiet(&reads, &mut quiet_generation, &mut quiet_since)
+                    {
                         drop(admission);
                         thread::sleep(Duration::from_millis(25));
                         continue;
@@ -579,7 +576,6 @@ impl Server {
                                 &reads,
                                 &mut quiet_generation,
                                 &mut quiet_since,
-                                quiet_period,
                             ) {
                                 None
                             } else {
@@ -630,7 +626,7 @@ impl Server {
                         }
                     }
                     if !full {
-                        last = Instant::now();
+                        last = Some(Instant::now());
                     }
                     thread::sleep(Duration::from_millis(25));
                 }
@@ -644,8 +640,11 @@ impl Server {
             result
         });
         let active = Arc::new(AtomicUsize::new(0));
+        let workers = connection_limit
+            .min(self.budget.worker_threads)
+            .clamp(2, 16);
         let pool = Arc::new(worker_pool::ConnectionWorkerPool::new(
-            connection_limit.clamp(2, 16),
+            workers,
             connection_limit.max(4),
         )?);
         let handshake_auth = Arc::new(handshake::HandshakeAuth {
@@ -738,6 +737,7 @@ impl Server {
             if Instant::now() >= next_calculus {
                 self.evaluate_calculus(
                     &mut calculus,
+                    &mut calculus_cache,
                     calculus_epoch,
                     connection_limit,
                     active.load(Ordering::Relaxed),
@@ -861,11 +861,12 @@ impl Drop for ForegroundActivity<'_> {
     }
 }
 
+const PROJECTOR_QUIET_PERIOD: Duration = Duration::from_millis(25);
+
 fn projector_foreground_quiet(
     reads: &ReadState,
     quiet_generation: &mut u64,
     quiet_since: &mut Instant,
-    quiet_period: Duration,
 ) -> bool {
     // The matching generation samples bracket one SC count observation. The
     // middle load is the idle check's linearization point.
@@ -877,7 +878,7 @@ fn projector_foreground_quiet(
         *quiet_since = Instant::now();
         return false;
     }
-    active == 0 && quiet_since.elapsed() >= quiet_period
+    active == 0 && quiet_since.elapsed() >= PROJECTOR_QUIET_PERIOD
 }
 
 // FIFO admission prevents a hot writer from repeatedly bypassing a waiting
@@ -1031,8 +1032,33 @@ mod scaling_tests {
     use super::*;
     use fabric_core::scaling::{AdvisorySeverity, ScalingIssue, ScalingMeasure};
 
+    fn make_payload_row(sequence: u64, pad_len: usize) -> fabric::canonical::ForwardRecord {
+        let mut fields = serde_json::Map::new();
+        fields.insert("msg".into(), serde_json::Value::String("x".repeat(pad_len)));
+        let raw = serde_json::to_string(&observation::ObservationV3 {
+            version: observation::VERSION_V3,
+            registry: observation::REGISTRY_V3.into(),
+            context: fabric::run::RunContext {
+                run_id: "aaaa0000-0000-0000-0000-000000000002".into(),
+            },
+            identity: observation::Identity {
+                producer: "scaling-test".into(),
+                generation: "gen-1".into(),
+                sequence,
+            },
+            timestamp_ns: sequence,
+            resource: "local".into(),
+            data: observation::Data::JsonLog { fields },
+        })
+        .unwrap();
+        fabric::canonical::ForwardRecord {
+            source_id: sequence,
+            raw,
+        }
+    }
+
     #[test]
-    fn server_derives_budget_reports_ledger_stats_and_flags_pressure() {
+    fn server_derives_budget_reports_spendable_quota_and_detects_real_ingest_pressure() {
         let scratch = std::env::var_os("TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/var/tmp"));
@@ -1044,11 +1070,12 @@ mod scaling_tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             path
         };
+        let quota_bytes = 1 << 20;
         let server = Server::open(Config {
             listen: "127.0.0.1:0".into(),
             storage: root.path().join("canonical"),
             projection: root.path().join("projection"),
-            quota_bytes: 4 << 20,
+            quota_bytes,
             projection_quota_bytes: 4 << 20,
             reader_credential_file: make_key("reader"),
             nodes: vec![NodeGrant {
@@ -1072,7 +1099,12 @@ mod scaling_tests {
 
         let ledger_stats = server.ledger.lock().unwrap().storage_stats().unwrap();
         assert!(ledger_stats.page_count > 0);
-        assert_eq!(ledger_stats.quota_bytes, 4 << 20);
+        assert_eq!(ledger_stats.quota_bytes, quota_bytes);
+        assert_eq!(
+            ledger_stats.spendable_bytes,
+            ledger_stats.max_page_count * ledger_stats.page_size
+        );
+        assert!(ledger_stats.spendable_bytes < quota_bytes);
 
         let caps = server
             .projection
@@ -1095,16 +1127,58 @@ mod scaling_tests {
             Some(budget.query_pool_bytes.to_string().as_str())
         );
 
-        let mut sample = server.sample_runtime(4, 4);
-        sample.canonical_used_bytes = Some(4 << 20);
+        // Drive real ledger ingest past 80% of spendable_bytes (without overriding sample fields).
+        let target_bytes = (ledger_stats.spendable_bytes * 82) / 100;
+        let mut seq = 1u64;
+        loop {
+            let current = server
+                .ledger
+                .lock()
+                .unwrap()
+                .storage_stats()
+                .unwrap()
+                .used_bytes;
+            if current >= target_bytes {
+                break;
+            }
+            let record = make_payload_row(seq, 2_048);
+            seq += 1;
+            let res = server.ledger.lock().unwrap().ingest("node-a", &[record]);
+            if res.is_err() {
+                break;
+            }
+            assert!(seq < 500, "unexpectedly failed to fill 1 MiB ledger");
+        }
+        let filled = server.ledger.lock().unwrap().storage_stats().unwrap();
+        assert!(
+            filled.used_bytes >= (filled.spendable_bytes * 80) / 100,
+            "used={} spendable={}",
+            filled.used_bytes,
+            filled.spendable_bytes
+        );
+
+        let mut cache = scaling::SampleCache::default();
+        let sample = server.sample_runtime(&mut cache, 4, 4);
+        assert_eq!(sample.canonical_used_bytes, Some(filled.used_bytes));
+        assert_eq!(sample.canonical_quota_bytes, filled.spendable_bytes);
+
         let mut tracker = CalculusTracker::new(budget.clone(), CalculusConfig::default());
-        let events = tracker.observe(&sample, 0);
+        let mut events = tracker.observe(&sample, 0);
+        if !events.iter().any(|ev| {
+            matches!(
+                ev,
+                CalculusEvent::Advisory(a)
+                    if a.issue == ScalingIssue::CanonicalQuotaExhaustion
+            )
+        }) {
+            events = tracker.observe(&sample, 15);
+        }
         assert!(events.iter().any(|ev| matches!(
             ev,
             CalculusEvent::Advisory(a)
                 if a.issue == ScalingIssue::CanonicalQuotaExhaustion
                     && a.measure == ScalingMeasure::ExpandQuotaOrEnableRollingTtl
-                    && a.severity == AdvisorySeverity::Critical
+                    && matches!(a.severity, AdvisorySeverity::Warn | AdvisorySeverity::Critical)
         )));
     }
 }

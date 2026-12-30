@@ -126,12 +126,12 @@ impl ServeConfig {
         // AlertJournal::open_existing repeats identity, private-directory and disk checks.
         let metadata =
             fs::symlink_metadata(&inbox.journal_path).map_err(|_| "alert journal unavailable")?;
-        if !is_private_dir_metadata(&metadata, rustix::process::getuid().as_raw()) {
+        if !is_private_dir_metadata(&metadata, rustix::process::geteuid().as_raw()) {
             return Err("alert journal unavailable".into());
         }
         let database = fs::symlink_metadata(inbox.journal_path.join("alert.sqlite"))
             .map_err(|_| "alert journal unavailable")?;
-        if !is_private_file_metadata(&database, rustix::process::getuid().as_raw()) {
+        if !is_private_file_metadata(&database, rustix::process::geteuid().as_raw()) {
             return Err("alert journal unavailable".into());
         }
         let journal =
@@ -170,7 +170,7 @@ pub(crate) fn secret(path: &Path) -> Result<String, String> {
     .map_err(|e| format!("failed opening credential {}: {e}", path.display()))?;
     let mut file = fs::File::from(fd);
     let m = file.metadata().map_err(|e| e.to_string())?;
-    if !is_private_file_metadata(&m, rustix::process::getuid().as_raw()) || m.len() > 256 {
+    if !is_private_file_metadata(&m, rustix::process::geteuid().as_raw()) || m.len() > 256 {
         return Err("credential must be a private owned regular file <=256 bytes".into());
     }
     let mut s = String::new();

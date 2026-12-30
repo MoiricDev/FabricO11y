@@ -653,7 +653,6 @@ fn projection_tuning_enables_zstd_reports_pool_and_tracks_stats() {
         host_memory_total_bytes: Some(952 * 1024 * 1024),
         effective_cpu_millicores: Some(2_000),
         storage_tier: StorageTier::RotationalOrStandardPd,
-        ..HostEnvelope::default()
     });
     let tuning = ProjectionTuning::from_budget(&budget);
 

@@ -29,6 +29,7 @@ const COLUMNS: &str = "id,origin,source_id,raw,raw_len,raw_hash";
 
 pub struct LedgerStorageStats {
     pub used_bytes: u64,
+    pub spendable_bytes: u64,
     pub quota_bytes: u64,
     pub page_count: u64,
     pub max_page_count: u64,
@@ -55,7 +56,7 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 pub fn private_dir(dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(dir) {
-        Ok(m) if !is_private_dir_metadata(&m, rustix::process::getuid().as_raw()) => {
+        Ok(m) if !is_private_dir_metadata(&m, rustix::process::geteuid().as_raw()) => {
             return Err("state must be a private owned directory".into());
         }
         Ok(_) => (),
@@ -90,10 +91,11 @@ fn enforce_private_state_files(dir: &Path, names: &[&str]) -> Result<(), String>
                 let st = rustix::fs::fstat(&fd).map_err(err)?;
                 if rustix::fs::FileType::from_raw_mode(st.st_mode as _)
                     != rustix::fs::FileType::RegularFile
+                    || st.st_uid != rustix::process::geteuid().as_raw()
                 {
                     return Err("invalid state file".into());
                 }
-                if ((st.st_mode as u32) & 0o777) != 0o600 {
+                if ((st.st_mode as u32) & 0o7777) != 0o600 {
                     rustix::fs::fchmod(&fd, rustix::fs::Mode::from_raw_mode(0o600)).map_err(err)?;
                 }
             }
@@ -197,7 +199,7 @@ impl Ledger {
             if let Ok(m) = fs::symlink_metadata(dir.join(name))
                 && (m.file_type().is_symlink()
                     || !m.is_file()
-                    || m.uid() != rustix::process::getuid().as_raw())
+                    || m.uid() != rustix::process::geteuid().as_raw())
             {
                 return Err("invalid state file".into());
             }
@@ -1278,6 +1280,7 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
         let page_size = page("page_size")?;
         Ok(LedgerStorageStats {
             used_bytes: page_count.saturating_mul(page_size),
+            spendable_bytes: max_page_count.saturating_mul(page_size),
             quota_bytes: self.quota,
             page_count,
             max_page_count,

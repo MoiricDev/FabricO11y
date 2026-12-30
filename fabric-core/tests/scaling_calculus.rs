@@ -13,12 +13,7 @@ fn e2_micro_budget() -> ResourceBudget {
         cgroup_memory_limit_bytes: Some(540 * MIB),
         host_memory_total_bytes: Some(952 * MIB),
         effective_cpu_millicores: Some(2_000),
-        canonical_fs_total_bytes: Some(22 * GIB),
-        canonical_fs_avail_bytes: Some(18 * GIB),
-        projection_fs_total_bytes: Some(22 * GIB),
-        projection_fs_avail_bytes: Some(18 * GIB),
         storage_tier: StorageTier::RotationalOrStandardPd,
-        nofile_soft_limit: Some(65_536),
     })
 }
 
@@ -32,6 +27,7 @@ fn healthy_sample() -> RuntimeSample {
         psi_io_some_avg10_bps: 100,
         psi_io_full_avg10_bps: 0,
         psi_cpu_some_avg10_bps: 100,
+        cpu_steal_bps: None,
         open_descriptors: Some(64),
         nofile_soft_limit: Some(65_536),
         canonical_used_bytes: Some(200 * MIB),
@@ -45,6 +41,7 @@ fn healthy_sample() -> RuntimeSample {
         canonical_fs_avail_bytes: Some(18 * GIB),
         projection_fs_total_bytes: Some(22 * GIB),
         projection_fs_avail_bytes: Some(18 * GIB),
+        same_backing_fs: false,
         projection_lag_rows: Some(0),
         active_connections: 2,
         connection_limit: 16,
@@ -65,7 +62,7 @@ fn derives_budgets_across_host_profiles() {
     );
     assert_eq!(micro.parquet_compression.zstd_level(), 1);
     assert_eq!(micro.parquet_row_group_rows, 2_048);
-    assert_eq!(micro.projector_quiet_ms, 500);
+    assert_eq!(micro.projector_flush_interval_ms, 2_000);
     assert_eq!(micro.worker_threads, 4);
 
     let blade = ResourceBudget::derive(&HostEnvelope {
@@ -73,7 +70,6 @@ fn derives_budgets_across_host_profiles() {
         host_memory_total_bytes: Some(32 * GIB),
         effective_cpu_millicores: Some(12_000),
         storage_tier: StorageTier::SolidStateOrNvme,
-        ..HostEnvelope::default()
     });
     assert_eq!(blade.effective_memory_bytes, 32 * GIB);
     assert_eq!(blade.query_pool_bytes, (4 * GIB) as usize);
@@ -83,8 +79,8 @@ fn derives_budgets_across_host_profiles() {
         ParquetCompressionProfile::ZstdBalanced
     );
     assert_eq!(blade.parquet_compression.zstd_level(), 3);
-    assert_eq!(blade.parquet_row_group_rows, 16_384);
-    assert_eq!(blade.projector_quiet_ms, 25);
+    assert_eq!(blade.parquet_row_group_rows, 8_192);
+    assert_eq!(blade.projector_flush_interval_ms, 1_000);
     assert_eq!(blade.worker_threads, 16);
 
     let empty = ResourceBudget::derive(&HostEnvelope::default());
@@ -93,7 +89,7 @@ fn derives_budgets_across_host_profiles() {
     assert_eq!(empty.query_pool_bytes, (256 * MIB) as usize);
     assert_eq!(empty.sqlite_cache_kib, 8_192);
     assert_eq!(empty.parquet_row_group_rows, 4_096);
-    assert_eq!(empty.projector_quiet_ms, 25);
+    assert_eq!(empty.projector_flush_interval_ms, 1_000);
     assert_eq!(empty.worker_threads, 4);
 
     let cgroup_wins = ResourceBudget::derive(&HostEnvelope {
@@ -101,7 +97,6 @@ fn derives_budgets_across_host_profiles() {
         host_memory_total_bytes: Some(64 * GIB),
         effective_cpu_millicores: Some(1_000),
         storage_tier: StorageTier::SolidStateOrNvme,
-        ..HostEnvelope::default()
     });
     assert_eq!(cgroup_wins.effective_memory_bytes, 2 * GIB);
     assert_eq!(cgroup_wins.query_pool_bytes, (512 * MIB) as usize);
@@ -336,10 +331,11 @@ fn tracker_enforces_hysteresis_cooldown_escalation_and_recovery() {
     // 2. Cooldown suppresses repeat Warn.
     assert!(tracker.observe(&warn, 30).is_empty());
 
-    // 3. Escalation Warn -> Critical bypasses cooldown immediately (after 2nd confirm on non-immediate issue).
+    // 3. Escalation Warn -> Critical on non-immediate issue requires confirm_needed consecutive Critical samples.
     let mut crit = warn.clone();
     crit.psi_cpu_some_avg10_bps = 4_000;
-    let esc = tracker.observe(&crit, 45);
+    assert!(tracker.observe(&crit, 45).is_empty());
+    let esc = tracker.observe(&crit, 60);
     assert_eq!(esc.len(), 1);
     match &esc[0] {
         CalculusEvent::Advisory(a) => assert_eq!(a.severity, AdvisorySeverity::Critical),
@@ -348,8 +344,8 @@ fn tracker_enforces_hysteresis_cooldown_escalation_and_recovery() {
 
     // 4. Recovery after 2 consecutive healthy samples.
     let healthy = healthy_sample();
-    assert!(tracker.observe(&healthy, 60).is_empty());
-    let rec = tracker.observe(&healthy, 75);
+    assert!(tracker.observe(&healthy, 75).is_empty());
+    let rec = tracker.observe(&healthy, 90);
     assert_eq!(rec.len(), 1);
     match &rec[0] {
         CalculusEvent::Recovered { issue, .. } => {
@@ -368,4 +364,80 @@ fn tracker_enforces_hysteresis_cooldown_escalation_and_recovery() {
             if a.issue == ScalingIssue::CanonicalQuotaExhaustion
                 && a.severity == AdvisorySeverity::Critical
     )));
+}
+
+#[test]
+fn psi_fallback_uses_consistent_ceiling_steal_attribution_and_same_fs_sum() {
+    let budget = e2_micro_budget();
+
+    // PSI memory fallback uses 10_000 ceiling matching util_bps scale.
+    let mut mem_psi = healthy_sample();
+    mem_psi.memory_working_set_bytes = None;
+    mem_psi.memory_limit_bytes = None;
+    mem_psi.psi_mem_full_avg10_bps = 250;
+    let advs = evaluate_snapshot(&budget, None, &mem_psi, 0);
+    let mem = advs
+        .iter()
+        .find(|a| a.issue == ScalingIssue::MemoryCeilingPressure)
+        .unwrap();
+    assert_eq!(mem.ceiling, 10_000);
+    assert_eq!(mem.measured, 250);
+    assert_eq!(mem.utilization_bps, 250);
+
+    // Hypervisor CPU steal attributes contention instead of blindly blaming cgroup quota.
+    let mut steal = healthy_sample();
+    steal.psi_cpu_some_avg10_bps = 2_000;
+    steal.cpu_steal_bps = Some(1_500);
+    let advs = evaluate_snapshot(&budget, None, &steal, 0);
+    let cpu = advs
+        .iter()
+        .find(|a| a.issue == ScalingIssue::CpuThrottleOrSaturation)
+        .unwrap();
+    assert!(cpu.summary.contains("steal_bps=1500"));
+    assert!(cpu.recommendation.contains("hypervisor CPU steal"));
+
+    // Shared backing FS sums remaining canonical + projection quotas.
+    let mut shared = healthy_sample();
+    shared.same_backing_fs = true;
+    shared.canonical_fs_total_bytes = Some(22 * GIB);
+    shared.canonical_fs_avail_bytes = Some(10 * GIB);
+    shared.projection_fs_total_bytes = Some(22 * GIB);
+    shared.projection_fs_avail_bytes = Some(10 * GIB);
+    // canonical remaining ~7.8 GiB + projection remaining ~5.9 GiB = ~13.7 GiB > 10 GiB avail.
+    let advs = evaluate_snapshot(&budget, None, &shared, 0);
+    let fs_adv = advs
+        .iter()
+        .find(|a| a.issue == ScalingIssue::BackingVolumeLowFreeSpace)
+        .unwrap();
+    assert_eq!(fs_adv.metric_name, "shared_fs_avail_bytes");
+
+    // Separate backing volumes do NOT sum across devices.
+    shared.same_backing_fs = false;
+    assert!(
+        evaluate_snapshot(&budget, None, &shared, 0)
+            .iter()
+            .all(|a| a.issue != ScalingIssue::BackingVolumeLowFreeSpace)
+    );
+}
+
+#[test]
+fn log_formatting_sanitizes_control_and_token_characters() {
+    let mut adv = evaluate_snapshot(
+        &e2_micro_budget(),
+        None,
+        &{
+            let mut s = healthy_sample();
+            s.psi_cpu_some_avg10_bps = 2_000;
+            s
+        },
+        0,
+    )
+    .pop()
+    .unwrap();
+    adv.metric_name = "bad metric\x1b[31m=\"x\"".into();
+    adv.summary = "evil\x1b]0;pwn\x07\n\"quote\"".into();
+    let line = adv.format_log_line();
+    assert!(!line.chars().any(|c| c.is_control()));
+    assert!(line.contains("metric=bad_metric__31m__x_"));
+    assert!(line.contains("\\x1b]0;pwn\\x07\\n'quote'"));
 }
