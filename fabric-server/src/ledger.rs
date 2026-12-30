@@ -4,6 +4,9 @@
 use fabric::{
     canonical::{CanonicalRow, ForwardRecord, MAX_BATCH, MAX_BATCH_BYTES},
     observation::{self, Identity},
+    private_fs::{
+        ExclusiveLock, create_private_dir_0700, is_private_dir_metadata, sha256_hex as digest,
+    },
 };
 mod issuer;
 
@@ -17,19 +20,12 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Read,
     os::fd::OwnedFd,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 pub(crate) const RESERVE: u64 = 128 * 1024;
 const NODE_QUOTA_SHARE_DIVISOR: u64 = 4;
 const COLUMNS: &str = "id,origin,source_id,raw,raw_len,raw_hash";
-/// Explicitly releases `flock` before closing so sibling `fork()`s do not pin `owner.lock`.
-struct ExclusiveLock(File);
-impl Drop for ExclusiveLock {
-    fn drop(&mut self) {
-        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
-    }
-}
 
 pub struct LedgerStorageStats {
     pub used_bytes: u64,
@@ -57,40 +53,14 @@ pub struct Ledger {
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
-fn digest(raw: &[u8]) -> String {
-    Sha256::digest(raw)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
 pub fn private_dir(dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(dir) {
-        Ok(m)
-            if !m.is_dir()
-                || m.file_type().is_symlink()
-                || m.uid() != rustix::process::getuid().as_raw()
-                || m.permissions().mode() & 0o077 != 0 =>
-        {
+        Ok(m) if !is_private_dir_metadata(&m, rustix::process::getuid().as_raw()) => {
             return Err("state must be a private owned directory".into());
         }
         Ok(_) => (),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-            builder.create(dir).map_err(err)?;
-            let dir_fd = rustix::fs::open(
-                dir,
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::DIRECTORY
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(err)?;
-            rustix::fs::fchmod(&dir_fd, rustix::fs::Mode::from_raw_mode(0o700)).map_err(err)?;
-            if let Some(p) = dir.parent() {
-                File::open(p).and_then(|f| f.sync_all()).map_err(err)?;
-            }
+            create_private_dir_0700(dir, false, true)?;
         }
         Err(e) => return Err(err(e)),
     }
@@ -243,7 +213,7 @@ impl Ledger {
         rustix::fs::fchmod(&lock, rustix::fs::Mode::from_raw_mode(0o600)).map_err(err)?;
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .map_err(err)?;
-        let lock = ExclusiveLock(lock);
+        let lock = ExclusiveLock::new(lock);
         let owner_dir = rustix::fs::open(
             dir,
             rustix::fs::OFlags::RDONLY
