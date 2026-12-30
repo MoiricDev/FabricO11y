@@ -79,20 +79,24 @@ fn inactive_file_bytes(directory: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn memory_inputs(root: &Path, membership: &str) -> MemoryPressure {
-    let Some(path) = membership.lines().find_map(|line| line.strip_prefix("0::")) else {
-        return MemoryPressure::default();
-    };
-    let path = Path::new(path);
-    let Ok(relative) = path.strip_prefix("/") else {
-        return MemoryPressure::default();
-    };
+fn cgroup_v2_relative_path(membership: &str) -> Option<&Path> {
+    let path = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?;
+    let relative = Path::new(path).strip_prefix("/").ok()?;
     if relative
         .components()
         .any(|part| part == Component::ParentDir)
     {
-        return MemoryPressure::default();
+        return None;
     }
+    Some(relative)
+}
+
+fn memory_inputs(root: &Path, membership: &str) -> MemoryPressure {
+    let Some(relative) = cgroup_v2_relative_path(membership) else {
+        return MemoryPressure::default();
+    };
     let mut inputs = MemoryPressure::default();
     for directory in relative.ancestors() {
         let directory = root.join(directory);
@@ -266,16 +270,7 @@ fn parse_cpu_max(text: &str) -> Option<u32> {
 }
 
 fn cpu_millicores_from_cgroup(root: &Path, membership: &str) -> Option<u32> {
-    let path = membership
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))?;
-    let relative = Path::new(path).strip_prefix("/").ok()?;
-    if relative
-        .components()
-        .any(|part| part == Component::ParentDir)
-    {
-        return None;
-    }
+    let relative = cgroup_v2_relative_path(membership)?;
     let mut limit: Option<u32> = None;
     for directory in relative.ancestors() {
         let Ok(raw) = fs::read_to_string(root.join(directory).join("cpu.max")) else {

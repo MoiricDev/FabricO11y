@@ -1,371 +1,14 @@
-//! Deterministic Sans-I/O environment budget derivation and self-aware scaling calculus.
-//!
-//! All math uses integer/basis-point arithmetic (`0..=10_000` bps = `0.00%..=100.00%`)
-//! with no floating point, filesystem, network, clock, or vendor-model dependencies.
+//! Pure integer/basis-point evaluation rules and hysteresis tracker for scaling advisories.
 
+use super::{
+    AdvisorySeverity, CalculusConfig, CalculusEvent, GIB, KIB, ResourceBudget, RuntimeSample,
+    ScalingAdvisory, ScalingIssue, ScalingMeasure, StorageTier,
+};
 use admission_kernel::telemetry::elastic_spendable;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-const KIB: u64 = 1024;
-const MIB: u64 = 1024 * 1024;
-const GIB: u64 = 1024 * 1024 * 1024;
-
-const DEFAULT_MEMORY_BYTES: u64 = GIB;
-const DEFAULT_CPU_MILLICORES: u32 = 2_000;
 const MAX_ETA_SECONDS: u64 = 30 * 86_400;
 const BPS_SCALE: u128 = 10_000;
-
-/// Coarse physical storage performance tier reported by the host probe.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum StorageTier {
-    #[default]
-    Unknown,
-    RotationalOrStandardPd,
-    SolidStateOrNvme,
-}
-
-impl StorageTier {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unknown => "unknown",
-            Self::RotationalOrStandardPd => "rotational_or_standard_pd",
-            Self::SolidStateOrNvme => "solid_state_or_nvme",
-        }
-    }
-}
-
-/// ZSTD compression tier selected for projection Parquet segments.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ParquetCompressionProfile {
-    ZstdFast,
-    ZstdBalanced,
-}
-
-impl ParquetCompressionProfile {
-    pub const fn zstd_level(self) -> i32 {
-        match self {
-            Self::ZstdFast => 1,
-            Self::ZstdBalanced => 3,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ZstdFast => "zstd_fast",
-            Self::ZstdBalanced => "zstd_balanced",
-        }
-    }
-}
-
-/// Host and cgroup physical ceilings observed at startup.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostEnvelope {
-    pub cgroup_memory_limit_bytes: Option<u64>,
-    pub host_memory_total_bytes: Option<u64>,
-    pub effective_cpu_millicores: Option<u32>,
-    pub canonical_fs_total_bytes: Option<u64>,
-    pub canonical_fs_avail_bytes: Option<u64>,
-    pub projection_fs_total_bytes: Option<u64>,
-    pub projection_fs_avail_bytes: Option<u64>,
-    pub storage_tier: StorageTier,
-    pub nofile_soft_limit: Option<u64>,
-}
-
-/// Runtime resource budgets derived deterministically from a [`HostEnvelope`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceBudget {
-    pub effective_memory_bytes: u64,
-    pub effective_cpu_millicores: u32,
-    pub storage_tier: StorageTier,
-    pub query_pool_bytes: usize,
-    pub sqlite_cache_kib: u32,
-    pub parquet_compression: ParquetCompressionProfile,
-    pub parquet_row_group_rows: usize,
-    pub projector_quiet_ms: u64,
-    pub worker_threads: usize,
-}
-
-impl ResourceBudget {
-    pub fn derive(envelope: &HostEnvelope) -> Self {
-        let effective_memory_bytes = match (
-            envelope.cgroup_memory_limit_bytes.filter(|&v| v > 0),
-            envelope.host_memory_total_bytes.filter(|&v| v > 0),
-        ) {
-            (Some(cg), Some(host)) => cg.min(host),
-            (Some(cg), None) => cg,
-            (None, Some(host)) => host,
-            (None, None) => DEFAULT_MEMORY_BYTES,
-        };
-        let effective_cpu_millicores = envelope
-            .effective_cpu_millicores
-            .filter(|&c| c > 0)
-            .unwrap_or(DEFAULT_CPU_MILLICORES);
-        let query_pool_u64 = (effective_memory_bytes / 4).clamp(32 * MIB, 4 * GIB);
-        let query_pool_bytes = usize::try_from(query_pool_u64).unwrap_or((256 * MIB) as usize);
-        let sqlite_cache_kib = ((effective_memory_bytes / 128) / KIB).clamp(512, 32_768) as u32;
-        let parquet_compression =
-            if effective_cpu_millicores >= 8_000 && effective_memory_bytes >= 8 * GIB {
-                ParquetCompressionProfile::ZstdBalanced
-            } else {
-                ParquetCompressionProfile::ZstdFast
-            };
-        let parquet_row_group_rows = if effective_memory_bytes < GIB {
-            2_048
-        } else if effective_memory_bytes < 4 * GIB {
-            4_096
-        } else if effective_memory_bytes < 16 * GIB {
-            8_192
-        } else {
-            16_384
-        };
-        let projector_quiet_ms = match envelope.storage_tier {
-            StorageTier::RotationalOrStandardPd => 500,
-            StorageTier::SolidStateOrNvme | StorageTier::Unknown => 25,
-        };
-        let whole_cpus = usize::try_from((effective_cpu_millicores / 1_000).max(1)).unwrap_or(1);
-        let worker_threads = whole_cpus.saturating_mul(2).clamp(2, 16);
-        Self {
-            effective_memory_bytes,
-            effective_cpu_millicores,
-            storage_tier: envelope.storage_tier,
-            query_pool_bytes,
-            sqlite_cache_kib,
-            parquet_compression,
-            parquet_row_group_rows,
-            projector_quiet_ms,
-            worker_threads,
-        }
-    }
-
-    pub fn format_log_line(&self) -> String {
-        format!(
-            "fabric-server: scaling-budget eff_mem_bytes={} eff_cpu_m={} storage_tier={} query_pool_bytes={} sqlite_cache_kib={} parquet_codec={} parquet_zstd_level={} parquet_row_group_rows={} projector_quiet_ms={} worker_threads={}",
-            self.effective_memory_bytes,
-            self.effective_cpu_millicores,
-            self.storage_tier.as_str(),
-            self.query_pool_bytes,
-            self.sqlite_cache_kib,
-            self.parquet_compression.as_str(),
-            self.parquet_compression.zstd_level(),
-            self.parquet_row_group_rows,
-            self.projector_quiet_ms,
-            self.worker_threads,
-        )
-    }
-}
-
-/// Live physical and storage measurements evaluated by the scaling calculus.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuntimeSample {
-    pub memory_working_set_bytes: Option<u64>,
-    pub memory_limit_bytes: Option<u64>,
-    pub memory_spendable_bytes: Option<u64>,
-    pub psi_mem_some_avg10_bps: u32,
-    pub psi_mem_full_avg10_bps: u32,
-    pub psi_io_some_avg10_bps: u32,
-    pub psi_io_full_avg10_bps: u32,
-    pub psi_cpu_some_avg10_bps: u32,
-    pub open_descriptors: Option<u64>,
-    pub nofile_soft_limit: Option<u64>,
-    pub canonical_used_bytes: Option<u64>,
-    pub canonical_quota_bytes: u64,
-    pub projection_used_bytes: Option<u64>,
-    pub projection_quota_bytes: u64,
-    pub projection_manifest_bytes: Option<u64>,
-    pub projection_max_manifest_bytes: u64,
-    pub projection_segment_count: Option<u64>,
-    pub canonical_fs_total_bytes: Option<u64>,
-    pub canonical_fs_avail_bytes: Option<u64>,
-    pub projection_fs_total_bytes: Option<u64>,
-    pub projection_fs_avail_bytes: Option<u64>,
-    pub projection_lag_rows: Option<u64>,
-    pub active_connections: usize,
-    pub connection_limit: usize,
-    pub enrolled_origins: usize,
-    pub storage_tier: StorageTier,
-}
-
-/// Severity rank for emitted scaling advisories.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AdvisorySeverity {
-    Warn,
-    Critical,
-}
-
-impl AdvisorySeverity {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Warn => "warn",
-            Self::Critical => "critical",
-        }
-    }
-}
-
-/// Specific physical bottleneck detected by the scaling calculus.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScalingIssue {
-    MemoryCeilingPressure,
-    DescriptorCeilingPressure,
-    CpuThrottleOrSaturation,
-    StorageIoBottleneck,
-    CanonicalQuotaExhaustion,
-    ProjectionQuotaExhaustion,
-    ProjectionManifestCapApproaching,
-    ProjectionSmallSegmentFragmentation,
-    BackingVolumeLowFreeSpace,
-    ProjectionBacklogLag,
-    ConnectionPoolSaturation,
-    MultiOriginFanInPressure,
-    ColdHistoryBurstCandidate,
-}
-
-impl ScalingIssue {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::MemoryCeilingPressure => "memory_ceiling_pressure",
-            Self::DescriptorCeilingPressure => "descriptor_ceiling_pressure",
-            Self::CpuThrottleOrSaturation => "cpu_throttle_or_saturation",
-            Self::StorageIoBottleneck => "storage_io_bottleneck",
-            Self::CanonicalQuotaExhaustion => "canonical_quota_exhaustion",
-            Self::ProjectionQuotaExhaustion => "projection_quota_exhaustion",
-            Self::ProjectionManifestCapApproaching => "projection_manifest_cap_approaching",
-            Self::ProjectionSmallSegmentFragmentation => "projection_small_segment_fragmentation",
-            Self::BackingVolumeLowFreeSpace => "backing_volume_low_free_space",
-            Self::ProjectionBacklogLag => "projection_backlog_lag",
-            Self::ConnectionPoolSaturation => "connection_pool_saturation",
-            Self::MultiOriginFanInPressure => "multi_origin_fan_in_pressure",
-            Self::ColdHistoryBurstCandidate => "cold_history_burst_candidate",
-        }
-    }
-
-    const fn immediate_on_critical(self) -> bool {
-        matches!(
-            self,
-            Self::MemoryCeilingPressure
-                | Self::DescriptorCeilingPressure
-                | Self::CanonicalQuotaExhaustion
-                | Self::ProjectionQuotaExhaustion
-                | Self::ProjectionManifestCapApproaching
-                | Self::BackingVolumeLowFreeSpace
-        )
-    }
-}
-
-/// Recommended vertical, storage, operational, or justified distributed measure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScalingMeasure {
-    VerticalRam,
-    VerticalCpu,
-    StorageTierUpgrade,
-    RaiseDescriptorLimit,
-    ExpandQuotaOrEnableRollingTtl,
-    CompactProjectionSegments,
-    ExpandBackingVolume,
-    RaiseConnectionLimit,
-    EdgePushdownFederation,
-    StatelessBurstOffload,
-}
-
-impl ScalingMeasure {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::VerticalRam => "vertical_ram",
-            Self::VerticalCpu => "vertical_cpu",
-            Self::StorageTierUpgrade => "storage_tier_upgrade",
-            Self::RaiseDescriptorLimit => "raise_descriptor_limit",
-            Self::ExpandQuotaOrEnableRollingTtl => "expand_quota_or_enable_rolling_ttl",
-            Self::CompactProjectionSegments => "compact_projection_segments",
-            Self::ExpandBackingVolume => "expand_backing_volume",
-            Self::RaiseConnectionLimit => "raise_connection_limit",
-            Self::EdgePushdownFederation => "edge_pushdown_federation",
-            Self::StatelessBurstOffload => "stateless_burst_offload",
-        }
-    }
-}
-
-/// Actionable scaling advisory pointing to one bottleneck and remedy.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScalingAdvisory {
-    pub severity: AdvisorySeverity,
-    pub issue: ScalingIssue,
-    pub measure: ScalingMeasure,
-    pub metric_name: String,
-    pub measured: u64,
-    pub ceiling: u64,
-    pub utilization_bps: u32,
-    pub eta_seconds: Option<u64>,
-    pub summary: String,
-    pub recommendation: String,
-}
-
-impl ScalingAdvisory {
-    pub fn format_log_line(&self) -> String {
-        let pct_whole = self.utilization_bps / 100;
-        let pct_frac = self.utilization_bps % 100;
-        let eta = self
-            .eta_seconds
-            .map(|s| format!(" eta_s={s}"))
-            .unwrap_or_default();
-        format!(
-            "fabric-server: scaling-calculus level={} issue={} measure={} metric={} measured={} ceiling={} util_pct={pct_whole}.{pct_frac:02}{eta} summary=\"{}\" recommend=\"{}\"",
-            self.severity.as_str(),
-            self.issue.as_str(),
-            self.measure.as_str(),
-            escape_log_field(&self.metric_name),
-            self.measured,
-            self.ceiling,
-            escape_log_field(&self.summary),
-            escape_log_field(&self.recommendation),
-        )
-    }
-}
-
-/// Transition emitted by [`CalculusTracker`] after hysteresis and cooldown checks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CalculusEvent {
-    Advisory(ScalingAdvisory),
-    Recovered {
-        issue: ScalingIssue,
-        summary: String,
-    },
-}
-
-impl CalculusEvent {
-    pub fn format_log_line(&self) -> String {
-        match self {
-            Self::Advisory(advisory) => advisory.format_log_line(),
-            Self::Recovered { issue, summary } => format!(
-                "fabric-server: scaling-calculus level=info issue={} state=recovered summary=\"{}\"",
-                issue.as_str(),
-                escape_log_field(summary),
-            ),
-        }
-    }
-}
-
-/// Hysteresis and rate-limit policy for [`CalculusTracker`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CalculusConfig {
-    pub transient_confirm_samples: u32,
-    pub cooldown_secs: u64,
-}
-
-impl Default for CalculusConfig {
-    fn default() -> Self {
-        Self {
-            transient_confirm_samples: 2,
-            cooldown_secs: 300,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct IssueState {
@@ -407,10 +50,8 @@ impl CalculusTracker {
             .unwrap_or(0);
         let advisories =
             evaluate_snapshot(&self.budget, self.prev_sample.as_ref(), sample, dt_secs);
-        let mut by_issue: BTreeMap<ScalingIssue, ScalingAdvisory> = BTreeMap::new();
-        for advisory in advisories {
-            by_issue.insert(advisory.issue, advisory);
-        }
+        let by_issue: BTreeMap<ScalingIssue, ScalingAdvisory> =
+            advisories.into_iter().map(|a| (a.issue, a)).collect();
 
         let mut events = Vec::new();
         let confirm_needed = self.config.transient_confirm_samples;
@@ -457,7 +98,7 @@ impl CalculusTracker {
             };
             state.consecutive_breach = 0;
             state.consecutive_healthy = state.consecutive_healthy.saturating_add(1);
-            if let Some(_prev_sev) = state.active_severity {
+            if state.active_severity.is_some() {
                 if state.consecutive_healthy >= confirm_needed {
                     state.active_severity = None;
                     state.last_emit_secs = None;
@@ -523,6 +164,57 @@ pub fn burn_rate_eta_secs(prev: Option<u64>, curr: u64, ceiling: u64, dt_secs: u
     let eta = remaining.saturating_mul(u128::from(dt_secs)) / delta;
     let eta_u64 = u64::try_from(eta).ok()?;
     (eta_u64 <= MAX_ETA_SECONDS).then_some(eta_u64)
+}
+
+struct RatioRule<'a> {
+    issue: ScalingIssue,
+    measure: ScalingMeasure,
+    metric_name: &'a str,
+    prev_measured: Option<u64>,
+    measured: u64,
+    ceiling: u64,
+    warn_bps: u32,
+    crit_bps: u32,
+    dt_secs: u64,
+    track_eta: bool,
+    summary: String,
+    recommendation: &'a str,
+}
+
+fn eval_ratio_rule(rule: RatioRule<'_>) -> Option<ScalingAdvisory> {
+    if rule.ceiling == 0 {
+        return None;
+    }
+    let util = ratio_bps(rule.measured, rule.ceiling);
+    let severity = if util >= rule.crit_bps {
+        AdvisorySeverity::Critical
+    } else if util >= rule.warn_bps {
+        AdvisorySeverity::Warn
+    } else {
+        return None;
+    };
+    Some(ScalingAdvisory {
+        severity,
+        issue: rule.issue,
+        measure: rule.measure,
+        metric_name: rule.metric_name.into(),
+        measured: rule.measured,
+        ceiling: rule.ceiling,
+        utilization_bps: util,
+        eta_seconds: rule
+            .track_eta
+            .then(|| {
+                burn_rate_eta_secs(
+                    rule.prev_measured,
+                    rule.measured,
+                    rule.ceiling,
+                    rule.dt_secs,
+                )
+            })
+            .flatten(),
+        summary: rule.summary,
+        recommendation: rule.recommendation.into(),
+    })
 }
 
 /// Pure single-snapshot evaluation of all scaling calculus rules.
@@ -614,36 +306,23 @@ pub fn evaluate_snapshot(
     // 2. File descriptor ceiling -> RaiseDescriptorLimit
     if let (Some(open), Some(soft_limit)) = (sample.open_descriptors, sample.nofile_soft_limit) {
         let spendable = elastic_spendable(soft_limit);
-        if spendable > 0 {
-            let util = ratio_bps(open, spendable);
-            let severity = if util >= 9_500 {
-                Some(AdvisorySeverity::Critical)
-            } else if util >= 8_000 {
-                Some(AdvisorySeverity::Warn)
-            } else {
-                None
-            };
-            if let Some(sev) = severity {
-                advisories.push(ScalingAdvisory {
-                    severity: sev,
-                    issue: ScalingIssue::DescriptorCeilingPressure,
-                    measure: ScalingMeasure::RaiseDescriptorLimit,
-                    metric_name: "open_descriptors".into(),
-                    measured: open,
-                    ceiling: spendable,
-                    utilization_bps: util,
-                    eta_seconds: burn_rate_eta_secs(
-                        prev.and_then(|p| p.open_descriptors),
-                        open,
-                        spendable,
-                        dt_secs,
-                    ),
-                    summary: format!(
-                        "{open} open descriptors against spendable ceiling {spendable} (soft_limit={soft_limit})"
-                    ),
-                    recommendation: "raise LimitNOFILE in the systemd unit or inspect unclosed client/Spindle descriptors".into(),
-                });
-            }
+        if let Some(adv) = eval_ratio_rule(RatioRule {
+            issue: ScalingIssue::DescriptorCeilingPressure,
+            measure: ScalingMeasure::RaiseDescriptorLimit,
+            metric_name: "open_descriptors",
+            prev_measured: prev.and_then(|p| p.open_descriptors),
+            measured: open,
+            ceiling: spendable,
+            warn_bps: 8_000,
+            crit_bps: 9_500,
+            dt_secs,
+            track_eta: true,
+            summary: format!(
+                "{open} open descriptors against spendable ceiling {spendable} (soft_limit={soft_limit})"
+            ),
+            recommendation: "raise LimitNOFILE in the systemd unit or inspect unclosed client/Spindle descriptors",
+        }) {
+            advisories.push(adv);
         }
     }
 
@@ -669,7 +348,9 @@ pub fn evaluate_snapshot(
                 "CPU stall/throttling at {} bps against effective budget {} mCPU",
                 sample.psi_cpu_some_avg10_bps, budget.effective_cpu_millicores
             ),
-            recommendation: "raise cgroup CPUQuota or move up a vCPU tier while keeping zstd level 1 compression".into(),
+            recommendation:
+                "raise cgroup CPUQuota or move up a vCPU tier while keeping zstd level 1 compression"
+                    .into(),
         });
     }
 
@@ -723,112 +404,75 @@ pub fn evaluate_snapshot(
     }
 
     // 5. Canonical SQLite quota -> ExpandQuotaOrEnableRollingTtl
-    let mut canonical_util_bps = 0u32;
+    let canonical_util_bps = sample
+        .canonical_used_bytes
+        .map_or(0, |used| ratio_bps(used, sample.canonical_quota_bytes));
     if let Some(used) = sample.canonical_used_bytes
-        && sample.canonical_quota_bytes > 0
+        && let Some(adv) = eval_ratio_rule(RatioRule {
+            issue: ScalingIssue::CanonicalQuotaExhaustion,
+            measure: ScalingMeasure::ExpandQuotaOrEnableRollingTtl,
+            metric_name: "canonical_used_bytes",
+            prev_measured: prev.and_then(|p| p.canonical_used_bytes),
+            measured: used,
+            ceiling: sample.canonical_quota_bytes,
+            warn_bps: 8_000,
+            crit_bps: 9_200,
+            dt_secs,
+            track_eta: true,
+            summary: format!(
+                "canonical ledger uses {used} B of {} B quota",
+                sample.canonical_quota_bytes
+            ),
+            recommendation: "raise quota_bytes on a larger volume or enable snapshot-gated rolling TTL pruning so canonical custody stays bounded",
+        })
     {
-        canonical_util_bps = ratio_bps(used, sample.canonical_quota_bytes);
-        let severity = if canonical_util_bps >= 9_200 {
-            Some(AdvisorySeverity::Critical)
-        } else if canonical_util_bps >= 8_000 {
-            Some(AdvisorySeverity::Warn)
-        } else {
-            None
-        };
-        if let Some(sev) = severity {
-            advisories.push(ScalingAdvisory {
-                severity: sev,
-                issue: ScalingIssue::CanonicalQuotaExhaustion,
-                measure: ScalingMeasure::ExpandQuotaOrEnableRollingTtl,
-                metric_name: "canonical_used_bytes".into(),
-                measured: used,
-                ceiling: sample.canonical_quota_bytes,
-                utilization_bps: canonical_util_bps,
-                eta_seconds: burn_rate_eta_secs(
-                    prev.and_then(|p| p.canonical_used_bytes),
-                    used,
-                    sample.canonical_quota_bytes,
-                    dt_secs,
-                ),
-                summary: format!(
-                    "canonical ledger uses {used} B of {} B quota",
-                    sample.canonical_quota_bytes
-                ),
-                recommendation: "raise quota_bytes on a larger volume or enable snapshot-gated rolling TTL pruning so canonical custody stays bounded".into(),
-            });
-        }
+        advisories.push(adv);
     }
 
     // 6. Projection Parquet quota -> ExpandQuotaOrEnableRollingTtl
     if let Some(used) = sample.projection_used_bytes
-        && sample.projection_quota_bytes > 0
+        && let Some(adv) = eval_ratio_rule(RatioRule {
+            issue: ScalingIssue::ProjectionQuotaExhaustion,
+            measure: ScalingMeasure::ExpandQuotaOrEnableRollingTtl,
+            metric_name: "projection_used_bytes",
+            prev_measured: prev.and_then(|p| p.projection_used_bytes),
+            measured: used,
+            ceiling: sample.projection_quota_bytes,
+            warn_bps: 8_000,
+            crit_bps: 9_200,
+            dt_secs,
+            track_eta: true,
+            summary: format!(
+                "projection segments use {used} B of {} B quota",
+                sample.projection_quota_bytes
+            ),
+            recommendation: "compact projection segments, raise projection_quota_bytes, or enable snapshot-gated rolling TTL pruning",
+        })
     {
-        let util = ratio_bps(used, sample.projection_quota_bytes);
-        let severity = if util >= 9_200 {
-            Some(AdvisorySeverity::Critical)
-        } else if util >= 8_000 {
-            Some(AdvisorySeverity::Warn)
-        } else {
-            None
-        };
-        if let Some(sev) = severity {
-            advisories.push(ScalingAdvisory {
-                severity: sev,
-                issue: ScalingIssue::ProjectionQuotaExhaustion,
-                measure: ScalingMeasure::ExpandQuotaOrEnableRollingTtl,
-                metric_name: "projection_used_bytes".into(),
-                measured: used,
-                ceiling: sample.projection_quota_bytes,
-                utilization_bps: util,
-                eta_seconds: burn_rate_eta_secs(
-                    prev.and_then(|p| p.projection_used_bytes),
-                    used,
-                    sample.projection_quota_bytes,
-                    dt_secs,
-                ),
-                summary: format!(
-                    "projection segments use {used} B of {} B quota",
-                    sample.projection_quota_bytes
-                ),
-                recommendation: "compact projection segments, raise projection_quota_bytes, or enable snapshot-gated rolling TTL pruning".into(),
-            });
-        }
+        advisories.push(adv);
     }
 
     // 7. Projection manifest cap -> CompactProjectionSegments
     if let Some(manifest_bytes) = sample.projection_manifest_bytes
-        && sample.projection_max_manifest_bytes > 0
+        && let Some(adv) = eval_ratio_rule(RatioRule {
+            issue: ScalingIssue::ProjectionManifestCapApproaching,
+            measure: ScalingMeasure::CompactProjectionSegments,
+            metric_name: "projection_manifest_bytes",
+            prev_measured: prev.and_then(|p| p.projection_manifest_bytes),
+            measured: manifest_bytes,
+            ceiling: sample.projection_max_manifest_bytes,
+            warn_bps: 7_000,
+            crit_bps: 8_800,
+            dt_secs,
+            track_eta: true,
+            summary: format!(
+                "manifest.json is {manifest_bytes} B against {} B limit",
+                sample.projection_max_manifest_bytes
+            ),
+            recommendation: "compact small Parquet segments into larger files and prune expired entries to shrink manifest.json",
+        })
     {
-        let util = ratio_bps(manifest_bytes, sample.projection_max_manifest_bytes);
-        let severity = if util >= 8_800 {
-            Some(AdvisorySeverity::Critical)
-        } else if util >= 7_000 {
-            Some(AdvisorySeverity::Warn)
-        } else {
-            None
-        };
-        if let Some(sev) = severity {
-            advisories.push(ScalingAdvisory {
-                severity: sev,
-                issue: ScalingIssue::ProjectionManifestCapApproaching,
-                measure: ScalingMeasure::CompactProjectionSegments,
-                metric_name: "projection_manifest_bytes".into(),
-                measured: manifest_bytes,
-                ceiling: sample.projection_max_manifest_bytes,
-                utilization_bps: util,
-                eta_seconds: burn_rate_eta_secs(
-                    prev.and_then(|p| p.projection_manifest_bytes),
-                    manifest_bytes,
-                    sample.projection_max_manifest_bytes,
-                    dt_secs,
-                ),
-                summary: format!(
-                    "manifest.json is {manifest_bytes} B against {} B limit",
-                    sample.projection_max_manifest_bytes
-                ),
-                recommendation: "compact small Parquet segments into larger files and prune expired entries to shrink manifest.json".into(),
-            });
-        }
+        advisories.push(adv);
     }
 
     // 8. Small-segment fragmentation -> CompactProjectionSegments
@@ -907,10 +551,7 @@ pub fn evaluate_snapshot(
                     "volume has {avail} B free, less than {remaining_quota} B unallocated configured quota headroom"
                 )
             } else {
-                format!(
-                    "volume has {avail} B free of {total} B ({} bps used)",
-                    used_bps
-                )
+                format!("volume has {avail} B free of {total} B ({used_bps} bps used)")
             };
             let candidate = ScalingAdvisory {
                 severity: sev,
@@ -972,33 +613,23 @@ pub fn evaluate_snapshot(
     }
 
     // 11. Connection pool saturation -> RaiseConnectionLimit
-    if sample.connection_limit > 0 {
-        let active_u64 = u64::try_from(sample.active_connections).unwrap_or(u64::MAX);
-        let limit_u64 = u64::try_from(sample.connection_limit).unwrap_or(u64::MAX);
-        let util = ratio_bps(active_u64, limit_u64);
-        let severity = if util >= 9_500 {
-            Some(AdvisorySeverity::Critical)
-        } else if util >= 8_000 {
-            Some(AdvisorySeverity::Warn)
-        } else {
-            None
-        };
-        if let Some(sev) = severity {
-            advisories.push(ScalingAdvisory {
-                severity: sev,
-                issue: ScalingIssue::ConnectionPoolSaturation,
-                measure: ScalingMeasure::RaiseConnectionLimit,
-                metric_name: "active_connections".into(),
-                measured: active_u64,
-                ceiling: limit_u64,
-                utilization_bps: util,
-                eta_seconds: None,
-                summary: format!(
-                    "{active_u64} active connections of {limit_u64} allowed"
-                ),
-                recommendation: "raise max_connections (up to 32) and LimitNOFILE, or coalesce callers through a local Spindle socket".into(),
-            });
-        }
+    let active_u64 = u64::try_from(sample.active_connections).unwrap_or(u64::MAX);
+    let limit_u64 = u64::try_from(sample.connection_limit).unwrap_or(u64::MAX);
+    if let Some(adv) = eval_ratio_rule(RatioRule {
+        issue: ScalingIssue::ConnectionPoolSaturation,
+        measure: ScalingMeasure::RaiseConnectionLimit,
+        metric_name: "active_connections",
+        prev_measured: None,
+        measured: active_u64,
+        ceiling: limit_u64,
+        warn_bps: 8_000,
+        crit_bps: 9_500,
+        dt_secs,
+        track_eta: false,
+        summary: format!("{active_u64} active connections of {limit_u64} allowed"),
+        recommendation: "raise max_connections (up to 32) and LimitNOFILE, or coalesce callers through a local Spindle socket",
+    }) {
+        advisories.push(adv);
     }
 
     // 12. Multi-origin fan-in pressure -> EdgePushdownFederation (justified distributed case)
@@ -1012,14 +643,15 @@ pub fn evaluate_snapshot(
         } else {
             AdvisorySeverity::Warn
         };
+        let origins_u64 = u64::try_from(sample.enrolled_origins).unwrap_or(u64::MAX);
         advisories.push(ScalingAdvisory {
             severity: sev,
             issue: ScalingIssue::MultiOriginFanInPressure,
             measure: ScalingMeasure::EdgePushdownFederation,
             metric_name: "enrolled_origins".into(),
-            measured: u64::try_from(sample.enrolled_origins).unwrap_or(u64::MAX),
+            measured: origins_u64,
             ceiling: 32,
-            utilization_bps: ratio_bps(u64::try_from(sample.enrolled_origins).unwrap_or(u64::MAX), 32),
+            utilization_bps: ratio_bps(origins_u64, 32),
             eta_seconds: None,
             summary: format!(
                 "{} enrolled origins under active ingest pressure (psi_io_some_bps={}, lag={}, canonical_util_bps={canonical_util_bps})",
@@ -1038,14 +670,15 @@ pub fn evaluate_snapshot(
         || sample.projection_segment_count.unwrap_or(0) >= 512;
     if constrained_host && large_history && (memory_severity.is_some() || cpu_pressured) {
         let used = sample.projection_used_bytes.unwrap_or(0);
+        let ceiling = sample.projection_quota_bytes.max(4 * GIB);
         advisories.push(ScalingAdvisory {
             severity: AdvisorySeverity::Warn,
             issue: ScalingIssue::ColdHistoryBurstCandidate,
             measure: ScalingMeasure::StatelessBurstOffload,
             metric_name: "projection_used_bytes".into(),
             measured: used,
-            ceiling: sample.projection_quota_bytes.max(4 * GIB),
-            utilization_bps: ratio_bps(used, sample.projection_quota_bytes.max(4 * GIB)),
+            ceiling,
+            utilization_bps: ratio_bps(used, ceiling),
             eta_seconds: None,
             summary: format!(
                 "constrained host ({} B RAM, {} mCPU) shows pressure over retained history ({used} B across {} segments)",
@@ -1058,16 +691,4 @@ pub fn evaluate_snapshot(
     }
 
     advisories
-}
-
-fn escape_log_field(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '"' => out.push('\''),
-            '\n' | '\r' => out.push(' '),
-            c => out.push(c),
-        }
-    }
-    out
 }

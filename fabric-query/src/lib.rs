@@ -2,18 +2,17 @@
 pub mod columnar;
 pub mod columnar_plan;
 pub mod memory_pool;
+mod projection_fs;
+mod projection_row;
 mod pruning;
 pub mod sovereign;
 pub mod transfer;
 pub mod unified;
-use arrow::{
-    array::{Array, ArrayRef, StringArray, UInt64Array},
-    datatypes::{DataType, Field, Schema},
-    record_batch::RecordBatch,
-};
+use arrow::array::{Array, StringArray, UInt64Array};
 use fabric::{
     canonical::CanonicalRow,
-    observation::{self, Data, Outcome},
+    observation,
+    private_fs::{ExclusiveLock, enforce_private_file_mode, hex_encode as hex},
     query::*,
 };
 use hmac::{Hmac, Mac};
@@ -22,10 +21,20 @@ use parquet::{
     file::properties::WriterProperties,
     schema::types::ColumnPath,
 };
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use projection_fs::ManifestBuffer;
+use projection_fs::{
+    Envelope, LimitedFile, MANIFEST, MAX_MANIFEST_BYTES, MAX_MANIFEST_DEPTH, Manifest, RESERVE,
+    Segment, bounded_json, ensure_private_directory, err, file_digest, manifest_digest,
+    read_manifest, regular_metadata, valid_segment_name,
+};
+use projection_row::{
+    Cursor, CursorKey, EvidenceRow, SqlOptStr, StatsAcc, TypedRow, identity, now, schema, to_batch,
+    unhex,
+};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    cmp::Ordering as CmpOrdering,
     collections::{BTreeMap, BTreeSet, BinaryHeap},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, Write},
@@ -35,7 +44,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 pub use unified::probe_spindle_projection;
 type Result<T> = std::result::Result<T, String>;
@@ -46,77 +55,11 @@ type ExecuteOutput = (
     Vec<String>,
     bool,
 );
-const MANIFEST: &str = "manifest.json";
-const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
-const MAX_MANIFEST_DEPTH: usize = 16;
 const MAX_APPLY_ROWS: usize = 8192;
 const MAX_APPLY_RAW_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RECEIPT_SEGMENT_BYTES: u64 = 32 * 1024 * 1024;
-const RESERVE: u64 = 64 * 1024;
 const POOL: usize = 256 * 1024 * 1024;
 const SPILL: u64 = 0;
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Segment {
-    file: String,
-    digest: String,
-    bytes: u64,
-    rows: u32,
-    origin: String,
-    runs: Vec<String>,
-    min_ns: u64,
-    max_ns: u64,
-    min_source: u64,
-    max_source: u64,
-    schemas: Vec<String>,
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    version: u32,
-    #[serde(default)]
-    authority: Option<String>,
-    transform: String,
-    progress: ProjectionProgress,
-    segments: Vec<Segment>,
-    cursor_key: Vec<u8>,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Envelope {
-    digest: String,
-    manifest: Manifest,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "k", content = "v", rename_all = "snake_case")]
-enum CursorKey {
-    CanonicalId(u64),
-    Key(String),
-    BucketNs(u64),
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Cursor {
-    identity: String,
-    snapshot: Snapshot,
-    #[serde(default)]
-    offset: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    after: Option<CursorKey>,
-    expires: u64,
-}
-
-/// Explicitly releases `flock` before closing so sibling `fork()`s do not pin the lock.
-struct ExclusiveLock(File);
-impl Drop for ExclusiveLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
-/// Runtime tuning applied to Parquet projection writes and query memory pools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProjectionTuning {
     pub pool_bytes: usize,
@@ -192,7 +135,7 @@ impl Projection {
         enforce_private_file_mode(&lock, "projection.lock")?;
         lock.try_lock()
             .map_err(|e| format!("projection already open: {e}"))?;
-        let lock = ExclusiveLock(lock);
+        let lock = ExclusiveLock::new(lock);
         let manifest_path = dir.join(MANIFEST);
         let (manifest, persisted) = if let Some(metadata) = regular_metadata(&manifest_path)? {
             if metadata.len() > MAX_MANIFEST_BYTES as u64
@@ -1560,532 +1503,6 @@ impl Projection {
         Ok((rows, cursor_keys, gaps, schemas, has_more))
     }
 }
-fn err(e: impl std::fmt::Display) -> String {
-    e.to_string()
-}
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-fn digest(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
-}
-fn file_digest(path: &Path) -> Result<String> {
-    let mut file = File::open(path).map_err(err)?;
-    let mut hash = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buf).map_err(err)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
-    }
-    Ok(hex(&hash.finalize()))
-}
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-fn unhex(s: &str) -> Result<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return Err("invalid cursor encoding".into());
-    }
-    s.as_bytes()
-        .chunks(2)
-        .map(|b| {
-            std::str::from_utf8(b)
-                .map_err(err)
-                .and_then(|s| u8::from_str_radix(s, 16).map_err(err))
-        })
-        .collect()
-}
-fn valid_segment_name(s: &str) -> bool {
-    s.starts_with("segment-")
-        && s.ends_with(".parquet")
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-}
-fn identity(r: &QueryRequest) -> Result<String> {
-    let mut r = r.clone();
-    r.cursor = None;
-    r.query_id.clear();
-    Ok(digest(&serde_json::to_vec(&r).map_err(err)?))
-}
-#[derive(Clone, PartialEq, Eq)]
-struct SqlOptStr(Option<String>);
-
-impl Ord for SqlOptStr {
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        match (&self.0, &other.0) {
-            (Some(a), Some(b)) => a.cmp(b),
-            (Some(_), None) => CmpOrdering::Less,
-            (None, Some(_)) => CmpOrdering::Greater,
-            (None, None) => CmpOrdering::Equal,
-        }
-    }
-}
-
-impl PartialOrd for SqlOptStr {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[derive(Default)]
-struct StatsAcc {
-    count: u64,
-    errors: u64,
-    cancelled: u64,
-    duration_count: u64,
-    min_ns: Option<u64>,
-    max_ns: Option<u64>,
-    sum_ns: u128,
-}
-
-impl StatsAcc {
-    fn observe(&mut self, status: Option<&str>, duration: Option<u64>) -> Result<()> {
-        self.count = self.count.saturating_add(1);
-        match status {
-            Some("error") => self.errors = self.errors.saturating_add(1),
-            Some("cancelled") => self.cancelled = self.cancelled.saturating_add(1),
-            _ => {}
-        }
-        if let Some(dur) = duration {
-            self.duration_count = self.duration_count.saturating_add(1);
-            self.min_ns = Some(self.min_ns.map_or(dur, |m| m.min(dur)));
-            self.max_ns = Some(self.max_ns.map_or(dur, |m| m.max(dur)));
-            self.sum_ns = self
-                .sum_ns
-                .checked_add(u128::from(dur))
-                .ok_or("duration sum overflow")?;
-        }
-        Ok(())
-    }
-
-    fn to_json_map(&self) -> serde_json::Map<String, serde_json::Value> {
-        let mut obj = serde_json::Map::new();
-        obj.insert(
-            "count".into(),
-            serde_json::Value::String(self.count.to_string()),
-        );
-        obj.insert(
-            "errors".into(),
-            serde_json::Value::String(self.errors.to_string()),
-        );
-        obj.insert(
-            "cancelled".into(),
-            serde_json::Value::String(self.cancelled.to_string()),
-        );
-        obj.insert(
-            "duration_count".into(),
-            serde_json::Value::String(self.duration_count.to_string()),
-        );
-        obj.insert(
-            "min_ns".into(),
-            self.min_ns.map_or(serde_json::Value::Null, |v| {
-                serde_json::Value::String(v.to_string())
-            }),
-        );
-        obj.insert(
-            "max_ns".into(),
-            self.max_ns.map_or(serde_json::Value::Null, |v| {
-                serde_json::Value::String(v.to_string())
-            }),
-        );
-        if self.duration_count == 0 {
-            obj.insert("sum_ns".into(), serde_json::Value::Null);
-            obj.insert("mean_ns".into(), serde_json::Value::Null);
-        } else {
-            let sum = self.sum_ns.to_string();
-            let denom = self.duration_count.to_string();
-            obj.insert("sum_ns".into(), serde_json::Value::String(sum.clone()));
-            obj.insert(
-                "mean_ns".into(),
-                serde_json::json!({"numerator": sum, "denominator": denom}),
-            );
-        }
-        obj
-    }
-}
-
-struct EvidenceRow {
-    canonical_id: u64,
-    origin: String,
-    source_id: u64,
-    timestamp_ns: u64,
-    run_key: Option<String>,
-    resource: String,
-    raw: String,
-}
-
-impl EvidenceRow {
-    fn approx_bytes(&self) -> usize {
-        128_usize
-            .saturating_add(self.origin.len())
-            .saturating_add(self.run_key.as_ref().map_or(0, String::len))
-            .saturating_add(self.resource.len())
-            .saturating_add(self.raw.len())
-    }
-}
-
-impl PartialEq for EvidenceRow {
-    fn eq(&self, other: &Self) -> bool {
-        self.canonical_id == other.canonical_id
-    }
-}
-
-impl Eq for EvidenceRow {}
-
-impl Ord for EvidenceRow {
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        self.canonical_id.cmp(&other.canonical_id)
-    }
-}
-
-impl PartialOrd for EvidenceRow {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(other))
-    }
-}
-struct TypedRow {
-    canonical_id: u64,
-    origin: String,
-    source_id: u64,
-    timestamp_ns: u64,
-    run: Option<String>,
-    resource: String,
-    kind: String,
-    name: Option<String>,
-    duration: Option<u64>,
-    status: Option<String>,
-    raw: String,
-    registry: String,
-    gap: Option<String>,
-}
-impl TypedRow {
-    fn decode(row: &CanonicalRow) -> Result<Self> {
-        let stored = observation::decode_versioned(row.raw.as_bytes())?;
-        let identity = stored.identity();
-        let data = stored.data();
-        let legacy_run = match data {
-            Data::AgentRun { run_id, .. } | Data::ToolExecution { run_id, .. } => {
-                Some(run_id.clone())
-            }
-            _ => None,
-        };
-        let run = if let Some(context) = stored.context() {
-            Some(
-                RunKey::Global {
-                    run_id: context.run_id.clone(),
-                }
-                .encoded(),
-            )
-        } else {
-            legacy_run.map(|run_id| {
-                RunKey::Legacy {
-                    origin: row.origin.clone(),
-                    producer: identity.producer.clone(),
-                    generation: identity.generation.clone(),
-                    run_id,
-                }
-                .encoded()
-            })
-        };
-        let (kind, name, duration, status, gap) = match data {
-            Data::ServiceRequest {
-                service,
-                duration_ns,
-                status,
-                ..
-            } => (
-                "service_request",
-                Some(service.clone()),
-                Some(*duration_ns),
-                Some(*status),
-                None,
-            ),
-            Data::AgentRun {
-                agent,
-                duration_ns,
-                status,
-                ..
-            } => (
-                "agent_run",
-                Some(agent.clone()),
-                Some(*duration_ns),
-                Some(*status),
-                None,
-            ),
-            Data::ToolExecution {
-                tool,
-                duration_ns,
-                status,
-                ..
-            } => (
-                "tool_execution",
-                Some(tool.clone()),
-                Some(*duration_ns),
-                Some(*status),
-                None,
-            ),
-            Data::Gap { source, reason } => (
-                "gap",
-                None,
-                None,
-                None,
-                Some(serde_json::to_string(&(source, reason)).map_err(err)?),
-            ),
-            Data::Log { .. } => ("log", None, None, None, None),
-            Data::JsonLog { .. } => ("json_log", None, None, None, None),
-            Data::Event { .. } => ("event", None, None, None, None),
-            Data::Metric { .. } => ("metric", None, None, None, None),
-        };
-        Ok(Self {
-            canonical_id: row.canonical_id,
-            origin: row.origin.clone(),
-            source_id: row.source_id,
-            timestamp_ns: stored.timestamp_ns(),
-            run,
-            resource: stored.resource().into(),
-            kind: kind.into(),
-            name,
-            duration,
-            status: status.map(|s| {
-                match s {
-                    Outcome::Ok => "ok",
-                    Outcome::Error => "error",
-                    Outcome::Cancelled => "cancelled",
-                }
-                .into()
-            }),
-            raw: row.raw.clone(),
-            registry: stored.registry().into(),
-            gap,
-        })
-    }
-}
-fn schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        Field::new("canonical_id", DataType::UInt64, false),
-        Field::new("origin", DataType::Utf8, false),
-        Field::new("source_id", DataType::UInt64, false),
-        Field::new("timestamp_ns", DataType::UInt64, false),
-        Field::new("run_key", DataType::Utf8, true),
-        Field::new("resource", DataType::Utf8, false),
-        Field::new("kind", DataType::Utf8, false),
-        Field::new("name", DataType::Utf8, true),
-        Field::new("duration_ns", DataType::UInt64, true),
-        Field::new("status", DataType::Utf8, true),
-        Field::new("raw", DataType::Utf8, false),
-        Field::new("registry", DataType::Utf8, false),
-        Field::new("gap", DataType::Utf8, true),
-    ]))
-}
-fn to_batch(rows: &[TypedRow]) -> Result<RecordBatch> {
-    let cols: Vec<ArrayRef> = vec![
-        Arc::new(UInt64Array::from_iter_values(
-            rows.iter().map(|r| r.canonical_id),
-        )),
-        Arc::new(StringArray::from_iter_values(
-            rows.iter().map(|r| r.origin.as_str()),
-        )),
-        Arc::new(UInt64Array::from_iter_values(
-            rows.iter().map(|r| r.source_id),
-        )),
-        Arc::new(UInt64Array::from_iter_values(
-            rows.iter().map(|r| r.timestamp_ns),
-        )),
-        Arc::new(StringArray::from_iter(
-            rows.iter().map(|r| r.run.as_deref()),
-        )),
-        Arc::new(StringArray::from_iter_values(
-            rows.iter().map(|r| r.resource.as_str()),
-        )),
-        Arc::new(StringArray::from_iter_values(
-            rows.iter().map(|r| r.kind.as_str()),
-        )),
-        Arc::new(StringArray::from_iter(
-            rows.iter().map(|r| r.name.as_deref()),
-        )),
-        Arc::new(UInt64Array::from_iter(rows.iter().map(|r| r.duration))),
-        Arc::new(StringArray::from_iter(
-            rows.iter().map(|r| r.status.as_deref()),
-        )),
-        Arc::new(StringArray::from_iter_values(
-            rows.iter().map(|r| r.raw.as_str()),
-        )),
-        Arc::new(StringArray::from_iter_values(
-            rows.iter().map(|r| r.registry.as_str()),
-        )),
-        Arc::new(StringArray::from_iter(
-            rows.iter().map(|r| r.gap.as_deref()),
-        )),
-    ];
-    RecordBatch::try_new(schema(), cols).map_err(err)
-}
-
-/// Refuse a write before it can consume the publication/recovery reserve.
-struct LimitedFile<'a> {
-    file: &'a mut File,
-    remaining: u64,
-}
-impl Write for LimitedFile<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() as u64 > self.remaining {
-            return Err(std::io::Error::other("projection quota exhausted"));
-        }
-        let n = self.file.write(bytes)?;
-        self.remaining -= n as u64;
-        Ok(n)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
-}
-
-fn ensure_private_directory(path: &Path) -> Result<()> {
-    use rustix::fs::{Mode, OFlags, fchmod};
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    match fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            builder
-                .recursive(true)
-                .mode(0o700)
-                .create(path)
-                .map_err(err)?;
-            let dir_fd = rustix::fs::open(
-                path,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(err)?;
-            fchmod(&dir_fd, Mode::from_raw_mode(0o700)).map_err(err)?;
-        }
-        Err(error) => return Err(err(error)),
-    }
-    let metadata = fs::symlink_metadata(path).map_err(err)?;
-    if !metadata.is_dir()
-        || metadata.file_type().is_symlink()
-        || metadata.uid() != rustix::process::geteuid().as_raw()
-        || metadata.permissions().mode() & 0o077 != 0
-    {
-        return Err("projection directory must be owned, private and nonsymlink".into());
-    }
-    Ok(())
-}
-
-fn enforce_private_file_mode(file: &File, label: &str) -> Result<()> {
-    let st = rustix::fs::fstat(file).map_err(err)?;
-    if ((st.st_mode as u32) & 0o777) != 0o600 {
-        rustix::fs::fchmod(file, rustix::fs::Mode::from_raw_mode(0o600))
-            .map_err(|e| format!("failed setting 0600 on {label}: {e}"))?;
-    }
-    Ok(())
-}
-/// State lives under an owned private directory with one exclusive writer. Path
-/// validation precedes opens; concurrent hostile replacement by that same owner
-/// is outside this local state API's trust boundary.
-fn regular_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
-    use std::os::unix::fs::MetadataExt;
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if !metadata.is_file()
-                || metadata.file_type().is_symlink()
-                || metadata.uid() != rustix::process::geteuid().as_raw()
-            {
-                return Err(format!(
-                    "projection path must be an owned regular nonsymlink file: {}",
-                    path.display()
-                ));
-            }
-            Ok(Some(metadata))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(err(error)),
-    }
-}
-fn read_manifest(path: &Path, expected: usize) -> Result<(File, Vec<u8>)> {
-    if expected > MAX_MANIFEST_BYTES {
-        return Err("projection manifest byte limit exceeded".into());
-    }
-    let mut file = File::open(path).map_err(err)?;
-    let mut bytes = vec![0; expected];
-    file.read_exact(&mut bytes).map_err(err)?;
-    let mut extra = [0];
-    if file.read(&mut extra).map_err(err)? != 0 {
-        return Err("projection manifest changed size".into());
-    }
-    Ok((file, bytes))
-}
-struct ManifestHash {
-    hash: Sha256,
-    remaining: usize,
-}
-impl Write for ManifestHash {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > self.remaining {
-            return Err(std::io::Error::other(
-                "projection manifest byte limit exceeded",
-            ));
-        }
-        self.hash.update(bytes);
-        self.remaining -= bytes.len();
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-fn manifest_digest(manifest: &Manifest, limit: usize) -> Result<String> {
-    let mut writer = ManifestHash {
-        hash: Sha256::new(),
-        remaining: limit.min(MAX_MANIFEST_BYTES),
-    };
-    serde_json::to_writer(&mut writer, manifest).map_err(err)?;
-    Ok(hex(&writer.hash.finalize()))
-}
-struct ManifestBuffer {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-impl Write for ManifestBuffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let length = self
-            .bytes
-            .len()
-            .checked_add(bytes.len())
-            .ok_or_else(|| std::io::Error::other("projection manifest byte limit exceeded"))?;
-        if length > self.limit {
-            return Err(std::io::Error::other(
-                "projection manifest byte limit exceeded",
-            ));
-        }
-        if length > self.bytes.capacity() {
-            let capacity = length.next_power_of_two().min(self.limit);
-            self.bytes
-                .try_reserve_exact(capacity - self.bytes.len())
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-fn bounded_json(value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
-    let mut writer = ManifestBuffer {
-        bytes: Vec::new(),
-        limit: limit.min(MAX_MANIFEST_BYTES),
-    };
-    serde_json::to_writer(&mut writer, value).map_err(err)?;
-    Ok(writer.bytes)
-}
-
 #[cfg(test)]
 mod resource_tests {
     use super::*;
