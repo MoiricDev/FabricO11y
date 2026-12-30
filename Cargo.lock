@@ -760,6 +760,7 @@ dependencies = [
  "fabric",
  "fabric-alert",
  "fabric-colloquium",
+ "fabric-core",
  "fabric-corpus",
  "fabric-evidence",
  "fabric-ops",

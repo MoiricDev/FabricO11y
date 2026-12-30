@@ -28,6 +28,7 @@ pub mod paths;
 pub mod query_spec;
 pub mod retention;
 pub mod ring;
+pub mod scaling;
 pub mod signet_receipt;
 pub mod sketch;
 pub mod terminal;
@@ -109,6 +110,11 @@ pub use query_spec::{
 pub use ring::{
     DEFAULT_RING_BUDGET_BYTES, HotMetricRing, ROLLUP_BUCKET_MS, RingStats, align_rollup_bucket_ms,
     roundtrip_series_block,
+};
+pub use scaling::{
+    AdvisorySeverity, CalculusConfig, CalculusEvent, CalculusTracker, HostEnvelope,
+    ParquetCompressionProfile, ResourceBudget, RuntimeSample, ScalingAdvisory, ScalingIssue,
+    ScalingMeasure, StorageTier, burn_rate_eta_secs, evaluate_snapshot, ratio_bps,
 };
 pub use signet_receipt::{
     COUNCIL_RECEIPT_MAGIC, MAX_RECEIPT_BYTES, SATURATION_RECEIPT_BYTES, SATURATION_RECEIPT_MAGIC,

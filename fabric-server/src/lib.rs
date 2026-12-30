@@ -23,7 +23,11 @@ use fabric::{
     query::QueryRequest,
     resources,
 };
-use fabric_query::Projection;
+use fabric_core::scaling::{
+    CalculusConfig, CalculusEvent, CalculusTracker, HostEnvelope, ResourceBudget, RuntimeSample,
+    StorageTier,
+};
+use fabric_query::{Projection, ProjectionTuning};
 use ledger::Ledger;
 use parking_lot::{FairMutex, FairMutexGuard};
 use self_observation::{REPORT_INTERVAL, ReportState, ServerTelemetry};
@@ -280,6 +284,12 @@ pub struct Server {
     max_connections: usize,
     projection_error: Arc<Mutex<Option<String>>>,
     reads: Arc<ReadState>,
+    budget: ResourceBudget,
+    storage_dir: PathBuf,
+    projection_dir: PathBuf,
+    canonical_quota_bytes: u64,
+    projection_quota_bytes: u64,
+    enrolled_origins: usize,
 }
 enum ServerProfile {
     Default,
@@ -494,6 +504,9 @@ impl Server {
         } else {
             None
         };
+        let enrolled_origins_count = enrolled_origins.len();
+        let envelope = probe_host_envelope(&config.storage, &config.projection);
+        let budget = ResourceBudget::derive(&envelope);
         let ledger = Arc::new(Mutex::new(Ledger::open_with_quotas_and_auth(
             &config.storage,
             config.quota_bytes,
@@ -504,6 +517,10 @@ impl Server {
             engine_auth_token.as_deref(),
             config.allow_unauthenticated_loopback_engine,
         )?));
+        ledger
+            .lock()
+            .map_err(|_| "canonical lock")?
+            .set_cache_kib(budget.sqlite_cache_kib)?;
         ledger
             .lock()
             .map_err(|_| "canonical lock")?
@@ -543,6 +560,7 @@ impl Server {
             BTreeMap::new(),
             default_projection_origin_quota,
         )?;
+        projection_state.set_tuning(ProjectionTuning::from_budget(&budget));
         projection_state.bind_authority(&ledger.lock().map_err(|_| "canonical lock")?.authority)?;
         let frontiers = ledger.lock().map_err(|_| "canonical lock")?.frontiers()?;
         if projection_state
@@ -607,6 +625,12 @@ impl Server {
             max_connections: config.max_connections,
             projection_error: Arc::new(Mutex::new(None)),
             reads,
+            budget,
+            storage_dir: config.storage,
+            projection_dir: config.projection,
+            canonical_quota_bytes: config.quota_bytes,
+            projection_quota_bytes: config.projection_quota_bytes,
+            enrolled_origins: enrolled_origins_count,
         })
     }
     /// Enable a single in-process journal owner and dedicated alert-only grants.
@@ -671,6 +695,9 @@ impl Server {
             .expect("bound listener")
             .to_string()
     }
+    pub fn scaling_budget(&self) -> &ResourceBudget {
+        &self.budget
+    }
     pub fn stop_handle(&self) -> Arc<AtomicBool> {
         self.stop.clone()
     }
@@ -683,6 +710,9 @@ impl Server {
         let mut next_sample = self.sample_pressure();
         let mut self_report = ReportState::default();
         let mut next_report = Instant::now();
+        let calculus_epoch = Instant::now();
+        let mut calculus = CalculusTracker::new(self.budget.clone(), CalculusConfig::default());
+        let mut next_calculus = Instant::now();
         if let Some(telemetry) = &self.reads.telemetry {
             telemetry.started();
         }
@@ -692,6 +722,7 @@ impl Server {
         let projection_error = self.projection_error.clone();
         let native = reads.engine.is_some();
         let replay_ledger = self.ledger.clone();
+        let quiet_period = Duration::from_millis(self.budget.projector_quiet_ms);
         let projector = thread::spawn(move || {
             let result = (|| {
                 let mut last = Instant::now() - Duration::from_secs(2);
@@ -705,6 +736,7 @@ impl Server {
                             &reads,
                             &mut quiet_generation,
                             &mut quiet_since,
+                            quiet_period,
                         )
                         || !optional_admission(reads.pressure.load(Ordering::Acquire), false)
                     {
@@ -723,8 +755,12 @@ impl Server {
                         thread::sleep(Duration::from_millis(25));
                         continue;
                     };
-                    if !projector_foreground_quiet(&reads, &mut quiet_generation, &mut quiet_since)
-                    {
+                    if !projector_foreground_quiet(
+                        &reads,
+                        &mut quiet_generation,
+                        &mut quiet_since,
+                        quiet_period,
+                    ) {
                         drop(admission);
                         thread::sleep(Duration::from_millis(25));
                         continue;
@@ -735,6 +771,7 @@ impl Server {
                                 &reads,
                                 &mut quiet_generation,
                                 &mut quiet_since,
+                                quiet_period,
                             ) {
                                 None
                             } else {
@@ -890,6 +927,18 @@ impl Server {
             if Instant::now() >= next_sample {
                 next_sample = self.sample_pressure();
             }
+            if Instant::now() >= next_calculus {
+                let sample = self.sample_runtime(connection_limit, active.load(Ordering::Relaxed));
+                for event in calculus.observe(&sample, calculus_epoch.elapsed().as_secs()) {
+                    eprintln!("{}", event.format_log_line());
+                    if let CalculusEvent::Advisory(ref advisory) = event
+                        && let Some(telemetry) = &self.reads.telemetry
+                    {
+                        telemetry.scaling_advisory(advisory);
+                    }
+                }
+                next_calculus = Instant::now() + CALCULUS_SAMPLE_INTERVAL;
+            }
             if let Some(telemetry) = &self.reads.telemetry
                 && Instant::now() >= next_report
             {
@@ -946,6 +995,70 @@ impl Server {
         let pressure = resources::descriptor_pressure() || resources::process_memory().pressured;
         self.reads.pressure.store(pressure, Ordering::Release);
         Instant::now() + Duration::from_millis(resources::RECEIVER_PRESSURE_SAMPLE_MS)
+    }
+
+    fn sample_runtime(&self, connection_limit: usize, active_connections: usize) -> RuntimeSample {
+        let memory = resources::process_memory();
+        let psi = resources::psi_metrics();
+        let descriptors = resources::descriptor_stats().ok().flatten();
+        let canonical_used_bytes = self
+            .ledger
+            .try_lock()
+            .ok()
+            .and_then(|ledger| ledger.storage_stats().ok())
+            .map(|stats| stats.used_bytes);
+        let proj_stats = self
+            .projection
+            .try_lock()
+            .ok()
+            .map(|projection| (projection.stats(), projection.progress()));
+        let projection_lag_rows = proj_stats.as_ref().and_then(|(_, progress)| {
+            if self.reads.engine.is_some() {
+                return None;
+            }
+            let canonical = self.reads.frontiers.try_read().ok()?;
+            Some(
+                canonical
+                    .iter()
+                    .map(|(origin, through)| {
+                        through.saturating_sub(progress.frontiers.get(origin).copied().unwrap_or(0))
+                    })
+                    .max()
+                    .unwrap_or(0),
+            )
+        });
+        let canonical_fs = resources::fs_space(&self.storage_dir);
+        let projection_fs = resources::fs_space(&self.projection_dir);
+        RuntimeSample {
+            memory_working_set_bytes: memory.working_set_bytes(),
+            memory_limit_bytes: memory.limit_bytes,
+            memory_spendable_bytes: memory.pressure_threshold_bytes(),
+            psi_mem_some_avg10_bps: psi.mem_some_avg10_bps,
+            psi_mem_full_avg10_bps: psi.mem_full_avg10_bps,
+            psi_io_some_avg10_bps: psi.io_some_avg10_bps,
+            psi_io_full_avg10_bps: psi.io_full_avg10_bps,
+            psi_cpu_some_avg10_bps: psi.cpu_some_avg10_bps,
+            open_descriptors: descriptors.map(|d| d.open_descriptors),
+            nofile_soft_limit: descriptors.map(|d| d.soft_limit),
+            canonical_used_bytes,
+            canonical_quota_bytes: self.canonical_quota_bytes,
+            projection_used_bytes: proj_stats.as_ref().map(|(s, _)| s.total_segment_bytes),
+            projection_quota_bytes: self.projection_quota_bytes,
+            projection_manifest_bytes: proj_stats.as_ref().map(|(s, _)| s.manifest_bytes),
+            projection_max_manifest_bytes: proj_stats
+                .as_ref()
+                .map_or(0, |(s, _)| s.max_manifest_bytes as u64),
+            projection_segment_count: proj_stats.as_ref().map(|(s, _)| s.segment_count as u64),
+            canonical_fs_total_bytes: canonical_fs.map(|fs| fs.total_bytes),
+            canonical_fs_avail_bytes: canonical_fs.map(|fs| fs.avail_bytes),
+            projection_fs_total_bytes: projection_fs.map(|fs| fs.total_bytes),
+            projection_fs_avail_bytes: projection_fs.map(|fs| fs.avail_bytes),
+            projection_lag_rows,
+            active_connections,
+            connection_limit,
+            enrolled_origins: self.enrolled_origins,
+            storage_tier: self.budget.storage_tier,
+        }
     }
 
     fn workload_projection_lag(&self, telemetry: &ServerTelemetry) -> Option<u64> {
@@ -1007,11 +1120,46 @@ impl Drop for ForegroundActivity<'_> {
     }
 }
 
-const PROJECTOR_QUIET_PERIOD: Duration = Duration::from_millis(25);
+const CALCULUS_SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
+
+fn map_storage_tier(tier: resources::BlockStorageTier) -> StorageTier {
+    match tier {
+        resources::BlockStorageTier::Unknown => StorageTier::Unknown,
+        resources::BlockStorageTier::RotationalOrStandardPd => StorageTier::RotationalOrStandardPd,
+        resources::BlockStorageTier::SolidStateOrNvme => StorageTier::SolidStateOrNvme,
+    }
+}
+
+fn probe_host_envelope(storage: &Path, projection: &Path) -> HostEnvelope {
+    let mem = resources::process_memory();
+    let canonical_fs = resources::fs_space(storage);
+    let projection_fs = resources::fs_space(projection);
+    let tier = match resources::storage_tier(projection) {
+        resources::BlockStorageTier::Unknown => resources::storage_tier(storage),
+        other => other,
+    };
+    let nofile_soft_limit = resources::descriptor_stats()
+        .ok()
+        .flatten()
+        .map(|d| d.soft_limit);
+    HostEnvelope {
+        cgroup_memory_limit_bytes: mem.limit_bytes,
+        host_memory_total_bytes: resources::host_memory_total_bytes(),
+        effective_cpu_millicores: resources::effective_cpu_millicores(),
+        canonical_fs_total_bytes: canonical_fs.map(|fs| fs.total_bytes),
+        canonical_fs_avail_bytes: canonical_fs.map(|fs| fs.avail_bytes),
+        projection_fs_total_bytes: projection_fs.map(|fs| fs.total_bytes),
+        projection_fs_avail_bytes: projection_fs.map(|fs| fs.avail_bytes),
+        storage_tier: map_storage_tier(tier),
+        nofile_soft_limit,
+    }
+}
+
 fn projector_foreground_quiet(
     reads: &ReadState,
     quiet_generation: &mut u64,
     quiet_since: &mut Instant,
+    quiet_period: Duration,
 ) -> bool {
     // The matching generation samples bracket one SC count observation. The
     // middle load is the idle check's linearization point.
@@ -1023,7 +1171,7 @@ fn projector_foreground_quiet(
         *quiet_since = Instant::now();
         return false;
     }
-    active == 0 && quiet_since.elapsed() >= PROJECTOR_QUIET_PERIOD
+    active == 0 && quiet_since.elapsed() >= quiet_period
 }
 
 // FIFO admission prevents a hot writer from repeatedly bypassing a waiting
@@ -2048,15 +2196,105 @@ pub fn cli() -> Result<(), String> {
                 .map_err(|_| "signal thread exited before registering handlers".to_string())??;
             let resources = resources::receiver_resources(server.max_connections);
             let connection_limit = resources.connection_limit;
+            eprintln!("{}", server.scaling_budget().format_log_line());
             println!(
                 "{}",
-                serde_json::json!({"ready": true, "address": server.address(), "connection_limit": connection_limit, "resources": resources})
+                serde_json::json!({
+                    "ready": true,
+                    "address": server.address(),
+                    "connection_limit": connection_limit,
+                    "resources": resources,
+                    "scaling_budget": server.scaling_budget(),
+                })
             );
             std::io::stdout().flush().map_err(|e| e.to_string())?;
             fabric::spindle::notify_systemd_ready();
             server.serve_with_limit(connection_limit)
         }
         _ => Err(USAGE.into()),
+    }
+}
+
+#[cfg(test)]
+mod scaling_tests {
+    use super::*;
+    use fabric_core::scaling::{AdvisorySeverity, ScalingIssue, ScalingMeasure};
+
+    #[test]
+    fn server_derives_budget_reports_ledger_stats_and_flags_pressure() {
+        let scratch = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/var/tmp"));
+        assert!(!scratch.starts_with("/tmp") && !scratch.starts_with("/dev/shm"));
+        let root = tempfile::tempdir_in(scratch).unwrap();
+        let make_key = |name: &str| {
+            let path = root.path().join(name);
+            fs::write(&path, format!("scaling-test-credential-{name}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        };
+        let server = Server::open(Config {
+            listen: "127.0.0.1:0".into(),
+            storage: root.path().join("canonical"),
+            projection: root.path().join("projection"),
+            quota_bytes: 4 << 20,
+            projection_quota_bytes: 4 << 20,
+            reader_credential_file: make_key("reader"),
+            nodes: vec![NodeGrant {
+                origin: "node-a".into(),
+                credential_file: make_key("node-a"),
+            }],
+            decision_writers: Vec::new(),
+            node_quota_bytes: Default::default(),
+            engine_endpoint: None,
+            engine_auth_token_file: None,
+            allow_unauthenticated_loopback_engine: false,
+            max_connections: 4,
+        })
+        .unwrap();
+
+        let budget = server.scaling_budget();
+        assert!(budget.effective_memory_bytes > 0);
+        assert!(budget.query_pool_bytes >= 32 * 1024 * 1024);
+        assert!(budget.sqlite_cache_kib >= 512);
+        assert!(budget.format_log_line().contains("scaling-budget"));
+
+        let ledger_stats = server.ledger.lock().unwrap().storage_stats().unwrap();
+        assert!(ledger_stats.page_count > 0);
+        assert_eq!(ledger_stats.quota_bytes, 4 << 20);
+
+        let caps = server
+            .projection
+            .lock()
+            .unwrap()
+            .query(QueryRequest {
+                version: fabric::query::API_VERSION,
+                query_id: "scaling-caps".into(),
+                authority: Some(server.reads.authority.clone()),
+                scope: vec!["node-a".into()],
+                snapshot: fabric::query::Snapshot::new(),
+                operation: fabric::query::Operation::Capabilities,
+                filter: fabric::query::Filter::default(),
+                budgets: fabric::query::Budgets::default(),
+                cursor: None,
+            })
+            .unwrap();
+        assert_eq!(
+            caps.rows[0]["pool_bytes"].as_str(),
+            Some(budget.query_pool_bytes.to_string().as_str())
+        );
+
+        let mut sample = server.sample_runtime(4, 4);
+        sample.canonical_used_bytes = Some(4 << 20);
+        let mut tracker = CalculusTracker::new(budget.clone(), CalculusConfig::default());
+        let events = tracker.observe(&sample, 0);
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            CalculusEvent::Advisory(a)
+                if a.issue == ScalingIssue::CanonicalQuotaExhaustion
+                    && a.measure == ScalingMeasure::ExpandQuotaOrEnableRollingTtl
+                    && a.severity == AdvisorySeverity::Critical
+        )));
     }
 }
 

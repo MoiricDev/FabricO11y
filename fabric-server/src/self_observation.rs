@@ -221,6 +221,19 @@ impl ServerTelemetry {
         self.event("fabric.server.started", "receiver started");
     }
 
+    pub(super) fn scaling_advisory(&self, advisory: &fabric_core::scaling::ScalingAdvisory) {
+        let level = match advisory.severity {
+            fabric_core::scaling::AdvisorySeverity::Warn => Level::Warn,
+            fabric_core::scaling::AdvisorySeverity::Critical => Level::Error,
+        };
+        let message = advisory.format_log_line();
+        let _ = self.telemetry.try_emit(Data::Event {
+            name: "fabric.server.scaling.advisory".into(),
+            message: message.clone(),
+        });
+        let _ = self.telemetry.try_emit(Data::Log { level, message });
+    }
+
     pub(super) fn report(
         &self,
         state: &mut ReportState,

@@ -31,10 +31,19 @@ impl Drop for ExclusiveLock {
     }
 }
 
+pub struct LedgerStorageStats {
+    pub used_bytes: u64,
+    pub quota_bytes: u64,
+    pub page_count: u64,
+    pub max_page_count: u64,
+    pub page_size: u64,
+}
+
 pub struct Ledger {
     conn: Connection,
     dir: PathBuf,
     quota: u64,
+    cache_kib: u32,
     node_quota_bytes: BTreeMap<String, u64>,
     default_origin_quota: Option<u64>,
     enrolled_origins: Vec<String>,
@@ -399,6 +408,7 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
             conn,
             dir: dir.to_owned(),
             quota,
+            cache_kib: 512,
             node_quota_bytes,
             default_origin_quota,
             enrolled_origins,
@@ -1278,6 +1288,33 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
             engine: self.engine.as_ref(),
         })
     }
+    pub fn set_cache_kib(&mut self, kib: u32) -> Result<(), String> {
+        let bounded = kib.clamp(512, 32_768);
+        self.conn
+            .pragma_update(None, "cache_size", -i64::from(bounded))
+            .map_err(err)?;
+        self.cache_kib = bounded;
+        Ok(())
+    }
+
+    pub fn storage_stats(&self) -> Result<LedgerStorageStats, String> {
+        let page = |name| {
+            self.conn
+                .pragma_query_value(None, name, |r| r.get::<_, u64>(0))
+                .map_err(err)
+        };
+        let page_count = page("page_count")?;
+        let max_page_count = page("max_page_count")?;
+        let page_size = page("page_size")?;
+        Ok(LedgerStorageStats {
+            used_bytes: page_count.saturating_mul(page_size),
+            quota_bytes: self.quota,
+            page_count,
+            max_page_count,
+            page_size,
+        })
+    }
+
     pub(crate) fn reader(&self) -> Result<Reader, String> {
         let conn = Connection::open_with_flags(
             self.dir.join("canonical.sqlite"),
@@ -1286,9 +1323,10 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
         .map_err(err)?;
         conn.busy_timeout(std::time::Duration::from_millis(100))
             .map_err(err)?;
-        conn.execute_batch(
-            "PRAGMA query_only=ON; PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY;",
-        )
+        conn.execute_batch(&format!(
+            "PRAGMA query_only=ON; PRAGMA cache_size=-{}; PRAGMA temp_store=MEMORY;",
+            self.cache_kib
+        ))
         .map_err(err)?;
         Ok(Reader {
             conn,
