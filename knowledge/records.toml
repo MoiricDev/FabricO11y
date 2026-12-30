@@ -799,3 +799,14 @@ date = 2026-12-28
 added_by = "agent"
 human_ratified = false
 related = ["D-0416"]
+
+[[records]]
+id = "D-0418"
+source_path = "knowledge/decisions/D-0418-self-aware-scaling-calculus.md"
+title = "Self-Aware Scaling Calculus and Environment-Derived Budgets"
+type = "decision"
+status = "proposed"
+date = 2026-12-29
+added_by = "agent"
+human_ratified = false
+related = ["D-0011", "D-0257", "D-0415"]
