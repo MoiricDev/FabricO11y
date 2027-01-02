@@ -67,11 +67,11 @@ pub use evidence_manifest::{
     ProvenancedTime, RunManifest, RunManifestDigest,
 };
 pub use fast_sketch::FastDDSketch;
-pub use inference_facets::{InferenceFacetProjector, InferenceRuntimeSample};
 pub use fleet_engram::{
     EnergyMicroJoules, FLEET_CU_CEILING, FleetEngramAggregator, FleetEngramAlert,
     FleetEngramAlertKind, FleetEngramSample, FleetEngramSummary, MICROJOULES_PER_JOULE,
 };
+pub use inference_facets::{InferenceFacetProjector, InferenceRuntimeSample};
 pub use model::{
     AgentSessionRecord, BlameEntry, BlameReport, BlameResource, CgroupSample, CliEnvelope,
     DoctorCheck, DoctorReport, FsChurnEntry, FsEventRecord, GpuDeviceStats, GraphEdgeRecord,
