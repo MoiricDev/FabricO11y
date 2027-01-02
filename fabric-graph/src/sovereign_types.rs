@@ -108,6 +108,24 @@ pub struct HexCoreStage {
     pub voc_action: Option<String>,
     pub turn_tokens: Option<u64>,
     pub execution_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_retries: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_overhead_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_path_within_budget: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_dims: Option<u64>,
     pub observation_count: usize,
 }
 

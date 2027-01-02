@@ -171,8 +171,8 @@ fn capabilities_format_json_matches_15_of_15_capabilities_with_zero_stderr() {
     }
     assert_eq!(
         expected.len(),
-        15,
-        "expected 15 active capabilities in TOML"
+        16,
+        "expected 16 active capabilities in TOML"
     );
 
     let out = Command::new(fabric_bin())
@@ -188,9 +188,9 @@ fn capabilities_format_json_matches_15_of_15_capabilities_with_zero_stderr() {
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
     assert_eq!(parsed["schema_version"], "fabric.cli.v1");
     assert_eq!(parsed["command"], "capabilities");
-    assert_eq!(parsed["data"]["count"], 15);
+    assert_eq!(parsed["data"]["count"], 16);
     let reported = parsed["data"]["capabilities"].as_array().unwrap();
-    assert_eq!(reported.len(), 15);
+    assert_eq!(reported.len(), 16);
     for item in reported {
         let id = item["id"].as_str().unwrap();
         let (exp_api, exp_cli) = expected

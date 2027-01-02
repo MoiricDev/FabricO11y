@@ -1,4 +1,10 @@
 //! Sans-I/O `O(E log V)` sovereign causal lineage join across Nomos, Acumen, Imprint, and HexCore.
+//!
+//! Time complexity: `O(E (log V + log K))` where `E` is observations, `V` is distinct correlation IDs,
+//! and `K` is attributes per observation (`has_btree_prefix` avoids `O(K)` full key scans).
+//! Space complexity: `O(V + E)` in correlation chains and edges.
+//! Driving complexity lower: pre-sharded per-correlation fixed rings + numeric attribute IDs (interned
+//! at ingest rather than string `BTreeMap` keys) reach the `Omega(E)` streaming join lower bound.
 
 pub use crate::sovereign_types::{
     AcumenStage, HexCoreStage, ImprintStage, NomosStage, SovereignCausalEdge,
@@ -150,7 +156,14 @@ pub fn attach_sovereign_lineage_to_graph(report: &SovereignLineageReport, graph:
                     .hexcore
                     .warrant_status
                     .as_deref()
-                    .map(|v| ("hexcore.warrant_status", v)),
+                    .map(|v| ("hexcore.warrant_status", v))
+                    .or_else(|| {
+                        chain
+                            .hexcore
+                            .provider
+                            .as_deref()
+                            .map(|v| ("inference.provider", v))
+                    }),
             ),
         ];
         for (stage, count, kind, extra) in stages {
@@ -185,6 +198,15 @@ pub fn attach_sovereign_lineage_to_graph(report: &SovereignLineageReport, graph:
     }
 }
 
+fn has_btree_prefix(map: &BTreeMap<String, String>, prefix: &str) -> bool {
+    map.range::<str, _>((
+        std::ops::Bound::Included(prefix),
+        std::ops::Bound::Unbounded,
+    ))
+    .next()
+    .is_some_and(|(k, _)| k.starts_with(prefix))
+}
+
 fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut SovereignLineageChain) {
     let a = &obs.attributes;
     if obs.host.is_some()
@@ -197,12 +219,10 @@ fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut Soverei
         || a.contains_key("nomos.gate")
         || a.contains_key("nomos.slice")
         || a.contains_key("silicon.phase")
-        || a.keys().any(|k| {
-            k.starts_with("energy.")
-                || k.starts_with("hardware.")
-                || k.starts_with("foundry.")
-                || k.starts_with("fleet.")
-        })
+        || has_btree_prefix(a, "energy.")
+        || has_btree_prefix(a, "hardware.")
+        || has_btree_prefix(a, "foundry.")
+        || has_btree_prefix(a, "fleet.")
     {
         chain.nomos.observation_count += 1;
         if let Some(h) = &obs.host {
@@ -288,8 +308,9 @@ fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut Soverei
         );
     }
 
-    if a.keys()
-        .any(|k| k.starts_with("acumen.") || k.starts_with("mesh.") || k.starts_with("engram."))
+    if has_btree_prefix(a, "acumen.")
+        || has_btree_prefix(a, "mesh.")
+        || has_btree_prefix(a, "engram.")
         || a.contains_key("execution.duration_ms")
     {
         chain.acumen.observation_count += 1;
@@ -362,7 +383,7 @@ fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut Soverei
         );
     }
 
-    if a.keys().any(|k| k.starts_with("imprint.")) {
+    if has_btree_prefix(a, "imprint.") {
         chain.imprint.observation_count += 1;
         attr_num(
             a,
@@ -382,9 +403,21 @@ fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut Soverei
         }
     }
 
-    if a.keys().any(|k| k.starts_with("hexcore."))
+    if has_btree_prefix(a, "hexcore.")
+        || has_btree_prefix(a, "hexcore_")
+        || has_btree_prefix(a, "inference.")
         || a.contains_key("tokens.total")
+        || a.contains_key("tokens.billed_input")
+        || a.contains_key("tokens.billed_output")
         || a.contains_key("execution.status")
+        || a.contains_key("tokens_billed_input")
+        || a.contains_key("tokens_billed_output")
+        || a.contains_key("ttft_ns")
+        || a.contains_key("provider")
+        || a.contains_key("model")
+        || a.contains_key("service_tier")
+        || a.contains_key("cache_hit_bps")
+        || a.contains_key("capacity_retries")
     {
         chain.hexcore.observation_count += 1;
         attr_str(
@@ -393,8 +426,84 @@ fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut Soverei
             &mut chain.hexcore.warrant_status,
         );
         attr_str(a, "hexcore.voc_action", &mut chain.hexcore.voc_action);
-        attr_num(a, "tokens.total", &mut chain.hexcore.turn_tokens);
+        if let Some(total) = a.get("tokens.total").and_then(|s| s.parse::<u64>().ok()) {
+            chain.hexcore.turn_tokens = Some(total);
+        } else if !a.contains_key("tokens.total") {
+            let billed_in = a
+                .get("tokens.billed_input")
+                .or_else(|| a.get("tokens_billed_input"))
+                .and_then(|s| s.parse::<u64>().ok());
+            let billed_out = a
+                .get("tokens.billed_output")
+                .or_else(|| a.get("tokens_billed_output"))
+                .and_then(|s| s.parse::<u64>().ok());
+            match (billed_in, billed_out) {
+                (Some(i), Some(o)) => chain.hexcore.turn_tokens = Some(i.saturating_add(o)),
+                (Some(i), None) => chain.hexcore.turn_tokens = Some(i),
+                (None, Some(o)) => chain.hexcore.turn_tokens = Some(o),
+                (None, None) => {}
+            }
+        }
         attr_str(a, "execution.status", &mut chain.hexcore.execution_status);
+        attr_str_or(
+            a,
+            "inference.provider",
+            "provider",
+            &mut chain.hexcore.provider,
+        );
+        attr_str_or(a, "inference.model", "model", &mut chain.hexcore.model);
+        attr_str_or(
+            a,
+            "inference.service_tier",
+            "service_tier",
+            &mut chain.hexcore.service_tier,
+        );
+        attr_num_or(
+            a,
+            "inference.cache_hit_bps",
+            "cache_hit_bps",
+            &mut chain.hexcore.cache_hit_bps,
+        );
+        if let Some(ms) = a
+            .get("inference.ttft_ms")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+        {
+            chain.hexcore.ttft_ms = Some(ms);
+        } else if let Some(ns) = a
+            .get("ttft_ns")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+        {
+            chain.hexcore.ttft_ms = Some(ns / 1_000_000.0);
+        }
+        attr_num_or(
+            a,
+            "inference.capacity_retries",
+            "capacity_retries",
+            &mut chain.hexcore.capacity_retries,
+        );
+        attr_num(
+            a,
+            "inference.embedding_dims",
+            &mut chain.hexcore.embedding_dims,
+        );
+        attr_num_or(
+            a,
+            "hexcore.total_overhead_us",
+            "hexcore_total_overhead_us",
+            &mut chain.hexcore.total_overhead_us,
+        );
+        if let Some(raw) = a
+            .get("hexcore.fast_path_within_budget")
+            .or_else(|| a.get("hexcore_within_fast_path_budget"))
+        {
+            match raw.as_str() {
+                "true" => chain.hexcore.fast_path_within_budget = Some(true),
+                "false" => chain.hexcore.fast_path_within_budget = Some(false),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -429,6 +538,16 @@ fn attr_str(a: &BTreeMap<String, String>, k: &str, dst: &mut Option<String>) {
         *dst = Some(v.clone());
     }
 }
+fn attr_str_or(
+    a: &BTreeMap<String, String>,
+    primary: &str,
+    fallback: &str,
+    dst: &mut Option<String>,
+) {
+    if let Some(v) = a.get(primary).or_else(|| a.get(fallback)) {
+        *dst = Some(v.clone());
+    }
+}
 fn attr_f64(a: &BTreeMap<String, String>, k: &str, dst: &mut Option<f64>) {
     if let Some(v) = a
         .get(k)
@@ -460,6 +579,20 @@ fn attr_energy_joules(
 }
 fn attr_num<T: std::str::FromStr>(a: &BTreeMap<String, String>, k: &str, dst: &mut Option<T>) {
     if let Some(v) = a.get(k).and_then(|s| s.parse::<T>().ok()) {
+        *dst = Some(v);
+    }
+}
+fn attr_num_or<T: std::str::FromStr>(
+    a: &BTreeMap<String, String>,
+    primary: &str,
+    fallback: &str,
+    dst: &mut Option<T>,
+) {
+    if let Some(v) = a
+        .get(primary)
+        .and_then(|s| s.parse::<T>().ok())
+        .or_else(|| a.get(fallback).and_then(|s| s.parse::<T>().ok()))
+    {
         *dst = Some(v);
     }
 }

@@ -41,6 +41,17 @@ Send a snapshot again whenever a facet appears, disappears, or changes its state
 
 A set holds 1 to 24 facets and at most 64 KiB. `fabric facets check` reads one snapshot and says what is wrong with it.
 
+## Projecting an Inference Turn
+
+`fabric facets project-turn` reads one bounded JSON turn sample from stdin and prints a validated `fabric.facets.v1` snapshot with six ordered instruments (`tokens`, `ttft`, `kv_cache`, `context_pressure`, `retries`, `harness_overhead`):
+
+```sh
+printf '%s\n' '{"model":"my-model","provider":"fireworks","service_tier":"flex","at_ms":1798480000000,"tok_per_sec":142.5,"ttft_ms":210.0,"kv_cache_hit_pct":78.5,"zone2_pressure_pct":41.0,"capacity_retries":0,"harness_overhead_ms":1.8,"fast_path_within_budget":true,"rate_limit_fault":false}' \
+  | fabric facets project-turn | fabric facets check
+```
+
+Capacity retries (`capacity_retries > 0`) escalate `retries` to `warn` with a diagnostic note; a terminal `rate_limit_fault` escalates it to `bad`. Exceeding the fast-path budget (`fast_path_within_budget: false`) escalates `harness_overhead` to `warn`.
+
 ## What Fabric Decides
 
 | Facet | Instrument |

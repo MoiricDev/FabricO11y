@@ -24,6 +24,7 @@ pub mod facet;
 pub mod fast_sketch;
 pub mod fleet_engram;
 pub mod guide;
+pub mod inference_facets;
 pub mod model;
 pub mod moiric_ratchet;
 pub mod paths;
@@ -72,6 +73,7 @@ pub use fleet_engram::{
     EnergyMicroJoules, FLEET_CU_CEILING, FleetEngramAggregator, FleetEngramAlert,
     FleetEngramAlertKind, FleetEngramSample, FleetEngramSummary, MICROJOULES_PER_JOULE,
 };
+pub use inference_facets::{InferenceFacetProjector, InferenceRuntimeSample};
 pub use model::{
     AgentSessionRecord, BlameEntry, BlameReport, BlameResource, CgroupSample, CliEnvelope,
     DoctorCheck, DoctorReport, FsChurnEntry, FsEventRecord, GpuDeviceStats, GraphEdgeRecord,

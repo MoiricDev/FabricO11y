@@ -5,6 +5,7 @@
 //! daemon and a runtime needs no client library: it can pipe JSON lines here or write the file.
 
 use clap::{Args as ClapArgs, Subcommand};
+use fabric_app::{FabricApp, InferenceRuntimeSample};
 use fabric_core::facet::{
     FacetEvent, FacetSet, MAX_FACET_BYTES, Viewport, example_facets, is_model_name, solve,
 };
@@ -34,6 +35,8 @@ enum Action {
     Check,
     /// Print a sample snapshot that uses every instrument.
     Example,
+    /// Project one inference turn JSON object on stdin into a validated `fabric.facets.v1` snapshot.
+    ProjectTurn,
     /// Print the solved scene of a model: every instrument chosen, placed, and paced.
     Scene {
         model: String,
@@ -53,6 +56,12 @@ pub fn run(args: &Args, layout: impl FnOnce() -> Result<StorageLayout, String>) 
                 println!("ok: {} facets for {}", set.facets.len(), set.model);
             }),
         Action::Example => print_json(&example_facets(now_unix_ms())),
+        Action::ProjectTurn => read_bounded(io::stdin().lock())
+            .and_then(|raw| project_turn_from_bytes(&raw))
+            .and_then(|set| {
+                let line = serde_json::to_string(&set).map_err(|e| e.to_string())?;
+                writeln!(io::stdout(), "{line}").map_err(|e| e.to_string())
+            }),
         Action::Scene {
             model,
             width,
@@ -85,6 +94,55 @@ fn read_bounded(input: impl Read) -> Result<Vec<u8>, String> {
         .read_to_end(&mut raw)
         .map_err(|e| e.to_string())?;
     Ok(raw)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectTurnInput {
+    model: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    service_tier: String,
+    #[serde(default)]
+    at_ms: Option<i64>,
+    tok_per_sec: f64,
+    ttft_ms: f64,
+    kv_cache_hit_pct: f64,
+    zone2_pressure_pct: f64,
+    #[serde(default)]
+    capacity_retries: u32,
+    harness_overhead_ms: f64,
+    #[serde(default = "default_true")]
+    fast_path_within_budget: bool,
+    #[serde(default)]
+    rate_limit_fault: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn project_turn_from_bytes(raw: &[u8]) -> Result<FacetSet, String> {
+    if raw.len() > MAX_FACET_BYTES {
+        return Err(format!("input is over {MAX_FACET_BYTES} bytes"));
+    }
+    let input: ProjectTurnInput = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    let sample = InferenceRuntimeSample {
+        model: input.model,
+        provider: input.provider,
+        service_tier: input.service_tier,
+        at_ms: input.at_ms.unwrap_or_else(now_unix_ms),
+        tok_per_sec: input.tok_per_sec,
+        ttft_ms: input.ttft_ms,
+        kv_cache_hit_pct: input.kv_cache_hit_pct,
+        zone2_pressure_pct: input.zone2_pressure_pct,
+        capacity_retries: input.capacity_retries,
+        harness_overhead_ms: input.harness_overhead_ms,
+        fast_path_within_budget: input.fast_path_within_budget,
+        rate_limit_fault: input.rate_limit_fault,
+    };
+    FabricApp::project_inference_facets(&sample).map_err(|e| e.to_string())
 }
 
 fn scene(dir: &Path, model: &str, width: f64, height: f64) -> Result<(), String> {
@@ -245,5 +303,32 @@ mod tests {
             "no partial files stay"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn project_turn_decodes_sample_into_validated_snapshot() {
+        let input = br#"{
+            "model": "deepseek-v4p1-flash-1214",
+            "provider": "fireworks",
+            "service_tier": "flex",
+            "at_ms": 1798480000000,
+            "tok_per_sec": 142.5,
+            "ttft_ms": 210.0,
+            "kv_cache_hit_pct": 78.5,
+            "zone2_pressure_pct": 41.0,
+            "capacity_retries": 1,
+            "harness_overhead_ms": 1.8,
+            "fast_path_within_budget": true,
+            "rate_limit_fault": false
+        }"#;
+        let set = project_turn_from_bytes(input).unwrap();
+        set.validate().unwrap();
+        assert_eq!(set.model, "deepseek-v4p1-flash-1214");
+        assert_eq!(set.facets.len(), 6);
+        assert_eq!(set.facets[4].state, fabric_core::facet::State::Warn);
+        assert!(!set.facets[4].note.is_empty());
+
+        let bad_model = br#"{"model":"../evil","tok_per_sec":1,"ttft_ms":1,"kv_cache_hit_pct":1,"zone2_pressure_pct":1,"harness_overhead_ms":1}"#;
+        assert!(project_turn_from_bytes(bad_model).is_err());
     }
 }

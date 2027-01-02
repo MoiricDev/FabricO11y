@@ -185,6 +185,31 @@ pub trait TelemetryQueryPort {
     ) -> Result<LineageQuerySummary, PortError>;
 }
 
+/// Pure `#![no_std]` DTO carrying turn-level inference metrics for facet projection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InferenceTurnReading {
+    pub model: String,
+    pub provider: String,
+    pub service_tier: String,
+    pub at_ms: i64,
+    pub tok_per_sec: f64,
+    pub ttft_ms: f64,
+    pub kv_cache_hit_pct: f64,
+    pub zone2_pressure_pct: f64,
+    pub capacity_retries: u32,
+    pub harness_overhead_ms: f64,
+    pub fast_path_within_budget: bool,
+    pub rate_limit_fault: bool,
+}
+
+/// Single-operation driven port projecting inference turn metrics into serialized `fabric.facets.v1` JSON.
+pub trait InferenceFacetProjectionPort {
+    fn project_turn_facet_json(
+        &mut self,
+        reading: &InferenceTurnReading,
+    ) -> Result<String, PortError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

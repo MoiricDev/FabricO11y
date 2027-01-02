@@ -6,6 +6,7 @@
 //! ambient filesystem, socket, environment, or wall-clock I/O.
 
 pub use admission_kernel::{Phase, Slot, reserve};
+pub use fabric_core::facet::{FacetError, FacetSet};
 pub use fabric_core::{
     ALLOWED_TSDB_LABELS, AblationError, AblationRecord, Aggregation, AiAlertEvaluation,
     AiTrajectoryRow, AlertSeverity, AttributionFinding, AttributionPair, CANONICAL_SIGNALS,
@@ -14,11 +15,12 @@ pub use fabric_core::{
     EscalationPostureKind, EscalationPostureRank, EscalationPostureSample, ExemplarRoute,
     FORBIDDEN_TSDB_ATTRIBUTES, FastDDSketch, FaultMatrixReport, FaultTestOutcome,
     FleetEngramAggregator, FleetEngramSample, FleetEngramSummary, HostGpuRow,
-    InterferenceAnalysisOptions, InterferenceAnalysisRequest, InterferenceClass,
-    InterferenceCoordinate, InterferenceMatrix, InterferenceMetric, LatencyHistogramQuantiles,
-    MAX_ABLATION_BATCH_RECORDS, MAX_ABLATION_INPUT_BYTES, MAX_ABLATION_METRIC_MAGNITUDE,
-    MAX_ABLATION_RUNG_ID, MAX_ACTIVE_PROMPT_VERSIONS, MAX_ADDITIVE_BAND_BPS,
-    MAX_ESCALATION_POSTURES, MAX_EVAL_NLL_REGRESSION_MICRO_NATS, MAX_MOIRIC_RATCHET_INPUT_BYTES,
+    InferenceFacetProjector, InferenceRuntimeSample, InterferenceAnalysisOptions,
+    InterferenceAnalysisRequest, InterferenceClass, InterferenceCoordinate, InterferenceMatrix,
+    InterferenceMetric, LatencyHistogramQuantiles, MAX_ABLATION_BATCH_RECORDS,
+    MAX_ABLATION_INPUT_BYTES, MAX_ABLATION_METRIC_MAGNITUDE, MAX_ABLATION_RUNG_ID,
+    MAX_ACTIVE_PROMPT_VERSIONS, MAX_ADDITIVE_BAND_BPS, MAX_ESCALATION_POSTURES,
+    MAX_EVAL_NLL_REGRESSION_MICRO_NATS, MAX_MOIRIC_RATCHET_INPUT_BYTES,
     MAX_OBSERVABILITY_INPUT_BYTES, MAX_OVERLAP_BPS, MAX_PANEL_TITLE_LEN, MAX_SSE_P95_OVER_P50_BPS,
     MAX_TENANT_ID_CARDINALITY, MAX_TIER0_PANELS, MAX_TIME_REFRESH_S, MAX_UI_FRAME_P99_US,
     MICRO_UNITS_SCALE, MIN_SERVING_VRAM_FREE_MIB, MIN_SSE_P95_OVER_P50_BPS, MIN_TIME_REFRESH_S,
@@ -43,8 +45,9 @@ pub use fabric_core::{
 pub use fabric_ports::{
     ColumnarQueryRequest, ColumnarQuerySummary, DriftEvaluationOutcome, DriftEvaluationPort,
     DriftEvaluationRequest, FleetTelemetryPage, FleetTelemetryPort, FleetTelemetryQuery,
-    IngestedReceiptRecord, LineageQueryRequest, LineageQuerySummary, PortError, ReceiptIngestAck,
-    ReceiptIngestPort, ReceiptKind, TelemetryMetricSample, TelemetryQueryPort,
+    InferenceFacetProjectionPort, InferenceTurnReading, IngestedReceiptRecord, LineageQueryRequest,
+    LineageQuerySummary, PortError, ReceiptIngestAck, ReceiptIngestPort, ReceiptKind,
+    TelemetryMetricSample, TelemetryQueryPort,
 };
 
 use std::path::Path;
@@ -229,6 +232,17 @@ pub const CAPABILITY_CATALOG: &[CapabilityDescriptor] = &[
         input_formats: &["json"],
         output_formats: &["json", "ndjson", "text"],
         complexity: "O(N + P^2) time and O(N + P) space in input bytes (<= 16 MiB) and postures",
+    },
+    CapabilityDescriptor {
+        id: "inference-facet-projector",
+        owner: "fabric-core::inference_facets::InferenceFacetProjector",
+        layer: "core",
+        status: "active",
+        api_surface: "fabric_app::FabricApp::project_inference_facets",
+        cli_command: "fabric facets project-turn",
+        input_formats: &["json"],
+        output_formats: &["json"],
+        complexity: "O(1) stateless project_snapshot; O(log M) stateful project_sample (M <= 16 models)",
     },
 ];
 
@@ -551,5 +565,12 @@ impl FabricApp {
         raw: &[u8],
     ) -> Result<MoiricRatchetReport, MoiricRatchetError> {
         decode_and_evaluate_moiric_ratchet_json(raw)
+    }
+
+    /// Projects one turn-level inference sample into a validated `fabric.facets.v1` snapshot.
+    pub fn project_inference_facets(
+        sample: &InferenceRuntimeSample,
+    ) -> Result<fabric_core::facet::FacetSet, fabric_core::facet::FacetError> {
+        InferenceFacetProjector::project_snapshot(sample)
     }
 }

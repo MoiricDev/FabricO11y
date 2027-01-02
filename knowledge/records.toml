@@ -810,3 +810,14 @@ date = 2026-12-29
 added_by = "agent"
 human_ratified = false
 related = ["D-0011", "D-0257", "D-0415"]
+
+[[records]]
+id = "D-0419"
+source_path = "knowledge/decisions/D-0419-inference-facets-and-lineage.md"
+title = "Inference Conventions, fabric.facets.v1 Projector, and Enriched HexCoreStage Lineage"
+type = "decision"
+status = "proposed"
+date = 2027-01-01
+added_by = "agent"
+human_ratified = false
+related = ["D-0413", "D-0417"]

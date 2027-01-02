@@ -139,3 +139,12 @@ consumers = ["fabric-app", "fabric-cli"]
 forbid_redefinition = ["pub struct MoiricRatchetRequest", "pub struct MoiricRatchetReport", "pub enum RatchetVerdict", "pub enum EscalationPostureKind", "pub fn evaluate_moiric_ratchet"]
 api_surface = "fabric_app::FabricApp::evaluate_moiric_ratchet"
 cli_command = "fabric evaluate-ratchet"
+
+[capabilities.inference-facet-projector]
+owner = "fabric-core::inference_facets::InferenceFacetProjector"
+layer = "core"
+status = "active"
+consumers = ["fabric-app", "fabric-cli"]
+forbid_redefinition = ["pub struct InferenceFacetProjector", "pub struct InferenceRuntimeSample"]
+api_surface = "fabric_app::FabricApp::project_inference_facets"
+cli_command = "fabric facets project-turn"
