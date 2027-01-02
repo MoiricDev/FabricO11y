@@ -47,6 +47,20 @@ pub const ENGRAM_PAGE_CACHE_DELTA_BYTES: &str = "engram.page_cache_delta_bytes";
 pub const ENERGY_JOULES_PER_VERIFIED_TASK: &str = "energy.joules_per_verified_task";
 pub const ENERGY_JOULES_PER_VERIFIED_TASK_UJ: &str = "energy.joules_per_verified_task_uj";
 
+// Inference execution & HexCore fast-path telemetry conventions.
+pub const INFERENCE_PROVIDER: &str = "inference.provider";
+pub const INFERENCE_MODEL: &str = "inference.model";
+pub const INFERENCE_SERVICE_TIER: &str = "inference.service_tier";
+pub const INFERENCE_STOP_REASON: &str = "inference.stop_reason";
+pub const INFERENCE_CACHE_HIT_BPS: &str = "inference.cache_hit_bps";
+pub const INFERENCE_REASONING_SHARE_BPS: &str = "inference.reasoning_share_bps";
+pub const INFERENCE_TTFT_MS: &str = "inference.ttft_ms";
+pub const INFERENCE_STREAM_MS: &str = "inference.stream_ms";
+pub const INFERENCE_CAPACITY_RETRIES: &str = "inference.capacity_retries";
+pub const INFERENCE_EMBEDDING_DIMS: &str = "inference.embedding_dims";
+pub const HEXCORE_TOTAL_OVERHEAD_US: &str = "hexcore.total_overhead_us";
+pub const HEXCORE_FAST_PATH_WITHIN_BUDGET: &str = "hexcore.fast_path_within_budget";
+
 pub const NUMERIC: &[&str] = &[
     "accelerator.clock_mhz",
     "acumen.t0_hits",
@@ -81,6 +95,17 @@ pub const NUMERIC: &[&str] = &[
     "execution.step_count",
     "tokens.total",
     "tokens.budget",
+    "tokens.billed_input",
+    "tokens.cached_read",
+    "tokens.billed_output",
+    "tokens.reasoning",
+    "inference.cache_hit_bps",
+    "inference.reasoning_share_bps",
+    "inference.ttft_ms",
+    "inference.stream_ms",
+    "inference.capacity_retries",
+    "inference.embedding_dims",
+    "hexcore.total_overhead_us",
     "accelerator.dmem_peak_bytes",
     "accelerator.vram_used_bytes",
     "accelerator.vram_total_bytes",
