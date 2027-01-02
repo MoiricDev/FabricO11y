@@ -58,7 +58,10 @@ pub fn run(args: &Args, layout: impl FnOnce() -> Result<StorageLayout, String>) 
         Action::Example => print_json(&example_facets(now_unix_ms())),
         Action::ProjectTurn => read_bounded(io::stdin().lock())
             .and_then(|raw| project_turn_from_bytes(&raw))
-            .and_then(|set| print_json(&set)),
+            .and_then(|set| {
+                let line = serde_json::to_string(&set).map_err(|e| e.to_string())?;
+                writeln!(io::stdout(), "{line}").map_err(|e| e.to_string())
+            }),
         Action::Scene {
             model,
             width,
@@ -93,70 +96,51 @@ fn read_bounded(input: impl Read) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectTurnInput {
+    model: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    service_tier: String,
+    #[serde(default)]
+    at_ms: Option<i64>,
+    tok_per_sec: f64,
+    ttft_ms: f64,
+    kv_cache_hit_pct: f64,
+    zone2_pressure_pct: f64,
+    #[serde(default)]
+    capacity_retries: u32,
+    harness_overhead_ms: f64,
+    #[serde(default = "default_true")]
+    fast_path_within_budget: bool,
+    #[serde(default)]
+    rate_limit_fault: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 fn project_turn_from_bytes(raw: &[u8]) -> Result<FacetSet, String> {
     if raw.len() > MAX_FACET_BYTES {
         return Err(format!("input is over {MAX_FACET_BYTES} bytes"));
     }
-    let value: serde_json::Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
-    let obj = value
-        .as_object()
-        .ok_or_else(|| "expected a JSON object".to_string())?;
-
-    let req_str = |key: &str| -> Result<String, String> {
-        obj.get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| format!("missing or invalid string field \"{key}\""))
-    };
-    let opt_str = |key: &str| -> Result<String, String> {
-        match obj.get(key) {
-            None => Ok(String::new()),
-            Some(v) => v
-                .as_str()
-                .map(ToOwned::to_owned)
-                .ok_or_else(|| format!("invalid string field \"{key}\"")),
-        }
-    };
-    let req_f64 = |key: &str| -> Result<f64, String> {
-        obj.get(key)
-            .and_then(serde_json::Value::as_f64)
-            .ok_or_else(|| format!("missing or invalid numeric field \"{key}\""))
-    };
-    let at_ms = match obj.get("at_ms") {
-        None => now_unix_ms(),
-        Some(v) => v
-            .as_i64()
-            .ok_or_else(|| "invalid integer field \"at_ms\"".to_string())?,
-    };
-    let capacity_retries = match obj.get("capacity_retries") {
-        None => 0,
-        Some(v) => v
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| "invalid u32 field \"capacity_retries\"".to_string())?,
-    };
-    let opt_bool = |key: &str, default: bool| -> Result<bool, String> {
-        match obj.get(key) {
-            None => Ok(default),
-            Some(v) => v
-                .as_bool()
-                .ok_or_else(|| format!("invalid boolean field \"{key}\"")),
-        }
-    };
-
+    let input: ProjectTurnInput = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
     let sample = InferenceRuntimeSample {
-        model: req_str("model")?,
-        provider: opt_str("provider")?,
-        service_tier: opt_str("service_tier")?,
-        at_ms,
-        tok_per_sec: req_f64("tok_per_sec")?,
-        ttft_ms: req_f64("ttft_ms")?,
-        kv_cache_hit_pct: req_f64("kv_cache_hit_pct")?,
-        zone2_pressure_pct: req_f64("zone2_pressure_pct")?,
-        capacity_retries,
-        harness_overhead_ms: req_f64("harness_overhead_ms")?,
-        fast_path_within_budget: opt_bool("fast_path_within_budget", true)?,
-        rate_limit_fault: opt_bool("rate_limit_fault", false)?,
+        model: input.model,
+        provider: input.provider,
+        service_tier: input.service_tier,
+        at_ms: input.at_ms.unwrap_or_else(now_unix_ms),
+        tok_per_sec: input.tok_per_sec,
+        ttft_ms: input.ttft_ms,
+        kv_cache_hit_pct: input.kv_cache_hit_pct,
+        zone2_pressure_pct: input.zone2_pressure_pct,
+        capacity_retries: input.capacity_retries,
+        harness_overhead_ms: input.harness_overhead_ms,
+        fast_path_within_budget: input.fast_path_within_budget,
+        rate_limit_fault: input.rate_limit_fault,
     };
     FabricApp::project_inference_facets(&sample).map_err(|e| e.to_string())
 }

@@ -407,9 +407,17 @@ fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut Soverei
         || has_btree_prefix(a, "hexcore_")
         || has_btree_prefix(a, "inference.")
         || a.contains_key("tokens.total")
+        || a.contains_key("tokens.billed_input")
+        || a.contains_key("tokens.billed_output")
         || a.contains_key("execution.status")
         || a.contains_key("tokens_billed_input")
+        || a.contains_key("tokens_billed_output")
         || a.contains_key("ttft_ns")
+        || a.contains_key("provider")
+        || a.contains_key("model")
+        || a.contains_key("service_tier")
+        || a.contains_key("cache_hit_bps")
+        || a.contains_key("capacity_retries")
     {
         chain.hexcore.observation_count += 1;
         attr_str(
@@ -422,10 +430,12 @@ fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut Soverei
             chain.hexcore.turn_tokens = Some(total);
         } else if !a.contains_key("tokens.total") {
             let billed_in = a
-                .get("tokens_billed_input")
+                .get("tokens.billed_input")
+                .or_else(|| a.get("tokens_billed_input"))
                 .and_then(|s| s.parse::<u64>().ok());
             let billed_out = a
-                .get("tokens_billed_output")
+                .get("tokens.billed_output")
+                .or_else(|| a.get("tokens_billed_output"))
                 .and_then(|s| s.parse::<u64>().ok());
             match (billed_in, billed_out) {
                 (Some(i), Some(o)) => chain.hexcore.turn_tokens = Some(i.saturating_add(o)),

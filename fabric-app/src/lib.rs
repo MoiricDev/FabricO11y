@@ -6,6 +6,7 @@
 //! ambient filesystem, socket, environment, or wall-clock I/O.
 
 pub use admission_kernel::{Phase, Slot, reserve};
+pub use fabric_core::facet::{FacetError, FacetSet};
 pub use fabric_core::{
     ALLOWED_TSDB_LABELS, AblationError, AblationRecord, Aggregation, AiAlertEvaluation,
     AiTrajectoryRow, AlertSeverity, AttributionFinding, AttributionPair, CANONICAL_SIGNALS,
@@ -241,7 +242,7 @@ pub const CAPABILITY_CATALOG: &[CapabilityDescriptor] = &[
         cli_command: "fabric facets project-turn",
         input_formats: &["json"],
         output_formats: &["json"],
-        complexity: "O(log M) time and O(M) space in active models M",
+        complexity: "O(1) stateless project_snapshot; O(log M) stateful project_sample (M <= 16 models)",
     },
 ];
 
