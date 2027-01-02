@@ -116,15 +116,15 @@ impl InferenceFacetProjector {
             ),
         };
         if !out_of_order {
-            if !self.cursors.contains_key(&set.model) && self.cursors.len() >= MAX_CURSOR_MODELS {
-                if let Some(oldest_key) = self
+            if !self.cursors.contains_key(&set.model)
+                && self.cursors.len() >= MAX_CURSOR_MODELS
+                && let Some(oldest_key) = self
                     .cursors
                     .iter()
                     .min_by_key(|(_, c)| c.last_at_ms)
                     .map(|(k, _)| k.clone())
-                {
-                    self.cursors.remove(&oldest_key);
-                }
+            {
+                self.cursors.remove(&oldest_key);
             }
             self.cursors.insert(
                 set.model.clone(),
