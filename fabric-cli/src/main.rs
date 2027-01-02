@@ -10,6 +10,7 @@ use fabric_arrow::{
     blame_to_record_batch, doctor_to_record_batch, drift_to_record_batch,
     encode_batches_to_ipc_stream, snapshot_to_record_batch,
 };
+use fabric_cli::flight_deck;
 use fabric_collect::{
     CollectedState, DaemonRequest, DaemonResponse, IngestEnvelope, SelfPreservationGuard,
     collect_once, configured_host_export_node, default_spindle_socket, is_forwarded_host_signal,
@@ -107,6 +108,8 @@ enum Commands {
     AnalyzeInterference(ablation::AnalyzeArgs),
     /// Launch or export the 3-Tier Unified Observability TUI (v1.0.0) and Dashboard-as-Code validator.
     Tui(tui::Args),
+    /// Show or export the live flight deck of an edge appliance.
+    FlightDeck(flight_deck::Args),
     /// Let a model runtime describe itself, and the model page draws it.
     Facets(facets::Args),
     /// Evaluate candidate vs. incumbent promotion ratchet, UI responsiveness, and escalation Pareto ranking.
@@ -350,12 +353,15 @@ fn run() -> Result<(), String> {
         std::process::exit(ablation::run_analyze(args, format, format_flags));
     }
     if let Commands::Tui(args) = &cli.command {
-        std::process::exit(tui::run(args, cli.data_dir.as_deref(), || {
+        std::process::exit(tui::run(args, || {
             let (_, profile) = settings::load_profile(cli.config.as_deref())?;
             let (data_dir, _) = settings::data_dir(&cli, &matches, &profile);
             let (tmp_dir, _) = settings::tmp_dir(&cli, &matches, &profile)?;
             Ok((validated_storage_layout(&data_dir)?, tmp_dir))
         }));
+    }
+    if let Commands::FlightDeck(args) = &cli.command {
+        std::process::exit(flight_deck::run(args, cli.data_dir.as_deref()));
     }
     if let Commands::Facets(args) = &cli.command {
         std::process::exit(facets::run(args, || {
@@ -414,6 +420,7 @@ fn run() -> Result<(), String> {
         | Commands::IngestAblation(_)
         | Commands::AnalyzeInterference(_)
         | Commands::Tui(_)
+        | Commands::FlightDeck(_)
         | Commands::Facets(_)
         | Commands::EvaluateRatchet(_)
         | Commands::Guide(_)

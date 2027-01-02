@@ -47,6 +47,12 @@ pub const ENGRAM_PAGE_CACHE_DELTA_BYTES: &str = "engram.page_cache_delta_bytes";
 pub const ENERGY_JOULES_PER_VERIFIED_TASK: &str = "energy.joules_per_verified_task";
 pub const ENERGY_JOULES_PER_VERIFIED_TASK_UJ: &str = "energy.joules_per_verified_task_uj";
 
+// Bounded AI/ML inference signals emitted by Acumen (Acumen ADR 0003).
+pub const AI_INFERENCE_TTFT_MS: &str = "ai.inference.ttft_ms";
+pub const AI_INFERENCE_TPOT_MS: &str = "ai.inference.tpot_ms";
+pub const AI_INFERENCE_KV_CACHE_UTILIZATION: &str = "ai.inference.kv_cache_utilization";
+pub const AI_INFERENCE_QUEUE_WAIT_MS: &str = "ai.inference.queue_wait_ms";
+
 // Inference execution & HexCore fast-path telemetry conventions.
 pub const INFERENCE_PROVIDER: &str = "inference.provider";
 pub const INFERENCE_MODEL: &str = "inference.model";

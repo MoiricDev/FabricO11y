@@ -96,11 +96,7 @@ pub struct Args {
 ///
 /// `storage` resolves the configured storage layout and temporary directory; it is called only
 /// when live telemetry is rendered.
-pub fn run(
-    args: &Args,
-    data_dir: Option<&Path>,
-    storage: impl FnOnce() -> Result<(StorageLayout, PathBuf), String>,
-) -> i32 {
+pub fn run(args: &Args, storage: impl FnOnce() -> Result<(StorageLayout, PathBuf), String>) -> i32 {
     if let Some(p) = &args.output
         && is_smuggled_flag(p.to_string_lossy().as_ref())
     {
@@ -116,7 +112,7 @@ pub fn run(
         if is_smuggled_flag(receipt_path.to_string_lossy().as_ref()) {
             return emit_json_error("obs-flag-smuggling", "invalid flag-like receipt path", 2);
         }
-        return run_fault_matrix(receipt_path, data_dir);
+        return run_fault_matrix(receipt_path);
     }
 
     if args.tier.is_some_and(|tier| tier > 2) {
@@ -232,15 +228,11 @@ fn run_validate_dashboard(input: &str) -> i32 {
     }
 }
 
-fn run_fault_matrix(receipt_path: &Path, data_dir: Option<&Path>) -> i32 {
+fn run_fault_matrix(receipt_path: &Path) -> i32 {
     let mut report = run_fault_injection_matrix();
     // Exercise real persistent ObservabilityBusStore + FrameBuffer for T-05/T-06.
-    let store_root = data_dir.map(PathBuf::from).or_else(|| {
-        receipt_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.join(".bus_verify"))
-    });
+    // The scratch store is deleted afterwards, so it is never the data directory.
+    let store_root = receipt_path.parent().map(|p| p.join(".bus_verify"));
     if let Some(root) = store_root {
         let store = ObservabilityBusStore::new(&root);
         let hb_ok = store.write_heartbeat_s(1_000).is_ok()
