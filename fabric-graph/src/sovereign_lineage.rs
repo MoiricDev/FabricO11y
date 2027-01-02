@@ -199,9 +199,12 @@ pub fn attach_sovereign_lineage_to_graph(report: &SovereignLineageReport, graph:
 }
 
 fn has_btree_prefix(map: &BTreeMap<String, String>, prefix: &str) -> bool {
-    map.range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
-        .next()
-        .is_some_and(|(k, _)| k.starts_with(prefix))
+    map.range::<str, _>((
+        std::ops::Bound::Included(prefix),
+        std::ops::Bound::Unbounded,
+    ))
+    .next()
+    .is_some_and(|(k, _)| k.starts_with(prefix))
 }
 
 fn ingest_observation_into_chain(obs: &SovereignObservation, chain: &mut SovereignLineageChain) {
