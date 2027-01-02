@@ -5,37 +5,47 @@ use admission_kernel::telemetry::{elastic_can_admit, elastic_lease_return};
 mod acceptance_tests;
 pub mod alert_inbox;
 pub mod alert_journal;
+mod config;
+mod dispatch;
 pub mod engine;
 mod handshake;
 mod handshake_io;
 pub mod issuer_config;
 pub mod ledger;
 mod plan_cursor;
+mod scaling;
 mod segment_ticket;
 mod self_observation;
 mod worker_pool;
-use fabric::{
-    canonical::{
-        self, ProjectionReadiness, ProjectionReadyRequest, ProjectionReason, ProjectionStatus,
-        Request, Response,
-    },
-    observation,
-    query::QueryRequest,
-    resources,
+use config::{Auth, ServeConfig, matches, secret};
+pub use config::{Config, DecisionWriterGrant, NodeGrant};
+#[cfg(test)]
+use dispatch::handle;
+use dispatch::respond;
+#[cfg(test)]
+use fabric::canonical::{
+    ProjectionReadiness, ProjectionReadyRequest, ProjectionReason, ProjectionStatus, Response,
 };
-use fabric_query::Projection;
+#[cfg(test)]
+use fabric::query::QueryRequest;
+use fabric::{
+    canonical::{self, Request},
+    observation, resources,
+};
+#[cfg(test)]
+use fabric_core::scaling::CalculusEvent;
+use fabric_core::scaling::{CalculusConfig, CalculusTracker, ResourceBudget};
+use fabric_query::{Projection, ProjectionTuning};
 use ledger::Ledger;
 use parking_lot::{FairMutex, FairMutexGuard};
+use scaling::{CALCULUS_SAMPLE_INTERVAL, probe_host_envelope};
 use self_observation::{REPORT_INTERVAL, ReportState, ServerTelemetry};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs,
     io::Write,
     mem::DropGuard,
     net::{SocketAddr, TcpListener},
-    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock, TryLockError,
@@ -44,209 +54,14 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NodeGrant {
-    pub origin: String,
-    pub credential_file: PathBuf,
+#[cfg(test)]
+use std::{fs, os::unix::fs::PermissionsExt};
+pub(crate) struct QuerySlot {
+    pub(crate) active: bool,
+    pub(crate) id: String,
+    pub(crate) cancel: Arc<AtomicBool>,
 }
-/// One operator-provisioned, immutable plan scope owner.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DecisionWriterGrant {
-    pub writer: String,
-    pub scope: String,
-    pub origin: String,
-    pub producer: String,
-    pub credential_file: PathBuf,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    pub listen: String,
-    pub storage: PathBuf,
-    pub projection: PathBuf,
-    pub quota_bytes: u64,
-    pub projection_quota_bytes: u64,
-    pub reader_credential_file: PathBuf,
-    pub nodes: Vec<NodeGrant>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub decision_writers: Vec<DecisionWriterGrant>,
-    /// Optional retained payload limits for dedicated telemetry origins.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub node_quota_bytes: BTreeMap<String, u64>,
-    #[serde(default)]
-    pub engine_endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub engine_auth_token_file: Option<PathBuf>,
-    #[serde(default)]
-    pub allow_unauthenticated_loopback_engine: bool,
-    #[serde(default = "connections")]
-    pub max_connections: usize,
-}
-// Dedicated CLI deserialization keeps the public `Config` wire shape unchanged.
-// Fields are explicit because serde flatten and an inner deny_unknown_fields
-// cannot safely be combined with an optional sibling profile.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ServeConfig {
-    listen: String,
-    storage: PathBuf,
-    projection: PathBuf,
-    quota_bytes: u64,
-    projection_quota_bytes: u64,
-    reader_credential_file: PathBuf,
-    nodes: Vec<NodeGrant>,
-    #[serde(default)]
-    decision_writers: Vec<DecisionWriterGrant>,
-    #[serde(default)]
-    node_quota_bytes: BTreeMap<String, u64>,
-    #[serde(default)]
-    engine_endpoint: Option<String>,
-    #[serde(default)]
-    engine_auth_token_file: Option<PathBuf>,
-    #[serde(default)]
-    allow_unauthenticated_loopback_engine: bool,
-    #[serde(default = "connections")]
-    max_connections: usize,
-    #[serde(default)]
-    alert_inbox: Option<ServeAlertInbox>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ServeAlertInbox {
-    journal_path: PathBuf,
-    provision_id: String,
-    provision: alert_journal::Provision,
-    readers: Vec<ServeAlertReader>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ServeAlertReader {
-    principal: String,
-    credential_file: PathBuf,
-}
-impl ServeConfig {
-    fn open(self) -> Result<Server, String> {
-        let config = Config {
-            listen: self.listen,
-            storage: self.storage,
-            projection: self.projection,
-            quota_bytes: self.quota_bytes,
-            projection_quota_bytes: self.projection_quota_bytes,
-            reader_credential_file: self.reader_credential_file,
-            nodes: self.nodes,
-            decision_writers: self.decision_writers,
-            node_quota_bytes: self.node_quota_bytes,
-            engine_endpoint: self.engine_endpoint,
-            engine_auth_token_file: self.engine_auth_token_file,
-            allow_unauthenticated_loopback_engine: self.allow_unauthenticated_loopback_engine,
-            max_connections: self.max_connections,
-        };
-        let Some(inbox) = self.alert_inbox else {
-            return Server::open(config);
-        };
-        let address: SocketAddr = config
-            .listen
-            .parse()
-            .map_err(|_| "invalid listen address")?;
-        if !address.ip().is_loopback() {
-            return Err("alert inbox requires loopback listen".into());
-        }
-        // An inbox serves an already provisioned journal, not an implicit empty one.
-        // AlertJournal::open_existing repeats identity, private-directory and disk checks.
-        let metadata =
-            fs::symlink_metadata(&inbox.journal_path).map_err(|_| "alert journal unavailable")?;
-        if !metadata.is_dir()
-            || metadata.file_type().is_symlink()
-            || metadata.uid() != rustix::process::getuid().as_raw()
-            || metadata.mode() & 0o077 != 0
-        {
-            return Err("alert journal unavailable".into());
-        }
-        let database = fs::symlink_metadata(inbox.journal_path.join("alert.sqlite"))
-            .map_err(|_| "alert journal unavailable")?;
-        if !database.is_file()
-            || database.file_type().is_symlink()
-            || database.uid() != rustix::process::getuid().as_raw()
-            || database.mode() & 0o077 != 0
-        {
-            return Err("alert journal unavailable".into());
-        }
-        let journal =
-            alert_journal::AlertJournal::open_existing(&inbox.journal_path, inbox.provision)
-                .map_err(|_| "alert journal unavailable")?;
-        let grants = inbox
-            .readers
-            .into_iter()
-            .map(|reader| alert_inbox::AlertReaderGrant {
-                principal: reader.principal,
-                provision_id: inbox.provision_id.clone(),
-                credential_file: reader.credential_file,
-            })
-            .collect();
-        Server::open_with_alert_inbox(
-            config,
-            alert_inbox::AlertInboxConfig {
-                provision_id: inbox.provision_id,
-                journal: Arc::new(Mutex::new(journal)),
-                grants,
-            },
-        )
-    }
-}
-fn connections() -> usize {
-    resources::DEFAULT_RECEIVER_CONNECTIONS
-}
-fn secret(path: &Path) -> Result<String, String> {
-    use rustix::fs::{Mode, OFlags};
-    use std::io::Read;
-    let fd = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| format!("failed opening credential {}: {e}", path.display()))?;
-    let mut file = fs::File::from(fd);
-    let m = file.metadata().map_err(|e| e.to_string())?;
-    if !m.is_file()
-        || m.uid() != rustix::process::getuid().as_raw()
-        || m.permissions().mode() & 0o077 != 0
-        || m.len() > 256
-    {
-        return Err("credential must be a private owned regular file <=256 bytes".into());
-    }
-    let mut s = String::new();
-    (&mut file)
-        .take(257)
-        .read_to_string(&mut s)
-        .map_err(|e| e.to_string())?;
-    let s = s.trim().to_owned();
-    if s.len() < 16 || s.len() > 256 || !s.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err("invalid credential format".into());
-    }
-    Ok(s)
-}
-fn matches(a: &str, b: &str) -> bool {
-    let a = Sha256::digest(a.as_bytes());
-    let b = Sha256::digest(b.as_bytes());
-    a.iter().zip(b).fold(0u8, |x, (a, b)| x | (a ^ b)) == 0
-}
-struct Auth {
-    reader: String,
-    nodes: BTreeMap<String, String>,
-    writers: BTreeMap<String, String>,
-    writer_bindings: BTreeMap<String, handshake::WriterBinding>,
-    alerts: BTreeMap<String, (String, String)>,
-    issuers: BTreeMap<String, (String, fabric_evidence::issuer::Binding)>,
-}
-struct QuerySlot {
-    active: bool,
-    id: String,
-    cancel: Arc<AtomicBool>,
-}
-struct QueryGuard(Arc<Mutex<QuerySlot>>);
+pub(crate) struct QueryGuard(Arc<Mutex<QuerySlot>>);
 impl Drop for QueryGuard {
     fn drop(&mut self) {
         if let Ok(mut s) = self.0.lock() {
@@ -255,21 +70,21 @@ impl Drop for QueryGuard {
         }
     }
 }
-struct ReadState {
-    pressure: AtomicBool,
-    canonical_active: AtomicUsize,
-    canonical_activity_generation: AtomicU64,
-    queries: Arc<Mutex<QuerySlot>>,
-    admission: FairMutex<()>,
-    reader: Mutex<ledger::Reader>,
-    authority: String,
-    ticket_key: [u8; 32],
-    ticket_epoch: Instant,
-    frontiers: RwLock<BTreeMap<String, u64>>,
-    engine: Option<engine::Greptime>,
-    telemetry: Option<ServerTelemetry>,
-    plan_hints: Mutex<plan_cursor::Hints>,
-    alert_inbox: Option<alert_inbox::Runtime>,
+pub(crate) struct ReadState {
+    pub(crate) pressure: AtomicBool,
+    pub(crate) canonical_active: AtomicUsize,
+    pub(crate) canonical_activity_generation: AtomicU64,
+    pub(crate) queries: Arc<Mutex<QuerySlot>>,
+    pub(crate) admission: FairMutex<()>,
+    pub(crate) reader: Mutex<ledger::Reader>,
+    pub(crate) authority: String,
+    pub(crate) ticket_key: [u8; 32],
+    pub(crate) ticket_epoch: Instant,
+    pub(crate) frontiers: RwLock<BTreeMap<String, u64>>,
+    pub(crate) engine: Option<engine::Greptime>,
+    pub(crate) telemetry: Option<ServerTelemetry>,
+    pub(crate) plan_hints: Mutex<plan_cursor::Hints>,
+    pub(crate) alert_inbox: Option<alert_inbox::Runtime>,
 }
 pub struct Server {
     listener: TcpListener,
@@ -280,6 +95,12 @@ pub struct Server {
     max_connections: usize,
     projection_error: Arc<Mutex<Option<String>>>,
     reads: Arc<ReadState>,
+    budget: ResourceBudget,
+    storage_dir: PathBuf,
+    projection_dir: PathBuf,
+    canonical_quota_bytes: u64,
+    projection_quota_bytes: u64,
+    enrolled_origins: usize,
 }
 enum ServerProfile {
     Default,
@@ -494,6 +315,11 @@ impl Server {
         } else {
             None
         };
+        let enrolled_origins_count = enrolled_origins.len();
+        ledger::private_dir(&config.storage)?;
+        ledger::private_dir(&config.projection)?;
+        let envelope = probe_host_envelope(&config.storage, &config.projection);
+        let budget = ResourceBudget::derive(&envelope);
         let ledger = Arc::new(Mutex::new(Ledger::open_with_quotas_and_auth(
             &config.storage,
             config.quota_bytes,
@@ -504,6 +330,10 @@ impl Server {
             engine_auth_token.as_deref(),
             config.allow_unauthenticated_loopback_engine,
         )?));
+        ledger
+            .lock()
+            .map_err(|_| "canonical lock")?
+            .set_cache_kib(budget.sqlite_cache_kib)?;
         ledger
             .lock()
             .map_err(|_| "canonical lock")?
@@ -533,7 +363,6 @@ impl Server {
             }
             state.provision_issuer(profile, &principals)?;
         }
-        ledger::private_dir(&config.projection)?;
         let projection_usable = config.projection_quota_bytes.saturating_sub(64 * 1024);
         let default_projection_origin_quota =
             Some((projection_usable / enrolled_origins.len() as u64).max(1));
@@ -543,6 +372,7 @@ impl Server {
             BTreeMap::new(),
             default_projection_origin_quota,
         )?;
+        projection_state.set_tuning(ProjectionTuning::from_budget(&budget));
         projection_state.bind_authority(&ledger.lock().map_err(|_| "canonical lock")?.authority)?;
         let frontiers = ledger.lock().map_err(|_| "canonical lock")?.frontiers()?;
         if projection_state
@@ -607,6 +437,12 @@ impl Server {
             max_connections: config.max_connections,
             projection_error: Arc::new(Mutex::new(None)),
             reads,
+            budget,
+            storage_dir: config.storage,
+            projection_dir: config.projection,
+            canonical_quota_bytes: config.quota_bytes,
+            projection_quota_bytes: config.projection_quota_bytes,
+            enrolled_origins: enrolled_origins_count,
         })
     }
     /// Enable a single in-process journal owner and dedicated alert-only grants.
@@ -683,6 +519,10 @@ impl Server {
         let mut next_sample = self.sample_pressure();
         let mut self_report = ReportState::default();
         let mut next_report = Instant::now();
+        let calculus_epoch = Instant::now();
+        let mut calculus = CalculusTracker::new(self.budget.clone(), CalculusConfig::default());
+        let mut calculus_cache = scaling::SampleCache::default();
+        let mut next_calculus = Instant::now();
         if let Some(telemetry) = &self.reads.telemetry {
             telemetry.started();
         }
@@ -692,15 +532,16 @@ impl Server {
         let projection_error = self.projection_error.clone();
         let native = reads.engine.is_some();
         let replay_ledger = self.ledger.clone();
+        let flush_interval = Duration::from_millis(self.budget.projector_flush_interval_ms);
         let projector = thread::spawn(move || {
             let result = (|| {
-                let mut last = Instant::now() - Duration::from_secs(2);
+                let mut last: Option<Instant> = None;
                 let mut quiet_generation =
                     reads.canonical_activity_generation.load(Ordering::SeqCst);
                 let mut quiet_since = Instant::now();
                 while !stop.load(Ordering::SeqCst) {
                     if native
-                        || last.elapsed() < Duration::from_secs(1)
+                        || last.is_some_and(|t| t.elapsed() < flush_interval)
                         || !projector_foreground_quiet(
                             &reads,
                             &mut quiet_generation,
@@ -785,7 +626,7 @@ impl Server {
                         }
                     }
                     if !full {
-                        last = Instant::now();
+                        last = Some(Instant::now());
                     }
                     thread::sleep(Duration::from_millis(25));
                 }
@@ -799,8 +640,11 @@ impl Server {
             result
         });
         let active = Arc::new(AtomicUsize::new(0));
+        let workers = connection_limit
+            .min(self.budget.worker_threads)
+            .clamp(2, 16);
         let pool = Arc::new(worker_pool::ConnectionWorkerPool::new(
-            connection_limit.clamp(2, 16),
+            workers,
             connection_limit.max(4),
         )?);
         let handshake_auth = Arc::new(handshake::HandshakeAuth {
@@ -889,6 +733,16 @@ impl Server {
         while !self.stop.load(Ordering::SeqCst) {
             if Instant::now() >= next_sample {
                 next_sample = self.sample_pressure();
+            }
+            if Instant::now() >= next_calculus {
+                self.evaluate_calculus(
+                    &mut calculus,
+                    &mut calculus_cache,
+                    calculus_epoch,
+                    connection_limit,
+                    active.load(Ordering::Relaxed),
+                );
+                next_calculus = Instant::now() + CALCULUS_SAMPLE_INTERVAL;
             }
             if let Some(telemetry) = &self.reads.telemetry
                 && Instant::now() >= next_report
@@ -1008,6 +862,7 @@ impl Drop for ForegroundActivity<'_> {
 }
 
 const PROJECTOR_QUIET_PERIOD: Duration = Duration::from_millis(25);
+
 fn projector_foreground_quiet(
     reads: &ReadState,
     quiet_generation: &mut u64,
@@ -1028,12 +883,12 @@ fn projector_foreground_quiet(
 
 // FIFO admission prevents a hot writer from repeatedly bypassing a waiting
 // read. The inner standard mutex retains poisoning after a storage panic.
-struct CanonicalGuard<'a> {
-    state: std::sync::MutexGuard<'a, Ledger>,
-    _admission: FairMutexGuard<'a, ()>,
+pub(crate) struct CanonicalGuard<'a> {
+    pub(crate) state: std::sync::MutexGuard<'a, Ledger>,
+    pub(crate) _admission: FairMutexGuard<'a, ()>,
     // Dropped after both storage guards so projector deferral covers the whole
     // foreground custody transaction and queued admission interval.
-    _activity: ForegroundActivity<'a>,
+    pub(crate) _activity: ForegroundActivity<'a>,
 }
 impl std::ops::Deref for CanonicalGuard<'_> {
     type Target = Ledger;
@@ -1046,7 +901,7 @@ impl std::ops::DerefMut for CanonicalGuard<'_> {
         &mut self.state
     }
 }
-fn canonical_state<'a>(
+pub(crate) fn canonical_state<'a>(
     ledger: &'a Arc<Mutex<Ledger>>,
     reads: &'a ReadState,
 ) -> Result<CanonicalGuard<'a>, String> {
@@ -1064,13 +919,13 @@ fn canonical_state<'a>(
     })
 }
 
-fn optional_admission(pressure: bool, active: bool) -> bool {
+pub(crate) fn optional_admission(pressure: bool, active: bool) -> bool {
     let owned = u64::from(active);
     let returned = elastic_lease_return(1, owned, 1, pressure);
     elastic_can_admit(1 - returned, owned)
 }
 
-fn reserve(
+pub(crate) fn reserve(
     reads: &ReadState,
     id: &str,
     lease: &mut Option<QueryGuard>,
@@ -1089,901 +944,6 @@ fn reserve(
     slot.cancel = cancel.clone();
     *lease = Some(QueryGuard(reads.queries.clone()));
     Ok(cancel)
-}
-fn receipt_readiness(
-    request: &ProjectionReadyRequest,
-    reads: &ReadState,
-    projection: &Mutex<Projection>,
-    projection_error: &Mutex<Option<String>>,
-    query_lease: &mut Option<QueryGuard>,
-) -> ProjectionReadiness {
-    let deadline = Instant::now() + Duration::from_millis(request.timeout_ms.into());
-    let mut report = ProjectionReadiness {
-        status: ProjectionStatus::Unavailable,
-        authority: None,
-        reason: ProjectionReason::AuthorityMismatch,
-        custody_frontier: None,
-        projection_frontier: None,
-    };
-    if request.authority != reads.authority {
-        return report;
-    }
-    report.authority = Some(reads.authority.clone());
-    let Ok(frontiers) = reads.frontiers.try_read() else {
-        report.reason = ProjectionReason::CustodyEvidenceUnavailable;
-        return report;
-    };
-    let custody = frontiers.get(&request.origin).copied().unwrap_or(0);
-    report.custody_frontier = Some(custody);
-    drop(frontiers);
-    if reads.engine.is_some() {
-        // Native custody has no independently committed Parquet witness.
-        report.reason = ProjectionReason::BackendUnsupported;
-        return report;
-    }
-    if let Ok(current) = projection.try_lock() {
-        report.projection_frontier = current.source_frontier(&request.origin).ok();
-    }
-    if request.source_id > custody {
-        report.reason = ProjectionReason::RecordUnavailable;
-        return report;
-    }
-    report.reason = ProjectionReason::ProjectionEvidenceUnavailable;
-    let Ok(cancel) = reserve(reads, "projection-ready", query_lease) else {
-        return report;
-    };
-    let row = {
-        let Ok(reader) = reads.reader.try_lock() else {
-            report.reason = ProjectionReason::CustodyEvidenceUnavailable;
-            return report;
-        };
-        let Ok(rows) = reader.read(&request.origin, request.source_id - 1, request.source_id, 1)
-        else {
-            report.reason = ProjectionReason::CustodyEvidenceUnavailable;
-            return report;
-        };
-        let Some(row) = rows.into_iter().next() else {
-            report.reason = ProjectionReason::RecordUnavailable;
-            return report;
-        };
-        row
-    };
-    let Ok(observation) = observation::decode_versioned(row.raw.as_bytes()) else {
-        report.reason = ProjectionReason::CustodyEvidenceUnavailable;
-        return report;
-    };
-    if row.origin != request.origin
-        || row.source_id != request.source_id
-        || observation.identity() != &request.identity
-    {
-        report.reason = ProjectionReason::IdentityMismatch;
-        return report;
-    }
-    while Instant::now() < deadline {
-        if cancel.load(Ordering::Acquire)
-            || !matches!(projection_error.try_lock(), Ok(error) if error.is_none())
-        {
-            report.status = ProjectionStatus::Unavailable;
-            report.reason = ProjectionReason::ProjectionEvidenceUnavailable;
-            return report;
-        }
-        match projection.try_lock() {
-            Ok(projected) => {
-                let Ok(frontier) = projected.source_frontier(&request.origin) else {
-                    report.status = ProjectionStatus::Unavailable;
-                    report.reason = ProjectionReason::ProjectionEvidenceUnavailable;
-                    return report;
-                };
-                report.projection_frontier = Some(frontier);
-                if frontier >= request.source_id {
-                    report.status = ProjectionStatus::Unavailable;
-                    report.reason = ProjectionReason::ProjectionEvidenceUnavailable;
-                    match projected.proves_projected_row(&row, &cancel, deadline) {
-                        Ok(true) => {
-                            report.status = ProjectionStatus::Visible;
-                            report.reason = ProjectionReason::CommittedRow;
-                        }
-                        Ok(false) => report.reason = ProjectionReason::ProjectedRowUnavailable,
-                        Err(_) => {}
-                    }
-                    return report;
-                }
-                report.status = ProjectionStatus::Pending;
-                report.reason = ProjectionReason::AwaitingProjection;
-            }
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Poisoned(_)) => {
-                report.status = ProjectionStatus::Unavailable;
-                report.reason = ProjectionReason::ProjectionEvidenceUnavailable;
-                return report;
-            }
-        }
-        if !request.wait {
-            break;
-        }
-        thread::sleep(
-            Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
-        );
-    }
-    report
-}
-
-fn receipt_batch_readiness(
-    request: &canonical::ReceiptBatchRequest,
-    reads: &ReadState,
-    projection: &Mutex<Projection>,
-    projection_error: &Mutex<Option<String>>,
-    query_lease: &mut Option<QueryGuard>,
-) -> canonical::ReceiptBatchReadiness {
-    use canonical::{
-        ReceiptBatchOutcome as Outcome, ReceiptBatchReadiness as Report,
-        ReceiptBatchStatus as Status,
-    };
-    let deadline = Instant::now() + Duration::from_millis(request.timeout_ms.into());
-    let mut report = Report {
-        authority: request.authority.clone(),
-        origin: request.origin.clone(),
-        source_barrier: request.source_barrier,
-        custody_frontier: None,
-        projection_frontier: None,
-        outcomes: request
-            .items
-            .iter()
-            .cloned()
-            .map(|item| Outcome {
-                item,
-                status: Status::Unavailable,
-                reason: ProjectionReason::CustodyEvidenceUnavailable,
-                canonical_sha256: None,
-            })
-            .collect(),
-        segment_attempts: 0,
-        segment_bytes_reserved: 0,
-        segment_rows_reserved: 0,
-    };
-    if request.authority != reads.authority {
-        for outcome in &mut report.outcomes {
-            outcome.reason = ProjectionReason::AuthorityMismatch;
-        }
-        return report;
-    }
-    let Ok(frontiers) = reads.frontiers.try_read() else {
-        return report;
-    };
-    let custody = frontiers.get(&request.origin).copied().unwrap_or(0);
-    report.custody_frontier = Some(custody);
-    drop(frontiers);
-    if reads.engine.is_some() {
-        for outcome in &mut report.outcomes {
-            outcome.reason = ProjectionReason::BackendUnsupported;
-        }
-        return report;
-    }
-    for outcome in &mut report.outcomes {
-        if outcome.item.source_id > request.source_barrier {
-            outcome.reason = ProjectionReason::RecordUnavailable;
-        } else if outcome.item.source_id > custody {
-            outcome.status = Status::Missing;
-            outcome.reason = ProjectionReason::RecordUnavailable;
-        }
-    }
-    let Ok(cancel) = reserve(reads, "receipt-batch-ready", query_lease) else {
-        return report;
-    };
-    let ids: Vec<u64> = request
-        .items
-        .iter()
-        .filter(|item| item.source_id <= request.source_barrier && item.source_id <= custody)
-        .map(|item| item.source_id)
-        .collect();
-    let rows = match reads.reader.try_lock() {
-        Ok(reader) => reader.batch_read(&request.origin, &ids, deadline),
-        Err(_) => return report,
-    };
-    let Ok(rows) = rows else {
-        return report;
-    };
-    let mut verified = Vec::new();
-    for (index, outcome) in report.outcomes.iter_mut().enumerate() {
-        let id = outcome.item.source_id;
-        if id > request.source_barrier || id > custody {
-            continue;
-        }
-        let Some(row) = rows.get(&id) else {
-            continue;
-        };
-        let row = match row {
-            Ok(Some(row)) => row,
-            Ok(None) => {
-                outcome.status = Status::Missing;
-                outcome.reason = ProjectionReason::RecordUnavailable;
-                continue;
-            }
-            Err(()) => continue,
-        };
-        let Ok(observation) = observation::decode_versioned(row.raw.as_bytes()) else {
-            continue;
-        };
-        if row.origin != request.origin
-            || row.source_id != id
-            || observation.identity() != &outcome.item.identity
-        {
-            outcome.status = Status::Mismatch;
-            outcome.reason = ProjectionReason::IdentityMismatch;
-            continue;
-        }
-        outcome.reason = ProjectionReason::ProjectionEvidenceUnavailable;
-        verified.push((index, row.clone()));
-    }
-    let Ok(projected) = projection.try_lock() else {
-        return report;
-    };
-    let Ok(frontier) = projected.source_frontier(&request.origin) else {
-        return report;
-    };
-    report.projection_frontier = Some(frontier);
-    let mut candidates = Vec::new();
-    let mut indexes = Vec::new();
-    for (index, row) in verified {
-        let outcome = &mut report.outcomes[index];
-        if !matches!(projection_error.try_lock(),Ok(error) if error.is_none())
-            || Instant::now() >= deadline
-        {
-            continue;
-        }
-        if outcome.item.source_id > frontier {
-            outcome.status = Status::Pending;
-            outcome.reason = ProjectionReason::AwaitingProjection;
-            continue;
-        }
-        indexes.push(index);
-        candidates.push(row);
-    }
-    let (results, segments, bytes, rows_scanned) =
-        projected.proves_projected_rows(&candidates, &cancel, deadline);
-    report.segment_attempts = segments;
-    report.segment_bytes_reserved = bytes;
-    report.segment_rows_reserved = rows_scanned;
-    for ((index, row), result) in indexes.into_iter().zip(candidates).zip(results) {
-        let outcome = &mut report.outcomes[index];
-        match result {
-            Ok(true) => {
-                outcome.status = Status::Ready;
-                outcome.reason = ProjectionReason::CommittedRow;
-                if request.include_digest {
-                    outcome.canonical_sha256 = Some(
-                        Sha256::digest(row.raw.as_bytes())
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect(),
-                    );
-                }
-            }
-            Ok(false) => {
-                outcome.reason = ProjectionReason::ProjectedRowUnavailable;
-            }
-            Err(_) => {
-                outcome.reason = ProjectionReason::ProjectionEvidenceUnavailable;
-            }
-        }
-    }
-    report
-}
-
-fn respond(
-    request: Result<(handshake::AuthenticatedGrant, Request), String>,
-    ledger: &Arc<Mutex<Ledger>>,
-    projection: &Arc<Mutex<Projection>>,
-    auth: &Auth,
-    projection_error: &Mutex<Option<String>>,
-    reads: &ReadState,
-    write: impl FnOnce(&[u8]),
-) {
-    // The query lease covers execution, encoding, the write attempt and response cleanup.
-    let mut query_lease = None;
-    let response = request
-        .and_then(|(grant, req)| {
-            handle(
-                &grant,
-                req,
-                ledger,
-                projection,
-                auth,
-                projection_error,
-                reads,
-                &mut query_lease,
-            )
-        })
-        .unwrap_or_else(|error| Response::Error { error });
-    let body = serde_json::to_vec(&response).and_then(|body| {
-        if body.len() <= canonical::MAX_FRAME {
-            Ok(body)
-        } else {
-            serde_json::to_vec(&Response::Error {
-                error: "response byte limit".into(),
-            })
-        }
-    });
-    if let Ok(body) = body {
-        write(&body);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle(
-    grant: &handshake::AuthenticatedGrant,
-    request: Request,
-    ledger: &Arc<Mutex<Ledger>>,
-    projection: &Arc<Mutex<Projection>>,
-    auth: &Auth,
-    projection_error: &Mutex<Option<String>>,
-    reads: &ReadState,
-    query_lease: &mut Option<QueryGuard>,
-) -> Result<Response, String> {
-    if grant.authority() != reads.authority {
-        return Err("unauthorized".into());
-    }
-    let reader = grant.is_reader();
-    let node = grant.node();
-    let writer = grant.writer();
-    let alert = grant.alert();
-    if alert.is_some()
-        && !matches!(
-            &request,
-            Request::AlertInboxPage { .. }
-                | Request::AlertInboxResume { .. }
-                | Request::AlertInboxPageBound { .. }
-                | Request::AlertInboxResumeBound { .. }
-        )
-    {
-        return Err("alert credential required for inbox only".into());
-    }
-    let issuer = grant.issuer();
-    if issuer.is_some()
-        && !matches!(
-            &request,
-            Request::IssueEvidenceRecord { .. } | Request::ReadIssuedEvidenceRecord { .. }
-        )
-    {
-        return Err("issuer credential cannot perform this operation".into());
-    }
-    if writer.is_some()
-        && !matches!(
-            &request,
-            Request::AcceptPlan { .. }
-                | Request::PlanPage { .. }
-                | Request::RevokePlanCursors { .. }
-                | Request::SubscribePlan { .. }
-                | Request::PollPlanHint { .. }
-        )
-    {
-        return Err("decision writer cannot read or ingest".into());
-    }
-    // Normalize the additive command only after authentication and reader
-    // authorization, and before telemetry, preparation or analytical admission.
-    let request = match request {
-        Request::QueryWithOperationVersion {
-            request,
-            operation_version,
-        } => {
-            if !reader {
-                return Err("read credential required".into());
-            }
-            let request = fabric::query::contracts::negotiate_v1(request, operation_version)
-                .map_err(|_| "unsupported query operation contract")?
-                .into_request();
-            Request::Query { request }
-        }
-        request => request,
-    };
-    let allows = |origin: &str| reader && auth.nodes.contains_key(origin) || node == Some(origin);
-
-    let mut measurement = reads
-        .telemetry
-        .as_ref()
-        .and_then(|telemetry| telemetry.measure(&request, node, reader, auth));
-    match request {
-        Request::AlertInboxPage {
-            version,
-            limit,
-            cursor,
-        } => {
-            let (principal, provision) = alert.ok_or("alert credential required")?;
-            reads
-                .alert_inbox
-                .as_ref()
-                .ok_or("alert inbox disabled")?
-                .page(
-                    grant.authority(),
-                    principal,
-                    provision,
-                    version,
-                    limit,
-                    cursor,
-                )
-        }
-        Request::AlertInboxResume {
-            version,
-            limit,
-            checkpoint,
-        } => {
-            let (principal, provision) = alert.ok_or("alert credential required")?;
-            reads
-                .alert_inbox
-                .as_ref()
-                .ok_or("alert inbox disabled")?
-                .resume(
-                    grant.authority(),
-                    principal,
-                    provision,
-                    version,
-                    limit,
-                    checkpoint,
-                )
-        }
-        Request::AlertInboxPageBound { limit } => {
-            let (principal, provision) = alert.ok_or("alert credential required")?;
-            reads
-                .alert_inbox
-                .as_ref()
-                .ok_or("alert inbox disabled")?
-                .bound_page(grant.authority(), principal, provision, limit, None)
-        }
-        Request::AlertInboxResumeBound { limit, checkpoint } => {
-            let (principal, provision) = alert.ok_or("alert credential required")?;
-            reads
-                .alert_inbox
-                .as_ref()
-                .ok_or("alert inbox disabled")?
-                .bound_page(
-                    grant.authority(),
-                    principal,
-                    provision,
-                    limit,
-                    Some(checkpoint),
-                )
-        }
-        Request::IssueEvidenceRecord { request } => {
-            let issuer = issuer.ok_or("issuer credential required")?;
-            let receipt =
-                canonical_state(ledger, reads)?.issue_evidence_record(issuer, &request)?;
-            Ok(Response::EvidenceRecordIssued { receipt })
-        }
-        Request::ReadIssuedEvidenceRecord { request } => {
-            let issuer = issuer.ok_or("issuer credential required")?;
-            let readback = canonical_state(ledger, reads)?.read_issued_record(issuer, &request)?;
-            Ok(Response::IssuedEvidenceRecord { readback })
-        }
-        Request::AcceptPlan { body } => {
-            let writer = writer.ok_or("decision writer credential required")?;
-            observation::check_json_depth(
-                body.as_bytes(),
-                canonical::MAX_ACCEPT_BODY,
-                observation::MAX_DEPTH + 2,
-            )?;
-            let command: canonical::AcceptPlan =
-                serde_json::from_str(&body).map_err(|_| "invalid acceptance command")?;
-            if command.scope.0 != writer.scope || command.origin != writer.origin {
-                return Err("unauthorized plan scope".into());
-            }
-            let mut state = canonical_state(ledger, reads)?;
-            let result = state.accept_plan(writer, &body)?;
-            if let Ok(mut hints) = reads.plan_hints.lock() {
-                hints.signal(&command.scope.0);
-            }
-            drop(state); // Hold canonical admission through the advisory signal.
-            Ok(Response::PlanAccepted { decision: result })
-        }
-        Request::PlanPage { request } => {
-            let writer = writer.ok_or("decision writer credential required")?;
-            match canonical_state(ledger, reads)?.plan_page(writer, &request)? {
-                Ok(page) => Ok(Response::PlanPage { page }),
-                Err(reason) => Ok(Response::PlanCursorFailure { reason }),
-            }
-        }
-        Request::RevokePlanCursors { scope } => {
-            let writer = writer.ok_or("decision writer credential required")?;
-            let mut state = canonical_state(ledger, reads)?;
-            state.revoke_plan_cursors(writer, &scope.0)?;
-            if let Ok(mut hints) = reads.plan_hints.lock() {
-                hints.revoke(&scope.0);
-            }
-            Ok(Response::PlanCursorsRevoked)
-        }
-        Request::SubscribePlan { scope } => {
-            let writer = writer.ok_or("decision writer credential required")?;
-            let state = canonical_state(ledger, reads)?;
-            let (epoch, frontier) = state.plan_cursor_identity(writer, &scope.0)?;
-            let mut hints = reads.plan_hints.lock().map_err(|_| "hint lock")?;
-            let subscription = hints.subscribe(&writer.writer, &scope.0, epoch)?;
-            drop(hints);
-            // Registration and the captured frontier share the canonical lock with commit/signal.
-            drop(state);
-            match subscription {
-                Some(subscription) => Ok(Response::PlanSubscribed {
-                    subscription,
-                    frontier,
-                }),
-                None => Ok(Response::PlanCursorFailure {
-                    reason: canonical::PlanCursorFailure::Capacity,
-                }),
-            }
-        }
-        Request::PollPlanHint {
-            scope,
-            subscription,
-        } => {
-            let writer = writer.ok_or("decision writer credential required")?;
-            let state = canonical_state(ledger, reads)?;
-            let (epoch, _) = state.plan_cursor_identity(writer, &scope.0)?;
-            let mut hints = reads.plan_hints.lock().map_err(|_| "hint lock")?;
-            match hints.poll(&writer.writer, &scope.0, epoch, &subscription) {
-                Ok(pending) => Ok(Response::PlanHint { pending }),
-                Err(reason) => Ok(Response::PlanCursorFailure { reason }),
-            }
-        }
-        Request::Ingest { origin, records } => {
-            if node != Some(origin.as_str()) {
-                return Err("unauthorized origin".into());
-            }
-            let mut ledger = canonical_state(ledger, reads)?;
-            let result = ledger.ingest(&origin, &records);
-            *reads
-                .frontiers
-                .write()
-                .map_err(|_| "canonical catalog lock")? = ledger.frontiers()?;
-            let through = result?;
-            if let Some(observation) = &mut measurement {
-                observation.succeed();
-            }
-            Ok(Response::Committed {
-                authority: ledger.authority.clone(),
-                origin,
-                through,
-            })
-        }
-        Request::Read {
-            origin,
-            after,
-            through,
-            limit,
-        } => {
-            if !allows(&origin) {
-                return Err("unauthorized origin".into());
-            }
-            Ok(Response::Rows {
-                rows: if reads.engine.is_some() {
-                    reads
-                        .reader
-                        .lock()
-                        .map_err(|_| "canonical read lock")?
-                        .read(&origin, after, through, limit)?
-                } else {
-                    canonical_state(ledger, reads)?.read(&origin, after, through, limit)?
-                },
-            })
-        }
-        Request::Lookup { origin, identity } => {
-            if !allows(&origin) {
-                return Err("unauthorized origin".into());
-            }
-            Ok(Response::Found {
-                row: if reads.engine.is_some() {
-                    reads
-                        .reader
-                        .lock()
-                        .map_err(|_| "canonical read lock")?
-                        .lookup(&origin, &identity)?
-                } else {
-                    canonical_state(ledger, reads)?.lookup(&origin, &identity)?
-                },
-            })
-        }
-        Request::ExactReceiptLookup { request } => {
-            if !reader {
-                return Err("read credential required".into());
-            }
-            request.validate()?;
-            if request.authority != reads.authority || !allows(&request.origin) {
-                return Err("canonical authority or origin mismatch".into());
-            }
-            let row = if reads.engine.is_some() {
-                reads
-                    .reader
-                    .lock()
-                    .map_err(|_| "canonical read lock")?
-                    .lookup(&request.origin, &request.identity)?
-            } else {
-                canonical_state(ledger, reads)?.lookup(&request.origin, &request.identity)?
-            };
-            if let Some(row) = &row {
-                let observation = fabric::observation::decode_versioned(row.raw.as_bytes())?;
-                if row.origin != request.origin
-                    || row.source_id != request.source_id
-                    || observation.identity() != &request.identity
-                {
-                    return Err("canonical receipt mismatch".into());
-                }
-            }
-            Ok(Response::ExactReceiptFound {
-                authority: reads.authority.clone(),
-                row,
-            })
-        }
-        Request::Progress => {
-            let mut frontiers = reads
-                .frontiers
-                .read()
-                .map_err(|_| "canonical catalog lock")?
-                .clone();
-            frontiers.retain(|origin, _| allows(origin));
-            Ok(Response::Progress {
-                authority: reads.authority.clone(),
-                frontiers,
-            })
-        }
-        Request::ReceiptBatchReady { request } => {
-            if !reader || !allows(&request.origin) {
-                return Err("unauthorized origin".into());
-            }
-            request.validate()?;
-            let readiness =
-                receipt_batch_readiness(&request, reads, projection, projection_error, query_lease);
-            Ok(Response::ReceiptBatchReady { readiness })
-        }
-        Request::ProjectionReady { request } => {
-            if !reader {
-                return Err("read credential required".into());
-            }
-            request.validate()?;
-            let readiness = if allows(&request.origin) {
-                receipt_readiness(&request, reads, projection, projection_error, query_lease)
-            } else {
-                ProjectionReadiness {
-                    status: ProjectionStatus::Unavailable,
-                    authority: None,
-                    reason: ProjectionReason::UnknownOrigin,
-                    custody_frontier: None,
-                    projection_frontier: None,
-                }
-            };
-            Ok(Response::ProjectionReady { readiness })
-        }
-        Request::IssueSegmentTicket {
-            version,
-            authority,
-            origin,
-            digest,
-            start,
-            end,
-        } => {
-            if !reader || reads.engine.is_some() || authority != reads.authority || !allows(&origin)
-            {
-                return Err("segment access unavailable".into());
-            }
-            let ticket = segment_ticket::issue(
-                &reads.ticket_key,
-                reads.ticket_epoch,
-                version,
-                authority,
-                origin,
-                digest,
-                start,
-                end,
-            )?;
-            Ok(Response::SegmentTicket { ticket })
-        }
-        Request::ReadSegmentChunk {
-            ticket,
-            offset,
-            length,
-        } => {
-            if !reader
-                || reads.engine.is_some()
-                || ticket.authority != reads.authority
-                || !allows(&ticket.origin)
-            {
-                return Err("segment access unavailable".into());
-            }
-            segment_ticket::verify(
-                &reads.ticket_key,
-                reads.ticket_epoch,
-                &ticket,
-                offset,
-                length,
-            )?;
-            let cancel = reserve(reads, "segment-read", query_lease)?;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let projection = projection
-                .try_lock()
-                .map_err(|_| "projection segment unavailable")?;
-            let bytes = projection.read_verified_segment_chunk(
-                &fabric_query::transfer::SegmentChunkRequest {
-                    active_authority: &reads.authority,
-                    origin: &ticket.origin,
-                    digest: &ticket.digest,
-                    offset,
-                    length,
-                },
-                &cancel,
-                deadline,
-            )?;
-            Ok(Response::SegmentChunk { offset, bytes })
-        }
-        Request::Capabilities => Ok(Response::Capabilities {
-            authority: reads.authority.clone(),
-            schemas: vec![
-                observation::VERSION,
-                observation::VERSION_V3,
-                observation::VERSION_V4,
-                observation::VERSION_V5,
-            ],
-            origins: auth.nodes.keys().filter(|o| allows(o)).cloned().collect(),
-            max_frame: canonical::MAX_FRAME,
-            max_batch_records: canonical::MAX_BATCH,
-        }),
-        Request::Evidence { canonical_id } => {
-            if !reader {
-                return Err("read credential required".into());
-            }
-            let row = if reads.engine.is_some() {
-                reads
-                    .reader
-                    .lock()
-                    .map_err(|_| "canonical read lock")?
-                    .evidence(canonical_id)?
-            } else {
-                canonical_state(ledger, reads)?.evidence(canonical_id)?
-            }
-            .filter(|r| allows(&r.origin));
-            Ok(Response::Found { row })
-        }
-        Request::Cancel { query_id } => {
-            if !reader {
-                return Err("read credential required".into());
-            }
-            let slot = reads.queries.lock().map_err(|_| "query lock")?;
-            if !slot.active || slot.id != query_id {
-                return Err("query unavailable".into());
-            }
-            slot.cancel.store(true, Ordering::SeqCst);
-            Ok(Response::Cancelled { query_id })
-        }
-        Request::Plan { mut request } => {
-            if !reader {
-                return Err("read credential required".into());
-            }
-            let canonical = prepare(&mut request, auth, reads)?;
-            let cancel = reserve(reads, &request.query_id, query_lease)?;
-            let deadline =
-                Instant::now() + Duration::from_millis(request.budgets.timeout_ms.into());
-            let plan = if let Some(engine) = &reads.engine {
-                engine.plan(request, canonical, &cancel, deadline)?
-            } else {
-                if let Some(e) = &*projection_error
-                    .lock()
-                    .map_err(|_| "projection fault lock")?
-                {
-                    return Err(format!("analytical projection unavailable: {e}"));
-                }
-                projection
-                    .try_lock()
-                    .map_err(|_| "projection busy")?
-                    .plan(request)?
-            };
-            Ok(Response::Plan { plan })
-        }
-        Request::QueryWithOperationVersion { .. } => unreachable!("normalized above"),
-        Request::Query { mut request } => {
-            if !reader {
-                return Err("read credential required".into());
-            }
-            let canonical = prepare(&mut request, auth, reads)?;
-            let output_limit = request.budgets.output_bytes as usize;
-            let cancel = reserve(reads, &request.query_id, query_lease)?;
-            let deadline =
-                Instant::now() + Duration::from_millis(request.budgets.timeout_ms.into());
-            let authority = request
-                .authority
-                .clone()
-                .ok_or("unbound canonical authority")?;
-            let mut response = if let Some(engine) = &reads.engine {
-                engine.query(request, canonical.clone(), &cancel, deadline)?
-            } else {
-                loop {
-                    if cancel.load(Ordering::SeqCst) {
-                        return Err("query cancelled".into());
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(
-                            "projection deadline; requested canonical fence unavailable".into()
-                        );
-                    }
-                    if let Some(e) = &*projection_error
-                        .lock()
-                        .map_err(|_| "projection fault lock")?
-                    {
-                        return Err(format!("analytical projection unavailable: {e}"));
-                    }
-                    let p = projection.lock().map_err(|_| "projection lock")?;
-                    let progress = p.progress();
-                    if request
-                        .snapshot
-                        .iter()
-                        .all(|(o, n)| progress.frontiers.get(o).copied().unwrap_or(0) >= *n)
-                    {
-                        break;
-                    }
-                    drop(p);
-                    thread::sleep(Duration::from_millis(10));
-                }
-                projection
-                    .lock()
-                    .map_err(|_| "projection lock")?
-                    .query_with_cancel_deadline(request, &cancel, deadline)?
-            };
-            response.coverage.canonical_frontier = canonical;
-            response.coverage.canonical_authority = authority;
-            for _ in 0..4 {
-                let measured = serde_json::to_vec(&Response::Query {
-                    response: response.clone(),
-                })
-                .map_err(|e| e.to_string())?
-                .len();
-                response.coverage.consumed.output_bytes = measured as u32;
-            }
-            let measured = serde_json::to_vec(&Response::Query {
-                response: response.clone(),
-            })
-            .map_err(|e| e.to_string())?
-            .len();
-            if measured > output_limit || measured > canonical::MAX_FRAME {
-                return Err("query response envelope byte budget".into());
-            }
-            if let Some(observation) = &mut measurement {
-                observation.succeed();
-            }
-            Ok(Response::Query { response })
-        }
-    }
-}
-fn prepare(
-    request: &mut QueryRequest,
-    auth: &Auth,
-    reads: &ReadState,
-) -> Result<BTreeMap<String, u64>, String> {
-    if request.scope.is_empty() {
-        request.scope = auth.nodes.keys().cloned().collect()
-    }
-    request.validate()?;
-    if request.scope.iter().any(|o| !auth.nodes.contains_key(o)) {
-        return Err("unauthorized scope".into());
-    }
-    let mut canonical = reads
-        .frontiers
-        .read()
-        .map_err(|_| "canonical catalog lock")?
-        .clone();
-    let authority = reads.authority.clone();
-    if request.authority.as_ref().is_some_and(|a| a != &authority) {
-        return Err("canonical authority mismatch".into());
-    }
-    request.authority = Some(authority);
-    canonical.retain(|o, _| request.scope.contains(o));
-    for origin in &request.scope {
-        canonical.entry(origin.clone()).or_insert(0);
-    }
-    if request.snapshot.is_empty() && request.cursor.is_none() {
-        request.snapshot = canonical.clone()
-    }
-    if request
-        .snapshot
-        .iter()
-        .any(|(o, n)| !request.scope.contains(o) || *n > canonical.get(o).copied().unwrap_or(0))
-    {
-        return Err("requested canonical fence unavailable".into());
-    }
-    Ok(canonical)
 }
 pub fn cli() -> Result<(), String> {
     const USAGE: &str = "Usage: fabric-server serve CONFIG\nOptions: -h, --help";
@@ -2048,9 +1008,16 @@ pub fn cli() -> Result<(), String> {
                 .map_err(|_| "signal thread exited before registering handlers".to_string())??;
             let resources = resources::receiver_resources(server.max_connections);
             let connection_limit = resources.connection_limit;
+            eprintln!("{}", server.scaling_budget().format_log_line());
             println!(
                 "{}",
-                serde_json::json!({"ready": true, "address": server.address(), "connection_limit": connection_limit, "resources": resources})
+                serde_json::json!({
+                    "ready": true,
+                    "address": server.address(),
+                    "connection_limit": connection_limit,
+                    "resources": resources,
+                    "scaling_budget": server.scaling_budget(),
+                })
             );
             std::io::stdout().flush().map_err(|e| e.to_string())?;
             fabric::spindle::notify_systemd_ready();
@@ -2061,37 +1028,61 @@ pub fn cli() -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod receipt_tests {
+mod scaling_tests {
     use super::*;
-    use fabric::canonical::ForwardRecord;
+    use fabric_core::scaling::{AdvisorySeverity, ScalingIssue, ScalingMeasure};
 
-    fn fixture() -> (tempfile::TempDir, Server) {
+    fn make_payload_row(sequence: u64, pad_len: usize) -> fabric::canonical::ForwardRecord {
+        let mut fields = serde_json::Map::new();
+        fields.insert("msg".into(), serde_json::Value::String("x".repeat(pad_len)));
+        let raw = serde_json::to_string(&observation::ObservationV3 {
+            version: observation::VERSION_V3,
+            registry: observation::REGISTRY_V3.into(),
+            context: fabric::run::RunContext {
+                run_id: "aaaa0000-0000-0000-0000-000000000002".into(),
+            },
+            identity: observation::Identity {
+                producer: "scaling-test".into(),
+                generation: "gen-1".into(),
+                sequence,
+            },
+            timestamp_ns: sequence,
+            resource: "local".into(),
+            data: observation::Data::JsonLog { fields },
+        })
+        .unwrap();
+        fabric::canonical::ForwardRecord {
+            source_id: sequence,
+            raw,
+        }
+    }
+
+    #[test]
+    fn server_derives_budget_reports_spendable_quota_and_detects_real_ingest_pressure() {
         let scratch = std::env::var_os("TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/var/tmp"));
         assert!(!scratch.starts_with("/tmp") && !scratch.starts_with("/dev/shm"));
         let root = tempfile::tempdir_in(scratch).unwrap();
-        let credential = |name: &str| {
+        let make_key = |name: &str| {
             let path = root.path().join(name);
-            fs::write(&path, format!("canonical-test-credential-{name}")).unwrap();
+            fs::write(&path, format!("scaling-test-credential-{name}")).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             path
         };
+        let quota_bytes = 1 << 20;
         let server = Server::open(Config {
             listen: "127.0.0.1:0".into(),
             storage: root.path().join("canonical"),
             projection: root.path().join("projection"),
-            quota_bytes: 4 << 20,
+            quota_bytes,
             projection_quota_bytes: 4 << 20,
-            reader_credential_file: credential("reader"),
-            nodes: ["alpha", "beta"]
-                .into_iter()
-                .map(|origin| NodeGrant {
-                    origin: origin.into(),
-                    credential_file: credential(origin),
-                })
-                .collect(),
-            decision_writers: vec![],
+            reader_credential_file: make_key("reader"),
+            nodes: vec![NodeGrant {
+                origin: "node-a".into(),
+                credential_file: make_key("node-a"),
+            }],
+            decision_writers: Vec::new(),
             node_quota_bytes: Default::default(),
             engine_endpoint: None,
             engine_auth_token_file: None,
@@ -2099,829 +1090,102 @@ mod receipt_tests {
             max_connections: 4,
         })
         .unwrap();
-        (root, server)
-    }
 
-    fn test_grant(
-        server: &Server,
-        credential: &str,
-        request: &Request,
-    ) -> handshake::AuthenticatedGrant {
-        let auth = handshake::HandshakeAuth {
-            reader: server.auth.reader.clone(),
-            nodes: server.auth.nodes.clone(),
-            writers: server.auth.writers.clone(),
-            writer_bindings: server.auth.writer_bindings.clone(),
-            alerts: server.auth.alerts.clone(),
-            issuers: server.auth.issuers.clone(),
-            authority: server.reads.authority.clone(),
-        };
-        let secret = if credential == "reader" {
-            &auth.reader
-        } else {
-            auth.nodes.get(credential).unwrap()
-        };
-        let client_nonce = canonical::random_nonce_hex().unwrap();
-        let server_nonce = canonical::random_nonce_hex().unwrap();
-        let bytes = serde_json::to_vec(request).unwrap();
-        let proof = canonical::build_client_proof(secret, &client_nonce, &server_nonce, &bytes);
-        let peer = auth
-            .verify_proof(&client_nonce, &server_nonce, &proof.proof)
-            .unwrap();
-        peer.verify_request(&client_nonce, &server_nonce, &bytes, &proof.request_mac)
+        let budget = server.scaling_budget();
+        assert!(budget.effective_memory_bytes > 0);
+        assert!(budget.query_pool_bytes >= 32 * 1024 * 1024);
+        assert!(budget.sqlite_cache_kib >= 512);
+        assert!(budget.format_log_line().contains("scaling-budget"));
+
+        let ledger_stats = server.ledger.lock().unwrap().storage_stats().unwrap();
+        assert!(ledger_stats.page_count > 0);
+        assert_eq!(ledger_stats.quota_bytes, quota_bytes);
+        assert_eq!(
+            ledger_stats.spendable_bytes,
+            ledger_stats.max_page_count * ledger_stats.page_size
+        );
+        assert!(ledger_stats.spendable_bytes < quota_bytes);
+
+        let caps = server
+            .projection
+            .lock()
             .unwrap()
-    }
+            .query(QueryRequest {
+                version: fabric::query::API_VERSION,
+                query_id: "scaling-caps".into(),
+                authority: Some(server.reads.authority.clone()),
+                scope: vec!["node-a".into()],
+                snapshot: fabric::query::Snapshot::new(),
+                operation: fabric::query::Operation::Capabilities,
+                filter: fabric::query::Filter::default(),
+                budgets: fabric::query::Budgets::default(),
+                cursor: None,
+            })
+            .unwrap();
+        assert_eq!(
+            caps.rows[0]["pool_bytes"].as_str(),
+            Some(budget.query_pool_bytes.to_string().as_str())
+        );
 
-    fn call(server: &Server, credential: &str, request: Request) -> Result<Response, String> {
-        let grant = test_grant(server, credential, &request);
-        handle(
-            &grant,
-            request,
-            &server.ledger,
-            &server.projection,
-            &server.auth,
-            &server.projection_error,
-            &server.reads,
-            &mut None,
-        )
-    }
-
-    fn probe(server: &Server, request: &ProjectionReadyRequest) -> ProjectionReadiness {
-        match call(
-            server,
-            "reader",
-            Request::ProjectionReady {
-                request: request.clone(),
-            },
-        )
-        .unwrap()
-        {
-            Response::ProjectionReady { readiness } => readiness,
-            other => panic!("unexpected probe response {other:?}"),
-        }
-    }
-
-    #[test]
-    fn projector_defers_for_foreground_activity_then_catches_up_when_quiet() {
-        let (_root, server) = fixture();
-        let raw = r#" { "version":2,"registry":"fabrico11y/2","identity":{"producer":"projector-test","generation":"g","sequence":1},"timestamp_ns":1,"resource":"service","data":{"kind":"log","level":"info","message":"quiet catch-up"}} "#;
-        assert!(matches!(
-            call(
-                &server,
-                "alpha",
-                Request::Ingest {
-                    origin: "alpha".into(),
-                    records: vec![ForwardRecord {
-                        source_id: 1,
-                        raw: raw.into(),
-                    }],
-                }
-            )
-            .unwrap(),
-            Response::Committed { through: 1, .. }
-        ));
-        let Response::Rows { rows } = call(
-            &server,
-            "alpha",
-            Request::Read {
-                origin: "alpha".into(),
-                after: 0,
-                through: 1,
-                limit: 1,
-            },
-        )
-        .unwrap() else {
-            panic!("canonical readback")
-        };
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].raw, raw);
-
-        let reads = Arc::clone(&server.reads);
-        let projection = Arc::clone(&server.projection);
-        let stop = server.stop_handle();
-        // A foreground request announces itself before it queues for storage.
-        // Hold only that ticket so this also exercises a descheduled/pre-queue
-        // request without holding either canonical storage lock.
-        let foreground = ForegroundActivity::begin(&reads);
-        let worker = thread::spawn(move || server.serve());
-        let frontier = || {
-            projection
+        // Drive real ledger ingest past 80% of spendable_bytes (without overriding sample fields).
+        let target_bytes = (ledger_stats.spendable_bytes * 82) / 100;
+        let mut seq = 1u64;
+        loop {
+            let current = server
+                .ledger
                 .lock()
                 .unwrap()
-                .progress()
-                .frontiers
-                .get("alpha")
-                .copied()
-                .unwrap_or(0)
-        };
-        thread::sleep(Duration::from_millis(300));
-        let held_frontier = frontier();
-        drop(foreground);
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while frontier() < 1 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        let caught_up_frontier = frontier();
-        stop.store(true, Ordering::SeqCst);
-        let served = worker.join().unwrap();
-        assert_eq!(held_frontier, 0);
-        assert_eq!(caught_up_frontier, 1);
-        assert!(served.is_ok(), "server failed: {served:?}");
-    }
-
-    #[test]
-    fn rejected_operation_version_does_not_reserve_query_slot() {
-        let (_root, server) = fixture();
-        let request = QueryRequest {
-            version: 1,
-            query_id: "version-check".into(),
-            authority: None,
-            scope: vec!["not-granted".into()],
-            snapshot: Default::default(),
-            filter: Default::default(),
-            operation: fabric::query::Operation::ListRuns,
-            budgets: Default::default(),
-            cursor: None,
-        };
-        let mut lease = None;
-        let request = Request::QueryWithOperationVersion {
-            request,
-            operation_version: 2,
-        };
-        let grant = test_grant(&server, "reader", &request);
-        let result = handle(
-            &grant,
-            request,
-            &server.ledger,
-            &server.projection,
-            &server.auth,
-            &server.projection_error,
-            &server.reads,
-            &mut lease,
-        );
-        assert!(matches!(result, Err(error) if error == "unsupported query operation contract"));
-        assert!(lease.is_none());
-        assert!(!server.reads.queries.lock().unwrap().active);
-    }
-
-    #[test]
-    fn pressure_keeps_live_query_lease_through_response_write() {
-        let (_root, server) = fixture();
-        let request = Request::Plan {
-            request: QueryRequest {
-                version: fabric::query::API_VERSION,
-                query_id: "one".into(),
-                authority: None,
-                scope: vec!["alpha".into()],
-                snapshot: Default::default(),
-                filter: Default::default(),
-                operation: fabric::query::Operation::Evidence,
-                budgets: Default::default(),
-                cursor: None,
-            },
-        };
-        let mut wrote = false;
-        respond(
-            Ok((test_grant(&server, "reader", &request), request)),
-            &server.ledger,
-            &server.projection,
-            &server.auth,
-            &server.projection_error,
-            &server.reads,
-            |body| {
-                wrote = true;
-                assert!(matches!(
-                    serde_json::from_slice(body),
-                    Ok(Response::Plan { .. })
-                ));
-                server.reads.pressure.store(true, Ordering::Release);
-                assert!(matches!(
-                    call(
-                        &server,
-                        "reader",
-                        Request::Cancel {
-                            query_id: "one".into()
-                        }
-                    ),
-                    Ok(Response::Cancelled { .. })
-                ));
-                assert!(
-                    server
-                        .reads
-                        .queries
-                        .lock()
-                        .unwrap()
-                        .cancel
-                        .load(Ordering::Acquire)
-                );
-                assert_eq!(
-                    reserve(&server.reads, "two", &mut None).unwrap_err(),
-                    "query busy"
-                );
-            },
-        );
-        assert!(wrote);
-        assert_eq!(
-            reserve(&server.reads, "two", &mut None).unwrap_err(),
-            "analytical work deferred by resource pressure"
-        );
-        server.reads.pressure.store(false, Ordering::Release);
-        assert!(reserve(&server.reads, "two", &mut None).is_ok());
-    }
-
-    #[test]
-    fn socket_write_error_retains_query_lease_until_response_cleanup() {
-        use std::net::{Shutdown, TcpListener, TcpStream};
-
-        let (_root, server) = fixture();
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut socket, _) = listener.accept().unwrap();
-        // A local write-half shutdown is deterministic and leaves the peer alive.
-        socket.shutdown(Shutdown::Write).unwrap();
-        let request = Request::Plan {
-            request: QueryRequest {
-                version: fabric::query::API_VERSION,
-                query_id: "write-failure".into(),
-                authority: None,
-                scope: vec!["alpha".into()],
-                snapshot: Default::default(),
-                filter: Default::default(),
-                operation: fabric::query::Operation::Evidence,
-                budgets: Default::default(),
-                cursor: None,
-            },
-        };
-        let mut failure = None;
-        respond(
-            Ok((test_grant(&server, "reader", &request), request)),
-            &server.ledger,
-            &server.projection,
-            &server.auth,
-            &server.projection_error,
-            &server.reads,
-            |body| {
-                assert!(matches!(
-                    serde_json::from_slice(body),
-                    Ok(Response::Plan { .. })
-                ));
-                assert_eq!(
-                    reserve(&server.reads, "competing", &mut None).unwrap_err(),
-                    "query busy"
-                );
-                failure = Some(
-                    canonical::write_frame(
-                        &mut socket,
-                        body,
-                        Instant::now() + Duration::from_secs(2),
-                    )
-                    .unwrap_err(),
-                );
-                assert_eq!(
-                    reserve(&server.reads, "competing", &mut None).unwrap_err(),
-                    "query busy"
-                );
-            },
-        );
-        assert!(failure.unwrap().starts_with("write; outcome unknown:"));
-        let mut lease = None;
-        assert!(reserve(&server.reads, "competing", &mut lease).is_ok());
-        assert!(lease.is_some());
-    }
-
-    #[test]
-    fn slow_tcp_reader_holds_query_lease_through_cancel_and_write_timeout() {
-        use rustix::{
-            event::{PollFd, PollFlags, Timespec, poll},
-            net::sockopt,
-        };
-        use std::{
-            net::{TcpListener, TcpStream},
-            sync::mpsc,
-        };
-
-        let (_root, server) = fixture();
-        let server = Arc::new(server);
-        let mut rows = Vec::new();
-        for id in 1..=25u64 {
-            let raw = serde_json::json!({"version":2,"registry":"fabrico11y/2",
-                "identity":{"producer":"worker","generation":"generation","sequence":id},
-                "timestamp_ns":id,"resource":"local",
-                "data":{"kind":"log","level":"info","message":"x".repeat(30_000)}})
-            .to_string();
-            let result = call(
-                &server,
-                "alpha",
-                Request::Ingest {
-                    origin: "alpha".into(),
-                    records: vec![ForwardRecord {
-                        source_id: id,
-                        raw: raw.clone(),
-                    }],
-                },
-            )
-            .unwrap();
-            assert!(matches!(result, Response::Committed { through, .. } if through == id));
-            rows.push(canonical::CanonicalRow {
-                canonical_id: id,
-                origin: "alpha".into(),
-                source_id: id,
-                raw,
-            });
-        }
-        server.projection.lock().unwrap().apply(&rows).unwrap();
-        let request = Request::Query {
-            request: QueryRequest {
-                version: fabric::query::API_VERSION,
-                query_id: "slow-reader".into(),
-                authority: None,
-                scope: vec!["alpha".into()],
-                snapshot: Default::default(),
-                filter: Default::default(),
-                operation: fabric::query::Operation::Evidence,
-                budgets: fabric::query::Budgets {
-                    output_bytes: 1024 * 1024,
-                    ..Default::default()
-                },
-                cursor: None,
-            },
-        };
-        let grant = test_grant(&server, "reader", &request);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut socket, _) = listener.accept().unwrap();
-        sockopt::set_socket_recv_buffer_size(&client, 4096).unwrap();
-        sockopt::set_socket_send_buffer_size(&socket, 4096).unwrap();
-        assert!(sockopt::socket_recv_buffer_size(&client).unwrap() <= 16384);
-        assert!(sockopt::socket_send_buffer_size(&socket).unwrap() <= 16384);
-        let observer = socket.try_clone().unwrap();
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        let owner = server.clone();
-        let worker = thread::spawn(move || {
-            let mut failure = None;
-            respond(
-                Ok((grant, request)),
-                &owner.ledger,
-                &owner.projection,
-                &owner.auth,
-                &owner.projection_error,
-                &owner.reads,
-                |body| {
-                    assert!(matches!(
-                        serde_json::from_slice(body),
-                        Ok(Response::Query { .. })
-                    ));
-                    assert!(body.len() > 512 * 1024 && body.len() <= canonical::MAX_FRAME);
-                    entered_tx.send(body.len()).unwrap();
-                    failure = Some(
-                        canonical::write_frame(
-                            &mut socket,
-                            body,
-                            Instant::now() + Duration::from_secs(2),
-                        )
-                        .unwrap_err(),
-                    );
-                },
-            );
-            done_tx.send(failure.unwrap()).unwrap();
-        });
-        assert!(entered_rx.recv_timeout(Duration::from_secs(15)).unwrap() > 512 * 1024);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            let mut fds = [PollFd::new(&observer, PollFlags::OUT)];
-            let ready = poll(
-                &mut fds,
-                Some(&Timespec {
-                    tv_sec: 0,
-                    tv_nsec: 10_000_000,
-                }),
-            )
-            .unwrap();
-            if ready == 0 {
+                .storage_stats()
+                .unwrap()
+                .used_bytes;
+            if current >= target_bytes {
                 break;
             }
-            assert!(Instant::now() < deadline, "sender never saturated");
+            let record = make_payload_row(seq, 2_048);
+            seq += 1;
+            let res = server.ledger.lock().unwrap().ingest("node-a", &[record]);
+            if res.is_err() {
+                break;
+            }
+            assert!(seq < 500, "unexpectedly failed to fill 1 MiB ledger");
         }
-        assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        assert_eq!(
-            reserve(&server.reads, "competing", &mut None).unwrap_err(),
-            "query busy"
-        );
-        assert!(matches!(
-            call(
-                &server,
-                "reader",
-                Request::Cancel {
-                    query_id: "slow-reader".into()
-                }
-            )
-            .unwrap(),
-            Response::Cancelled { .. }
-        ));
-        assert_eq!(
-            reserve(&server.reads, "competing", &mut None).unwrap_err(),
-            "query busy"
-        );
-        let error = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let filled = server.ledger.lock().unwrap().storage_stats().unwrap();
         assert!(
-            error.starts_with("write; outcome unknown:")
-                || error.starts_with("deadline; outcome unknown"),
-            "{error}"
+            filled.used_bytes >= (filled.spendable_bytes * 80) / 100,
+            "used={} spendable={}",
+            filled.used_bytes,
+            filled.spendable_bytes
         );
-        worker.join().unwrap();
-        let next = Request::Query {
-            request: QueryRequest {
-                version: fabric::query::API_VERSION,
-                query_id: "next".into(),
-                authority: None,
-                scope: vec!["alpha".into()],
-                snapshot: Default::default(),
-                filter: Default::default(),
-                operation: fabric::query::Operation::Evidence,
-                budgets: fabric::query::Budgets {
-                    rows: 1,
-                    ..Default::default()
-                },
-                cursor: None,
-            },
-        };
-        assert!(matches!(
-            call(&server, "reader", next),
-            Ok(Response::Query { .. })
-        ));
-        drop(client);
-    }
 
-    #[test]
-    fn exact_receipt_lookup_binds_authority_role_origin_and_source() {
-        let (_root, server) = fixture();
-        let raw = serde_json::json!({"version":2,"registry":"fabrico11y/2", "identity":{"producer":"alpha","generation":"sample","sequence":1}, "timestamp_ns":0,"resource":"service","data":{"kind":"log","level":"info","message":"sample"}}).to_string();
-        call(
-            &server,
-            "alpha",
-            Request::Ingest {
-                origin: "alpha".into(),
-                records: vec![ForwardRecord {
-                    source_id: 1,
-                    raw: raw.clone(),
-                }],
-            },
-        )
-        .unwrap();
-        let request = fabric::canonical::ExactReceiptRequest {
-            authority: server.reads.authority.clone(),
-            origin: "alpha".into(),
-            source_id: 1,
-            identity: observation::decode_versioned(raw.as_bytes())
-                .unwrap()
-                .identity()
-                .clone(),
-        };
-        assert!(matches!(
-            call(
-                &server,
-                "reader",
-                Request::ExactReceiptLookup {
-                    request: request.clone()
-                }
-            ),
-            Ok(Response::ExactReceiptFound { row: Some(_), .. })
-        ));
-        assert!(
-            call(
-                &server,
-                "alpha",
-                Request::ExactReceiptLookup {
-                    request: request.clone()
-                }
-            )
-            .is_err()
-        );
-        let mut wrong = request.clone();
-        wrong.authority = "other".into();
-        assert!(
-            call(
-                &server,
-                "reader",
-                Request::ExactReceiptLookup { request: wrong }
-            )
-            .is_err()
-        );
-        let mut wrong = request.clone();
-        wrong.origin = "not-granted".into();
-        assert!(
-            call(
-                &server,
-                "reader",
-                Request::ExactReceiptLookup { request: wrong }
-            )
-            .is_err()
-        );
-        let mut wrong = request.clone();
-        wrong.source_id = 2;
-        assert!(
-            call(
-                &server,
-                "reader",
-                Request::ExactReceiptLookup { request: wrong }
-            )
-            .is_err()
-        );
-        let mut absent = request;
-        absent.identity.sequence = 2;
-        assert!(matches!(
-            call(
-                &server,
-                "reader",
-                Request::ExactReceiptLookup { request: absent }
-            ),
-            Ok(Response::ExactReceiptFound { row: None, .. })
-        ));
-    }
+        let mut cache = scaling::SampleCache::default();
+        let sample = server.sample_runtime(&mut cache, 4, 4);
+        assert_eq!(sample.canonical_used_bytes, Some(filled.used_bytes));
+        assert_eq!(sample.canonical_quota_bytes, filled.spendable_bytes);
 
-    #[test]
-    fn receipt_batch_keeps_independent_scoped_outcomes() {
-        use canonical::{ReceiptBatchItem, ReceiptBatchRequest, ReceiptBatchStatus as Status};
-        let (_root, server) = fixture();
-        let raw = |sequence: u64| {
-            serde_json::json!({"version":2,"registry":"fabrico11y/2","identity":{"producer":"alpha","generation":"sample","sequence":sequence},"timestamp_ns":0,"resource":"service","data":{"kind":"log","level":"info","message":"sample"}}).to_string()
-        };
-        let entries: Vec<_> = (1..=2)
-            .map(|id| ForwardRecord {
-                source_id: id,
-                raw: raw(id),
-            })
-            .collect();
-        assert!(matches!(
-            call(
-                &server,
-                "alpha",
-                Request::Ingest {
-                    origin: "alpha".into(),
-                    records: entries
-                }
-            ),
-            Ok(Response::Committed { through: 2, .. })
-        ));
-        let rows = server.ledger.lock().unwrap().replay(0, 2, 8192).unwrap();
-        server.projection.lock().unwrap().apply(&rows[..1]).unwrap();
-        let item = |id| ReceiptBatchItem {
-            source_id: id,
-            identity: observation::decode_versioned(raw(id).as_bytes())
-                .unwrap()
-                .identity()
-                .clone(),
-        };
-        let mut mismatch = item(1);
-        mismatch.identity.producer = "other".into();
-        let request = ReceiptBatchRequest {
-            authority: server.reads.authority.clone(),
-            origin: "alpha".into(),
-            source_barrier: 3,
-            timeout_ms: 1000,
-            include_digest: true,
-            items: vec![item(1), item(2), mismatch, item(3), item(4), item(1)],
-        };
-        assert!(
-            call(
-                &server,
-                "alpha",
-                Request::ReceiptBatchReady {
-                    request: request.clone()
-                }
+        let mut tracker = CalculusTracker::new(budget.clone(), CalculusConfig::default());
+        let mut events = tracker.observe(&sample, 0);
+        if !events.iter().any(|ev| {
+            matches!(
+                ev,
+                CalculusEvent::Advisory(a)
+                    if a.issue == ScalingIssue::CanonicalQuotaExhaustion
             )
-            .is_err()
-        );
-        let mut denied = request.clone();
-        denied.origin = "unknown".into();
-        assert!(
-            call(
-                &server,
-                "reader",
-                Request::ReceiptBatchReady { request: denied }
-            )
-            .is_err()
-        );
-        let Response::ReceiptBatchReady { readiness } =
-            call(&server, "reader", Request::ReceiptBatchReady { request }).unwrap()
-        else {
-            panic!("missing batch")
-        };
-        let statuses: Vec<_> = readiness.outcomes.iter().map(|x| x.status).collect();
-        assert_eq!(
-            statuses,
-            vec![
-                Status::Ready,
-                Status::Pending,
-                Status::Mismatch,
-                Status::Missing,
-                Status::Unavailable,
-                Status::Ready
-            ]
-        );
-        assert_eq!(readiness.segment_attempts, 1);
-        assert_eq!(
-            readiness.outcomes[0]
-                .canonical_sha256
-                .as_ref()
-                .unwrap()
-                .len(),
-            64
-        );
-        assert_eq!(
-            readiness.outcomes[0].canonical_sha256,
-            readiness.outcomes[5].canonical_sha256
-        );
-    }
-
-    #[test]
-    fn receipt_batch_corrupt_canonical_row_does_not_hide_ready_peer() {
-        use canonical::{ReceiptBatchItem, ReceiptBatchRequest, ReceiptBatchStatus as Status};
-        let (root, server) = fixture();
-        let raw = |sequence: u64| {
-            serde_json::json!({"version":2,"registry":"fabrico11y/2","identity":{"producer":"alpha","generation":"sample","sequence":sequence},"timestamp_ns":0,"resource":"service","data":{"kind":"log","level":"info","message":"sample"}}).to_string()
-        };
-        let entries: Vec<_> = (1..=2)
-            .map(|id| ForwardRecord {
-                source_id: id,
-                raw: raw(id),
-            })
-            .collect();
-        assert!(matches!(
-            call(
-                &server,
-                "alpha",
-                Request::Ingest {
-                    origin: "alpha".into(),
-                    records: entries
-                }
-            ),
-            Ok(Response::Committed { through: 2, .. })
-        ));
-        let rows = server.ledger.lock().unwrap().replay(0, 2, 8192).unwrap();
-        server.projection.lock().unwrap().apply(&rows).unwrap();
-        let db =
-            rusqlite::Connection::open(root.path().join("canonical/canonical.sqlite")).unwrap();
-        db.execute(
-            "UPDATE records SET raw=42 WHERE origin='alpha' AND source_id=1",
-            [],
-        )
-        .unwrap();
-        let items = (1..=2)
-            .map(|id| ReceiptBatchItem {
-                source_id: id,
-                identity: observation::decode_versioned(raw(id).as_bytes())
-                    .unwrap()
-                    .identity()
-                    .clone(),
-            })
-            .collect();
-        let request = ReceiptBatchRequest {
-            authority: server.reads.authority.clone(),
-            origin: "alpha".into(),
-            source_barrier: 2,
-            timeout_ms: 1000,
-            include_digest: false,
-            items,
-        };
-        let Response::ReceiptBatchReady { readiness } =
-            call(&server, "reader", Request::ReceiptBatchReady { request }).unwrap()
-        else {
-            panic!("missing batch")
-        };
-        assert_eq!(readiness.outcomes[0].status, Status::Unavailable);
-        assert_eq!(readiness.outcomes[1].status, Status::Ready);
-    }
-
-    #[test]
-    fn exact_receipt_requires_a_queryable_committed_row() {
-        let (root, server) = fixture();
-        let raw = |name: &str| {
-            serde_json::json!({
-                "version": 2, "registry": "fabrico11y/2",
-                "identity": {"producer": name, "generation": "sample", "sequence": 1},
-                "timestamp_ns": 0, "resource": "service",
-                "data": {"kind": "log", "level": "info", "message": "sample"}
-            })
-            .to_string()
-        };
-        for origin in ["alpha", "beta"] {
-            assert!(matches!(
-                call(
-                    &server,
-                    origin,
-                    Request::Ingest {
-                        origin: origin.into(),
-                        records: vec![ForwardRecord {
-                            source_id: 1,
-                            raw: raw(origin),
-                        }],
-                    },
-                ),
-                Ok(Response::Committed { through: 1, .. })
-            ));
+        }) {
+            events = tracker.observe(&sample, 15);
         }
-        let request = ProjectionReadyRequest {
-            authority: server.reads.authority.clone(),
-            origin: "beta".into(),
-            source_id: 1,
-            identity: observation::decode_versioned(raw("beta").as_bytes())
-                .unwrap()
-                .identity()
-                .clone(),
-            timeout_ms: 1000,
-            wait: false,
-        };
-        assert!(matches!(
-            probe(&server, &request),
-            ProjectionReadiness {
-                status: ProjectionStatus::Pending,
-                custody_frontier: Some(1),
-                projection_frontier: Some(0),
-                ..
-            }
-        ));
-        let mut wait = request.clone();
-        wait.timeout_ms = 50;
-        wait.wait = true;
-        let start = Instant::now();
-        assert_eq!(probe(&server, &wait).status, ProjectionStatus::Pending);
-        assert!(start.elapsed() >= Duration::from_millis(50));
-        assert!(start.elapsed() < Duration::from_secs(1));
-
-        let rows = server.ledger.lock().unwrap().replay(0, 2, 8192).unwrap();
-        server.projection.lock().unwrap().apply(&rows[..1]).unwrap();
-        assert_eq!(probe(&server, &request).status, ProjectionStatus::Pending);
-        server.projection.lock().unwrap().apply(&rows[1..]).unwrap();
-        assert!(matches!(
-            probe(&server, &request),
-            ProjectionReadiness {
-                status: ProjectionStatus::Visible,
-                reason: ProjectionReason::CommittedRow,
-                custody_frontier: Some(1),
-                projection_frontier: Some(1),
-                ..
-            }
-        ));
-
-        let mut mismatch = request.clone();
-        mismatch.source_id = 2;
-        assert_eq!(
-            probe(&server, &mismatch).reason,
-            ProjectionReason::RecordUnavailable,
-        );
-        mismatch.source_id = 1;
-        mismatch.identity.producer = "alpha".into();
-        assert_eq!(
-            probe(&server, &mismatch).reason,
-            ProjectionReason::IdentityMismatch,
-        );
-        mismatch.authority = "wrong-authority".into();
-        assert!(matches!(
-            probe(&server, &mismatch),
-            ProjectionReadiness {
-                reason: ProjectionReason::AuthorityMismatch,
-                custody_frontier: None,
-                projection_frontier: None,
-                ..
-            }
-        ));
-        mismatch.authority = request.authority.clone();
-        mismatch.origin = "not-granted".into();
-        assert_eq!(
-            probe(&server, &mismatch).reason,
-            ProjectionReason::UnknownOrigin,
-        );
-        assert!(
-            call(
-                &server,
-                "beta",
-                Request::ProjectionReady {
-                    request: request.clone(),
-                },
-            )
-            .is_err()
-        );
-
-        let segment = root.path().join("projection/segment-2-0.parquet");
-        assert!(segment.is_file());
-        let mut bytes = fs::read(&segment).unwrap();
-        bytes[16] ^= 1;
-        fs::write(segment, bytes).unwrap();
-        assert!(matches!(
-            probe(&server, &request),
-            ProjectionReadiness {
-                status: ProjectionStatus::Unavailable,
-                reason: ProjectionReason::ProjectionEvidenceUnavailable,
-                custody_frontier: Some(1),
-                projection_frontier: Some(1),
-                ..
-            }
-        ));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            CalculusEvent::Advisory(a)
+                if a.issue == ScalingIssue::CanonicalQuotaExhaustion
+                    && a.measure == ScalingMeasure::ExpandQuotaOrEnableRollingTtl
+                    && matches!(a.severity, AdvisorySeverity::Warn | AdvisorySeverity::Critical)
+        )));
     }
 }
+
+#[cfg(test)]
+#[path = "receipt_tests.rs"]
+mod receipt_tests;
 
 #[cfg(test)]
 mod config_example_test {

@@ -6,6 +6,7 @@ pub mod canonical_auth;
 pub mod collection;
 pub mod config;
 pub mod observation;
+pub mod private_fs;
 pub mod query;
 pub mod resources;
 pub mod run;

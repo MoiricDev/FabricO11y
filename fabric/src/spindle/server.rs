@@ -398,6 +398,8 @@ impl Daemon {
             // tick; wait on fd readiness otherwise instead of sleep-polling.
             if self.health.ingestion == ingestion_before {
                 self.wait_ready()?;
+            } else {
+                self.next_forward = Instant::now();
             }
         }
         Ok(())
@@ -866,10 +868,12 @@ impl Daemon {
             Ok(batch) => batch,
             Err(error) => {
                 self.health.forwarding_error = Some(error);
+                self.next_forward = Instant::now() + Duration::from_millis(100);
                 return;
             }
         };
         let Some(last) = batch.last() else {
+            self.next_forward = Instant::now() + Duration::from_millis(100);
             return;
         };
         let sent = last.source_id;
@@ -906,7 +910,10 @@ impl Daemon {
             let _ = send.send(result);
         }) {
             Ok(()) => self.forward_worker = Some(receive),
-            Err(error) => self.health.forwarding_error = Some(error),
+            Err(error) => {
+                self.health.forwarding_error = Some(error);
+                self.next_forward = Instant::now() + Duration::from_millis(100);
+            }
         }
     }
     pub fn socket(&self) -> &std::path::Path {
@@ -1996,5 +2003,38 @@ mod forwarding_reclamation_tests {
         assert_eq!(store.count().unwrap(), 2);
         assert_eq!(store.read_raw(128, 1).unwrap()[0], (129, raw(129)));
         assert_eq!(store.read_raw(129, 1).unwrap()[0], (130, raw(130)));
+    }
+
+    #[test]
+    fn idle_forward_tick_advances_next_forward_to_avoid_busy_poll() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let credential = temp.path().join("credential");
+        fs::write(&credential, "fixture-key").unwrap();
+        fs::set_permissions(&credential, fs::Permissions::from_mode(0o600)).unwrap();
+        let config = Config {
+            socket: temp.path().join("socket"),
+            storage: temp.path().join("store"),
+            quota_bytes: 4 * 1024 * 1024,
+            forwarding: Some(super::super::ForwardConfig {
+                endpoint: "127.0.0.1:1".into(),
+                credential_file: credential,
+                authority: "authority".into(),
+                reclaim_confirmed: true,
+            }),
+            max_connections: 4,
+            client_timeout_ms: 1000,
+            files: vec![],
+            journal: None,
+            host: None,
+        };
+        let mut daemon = Daemon::open(config).unwrap();
+        let before = Instant::now();
+        daemon.next_forward = before;
+        daemon.forward_tick();
+        assert!(
+            daemon.next_forward > before,
+            "expected idle forward_tick to back off next_forward past now"
+        );
     }
 }
