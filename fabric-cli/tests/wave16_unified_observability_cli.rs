@@ -56,7 +56,7 @@ fn capabilities_cli_reports_unified_observability_tui_and_no_edge_hud() {
     assert!(out.stderr.is_empty(), "0 B stderr on piped JSON");
     let v: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
     let caps = v["data"]["capabilities"].as_array().expect("caps array");
-    assert_eq!(caps.len(), 15);
+    assert_eq!(caps.len(), 16);
     assert!(caps.iter().all(|c| c["id"] != "edge-hud-session-projector"));
     assert!(caps.iter().any(|c| c["id"] == "unified-observability-tui"));
 }

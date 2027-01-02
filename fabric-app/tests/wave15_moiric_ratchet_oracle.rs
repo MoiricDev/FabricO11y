@@ -67,7 +67,7 @@ fn promoting_request() -> MoiricRatchetRequest {
 #[test]
 fn fabric_app_registers_moiric_ratchet_and_ui_projector_with_15_entries() {
     let caps = FabricApp::capabilities();
-    assert_eq!(caps.len(), 15, "expected 15 active FabricO11y capabilities");
+    assert_eq!(caps.len(), 16, "expected 16 active FabricO11y capabilities");
     let entry = caps
         .iter()
         .find(|c| c.id == "moiric-ratchet-and-ui-projector")

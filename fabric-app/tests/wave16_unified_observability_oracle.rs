@@ -26,7 +26,7 @@ fn valid_annotation(ts: &str, ref_id: &str) -> ChangeAnnotation {
 #[test]
 fn capability_catalog_replaces_edge_hud_with_unified_observability_tui() {
     let caps = FabricApp::capabilities();
-    assert_eq!(caps.len(), 15, "expected 15 active FabricO11y capabilities");
+    assert_eq!(caps.len(), 16, "expected 16 active FabricO11y capabilities");
     assert!(
         caps.iter().all(|c| c.id != "edge-hud-session-projector"),
         "legacy edge-hud-session-projector must be completely erased"
