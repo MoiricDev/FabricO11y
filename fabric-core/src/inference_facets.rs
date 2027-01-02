@@ -37,10 +37,22 @@ struct ModelFacetCursor {
     note: String,
 }
 
+/// Maximum active model cursors retained in [`InferenceFacetProjector`] before evicting the oldest.
+pub const MAX_CURSOR_MODELS: usize = 16;
+
 /// Deterministic Sans-I/O state machine deciding `Snapshot` vs `Delta` emission per model.
 #[derive(Debug, Clone, Default)]
 pub struct InferenceFacetProjector {
     cursors: BTreeMap<String, ModelFacetCursor>,
+}
+
+fn require_non_negative(id: &str, value: f64) -> Result<f64, FacetError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(FacetError(format!(
+            "{id}: value must be a non-negative number"
+        )));
+    }
+    Ok(value)
 }
 
 fn clamp_pct(id: &str, value: f64) -> Result<f64, FacetError> {
@@ -92,24 +104,38 @@ impl InferenceFacetProjector {
             ),
             _ => return Err(FacetError("unexpected projected facet count".into())),
         };
-        let needs_snapshot = match self.cursors.get(&set.model) {
-            None => true,
-            Some(cursor) => {
+        let (needs_snapshot, out_of_order) = match self.cursors.get(&set.model) {
+            None => (true, false),
+            Some(cursor) if sample.at_ms < cursor.last_at_ms => (true, true),
+            Some(cursor) => (
                 sample.at_ms.saturating_sub(cursor.last_at_ms) >= SILENT_AFTER_MS
                     || cursor.retry_state != retry_state
                     || cursor.overhead_state != overhead_state
-                    || cursor.note != combined_note
-            }
+                    || cursor.note != combined_note,
+                false,
+            ),
         };
-        self.cursors.insert(
-            set.model.clone(),
-            ModelFacetCursor {
-                last_at_ms: sample.at_ms,
-                retry_state,
-                overhead_state,
-                note: combined_note,
-            },
-        );
+        if !out_of_order {
+            if !self.cursors.contains_key(&set.model) && self.cursors.len() >= MAX_CURSOR_MODELS {
+                if let Some(oldest_key) = self
+                    .cursors
+                    .iter()
+                    .min_by_key(|(_, c)| c.last_at_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.cursors.remove(&oldest_key);
+                }
+            }
+            self.cursors.insert(
+                set.model.clone(),
+                ModelFacetCursor {
+                    last_at_ms: sample.at_ms,
+                    retry_state,
+                    overhead_state,
+                    note: combined_note,
+                },
+            );
+        }
         if needs_snapshot {
             Ok(FacetEvent::Snapshot(set))
         } else {
@@ -127,6 +153,10 @@ impl InferenceFacetProjector {
     }
 
     pub fn project_snapshot(sample: &InferenceRuntimeSample) -> Result<FacetSet, FacetError> {
+        let tok_per_sec = require_non_negative("tokens", sample.tok_per_sec)?;
+        let ttft_ms = require_non_negative("ttft", sample.ttft_ms)?;
+        let harness_overhead_ms =
+            require_non_negative("harness_overhead", sample.harness_overhead_ms)?;
         let kv_cache = clamp_pct("kv_cache", sample.kv_cache_hit_pct)?;
         let context_pressure = clamp_pct("context_pressure", sample.zone2_pressure_pct)?;
         let provider = non_empty_or(&sample.provider, "unknown");
@@ -178,7 +208,7 @@ impl InferenceFacetProjector {
                 Facet {
                     id: "tokens".into(),
                     label: "writing".into(),
-                    value: sample.tok_per_sec,
+                    value: tok_per_sec,
                     unit: "tok/s".into(),
                     max: None,
                     usual: None,
@@ -191,7 +221,7 @@ impl InferenceFacetProjector {
                 Facet {
                     id: "ttft".into(),
                     label: "first token".into(),
-                    value: sample.ttft_ms,
+                    value: ttft_ms,
                     unit: "ms".into(),
                     max: None,
                     usual: None,
@@ -243,7 +273,7 @@ impl InferenceFacetProjector {
                 Facet {
                     id: "harness_overhead".into(),
                     label: "gate0 overhead".into(),
-                    value: sample.harness_overhead_ms,
+                    value: harness_overhead_ms,
                     unit: "ms".into(),
                     max: None,
                     usual: None,
