@@ -26,7 +26,10 @@ fn lineage_joins_inference_conventions_and_hexcore_turn_log_fields() {
             100,
             "corr-fw-1",
             "host",
-            &[("nomos.slice", "agent.slice"), ("verification.status", "ok")],
+            &[
+                ("nomos.slice", "agent.slice"),
+                ("verification.status", "ok"),
+            ],
         ),
         obs(
             120,
