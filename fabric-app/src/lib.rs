@@ -14,6 +14,7 @@ pub use fabric_core::{
     EscalationPostureKind, EscalationPostureRank, EscalationPostureSample, ExemplarRoute,
     FORBIDDEN_TSDB_ATTRIBUTES, FastDDSketch, FaultMatrixReport, FaultTestOutcome,
     FleetEngramAggregator, FleetEngramSample, FleetEngramSummary, HostGpuRow,
+    InferenceFacetProjector, InferenceRuntimeSample,
     InterferenceAnalysisOptions, InterferenceAnalysisRequest, InterferenceClass,
     InterferenceCoordinate, InterferenceMatrix, InterferenceMetric, LatencyHistogramQuantiles,
     MAX_ABLATION_BATCH_RECORDS, MAX_ABLATION_INPUT_BYTES, MAX_ABLATION_METRIC_MAGNITUDE,
@@ -43,7 +44,8 @@ pub use fabric_core::{
 pub use fabric_ports::{
     ColumnarQueryRequest, ColumnarQuerySummary, DriftEvaluationOutcome, DriftEvaluationPort,
     DriftEvaluationRequest, FleetTelemetryPage, FleetTelemetryPort, FleetTelemetryQuery,
-    IngestedReceiptRecord, LineageQueryRequest, LineageQuerySummary, PortError, ReceiptIngestAck,
+    IngestedReceiptRecord, InferenceFacetProjectionPort, InferenceTurnReading,
+    LineageQueryRequest, LineageQuerySummary, PortError, ReceiptIngestAck,
     ReceiptIngestPort, ReceiptKind, TelemetryMetricSample, TelemetryQueryPort,
 };
 
@@ -229,6 +231,17 @@ pub const CAPABILITY_CATALOG: &[CapabilityDescriptor] = &[
         input_formats: &["json"],
         output_formats: &["json", "ndjson", "text"],
         complexity: "O(N + P^2) time and O(N + P) space in input bytes (<= 16 MiB) and postures",
+    },
+    CapabilityDescriptor {
+        id: "inference-facet-projector",
+        owner: "fabric-core::inference_facets::InferenceFacetProjector",
+        layer: "core",
+        status: "active",
+        api_surface: "fabric_app::FabricApp::project_inference_facets",
+        cli_command: "fabric facets project-turn",
+        input_formats: &["json"],
+        output_formats: &["json"],
+        complexity: "O(log M) time and O(M) space in active models M",
     },
 ];
 
@@ -551,5 +564,12 @@ impl FabricApp {
         raw: &[u8],
     ) -> Result<MoiricRatchetReport, MoiricRatchetError> {
         decode_and_evaluate_moiric_ratchet_json(raw)
+    }
+
+    /// Projects one turn-level inference sample into a validated `fabric.facets.v1` snapshot.
+    pub fn project_inference_facets(
+        sample: &InferenceRuntimeSample,
+    ) -> Result<fabric_core::facet::FacetSet, fabric_core::facet::FacetError> {
+        InferenceFacetProjector::project_snapshot(sample)
     }
 }

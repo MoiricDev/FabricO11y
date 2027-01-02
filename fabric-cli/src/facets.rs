@@ -34,6 +34,8 @@ enum Action {
     Check,
     /// Print a sample snapshot that uses every instrument.
     Example,
+    /// Project one inference turn JSON object on stdin into a validated `fabric.facets.v1` snapshot.
+    ProjectTurn,
     /// Print the solved scene of a model: every instrument chosen, placed, and paced.
     Scene {
         model: String,
@@ -53,6 +55,7 @@ pub fn run(args: &Args, layout: impl FnOnce() -> Result<StorageLayout, String>) 
                 println!("ok: {} facets for {}", set.facets.len(), set.model);
             }),
         Action::Example => print_json(&example_facets(now_unix_ms())),
+        Action::ProjectTurn => Err("unimplemented".into()),
         Action::Scene {
             model,
             width,
